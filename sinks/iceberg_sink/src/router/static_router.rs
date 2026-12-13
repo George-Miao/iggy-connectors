@@ -34,7 +34,7 @@ struct DeclaredTable {
 }
 
 #[derive(Debug)]
-pub(crate) struct StaticRouter {
+pub struct StaticRouter {
     tables: Vec<DeclaredTable>,
     /// Declared names that name no table, which no load can fix.
     invalid_names: Vec<String>,
@@ -82,7 +82,7 @@ impl StaticRouter {
             error!("No valid tables found. Can't initiate Iceberg connector");
             return Err(Error::InvalidConfig);
         }
-        Ok(StaticRouter {
+        Ok(Self {
             tables,
             invalid_names,
             appender,
@@ -229,7 +229,7 @@ mod tests {
             .load_table(&TableIdent::from_strs(["test", "events"]).expect("a valid table name"))
             .await
             .expect("Failed to load table");
-        router
+        let _: Table = router
             .appender
             .catalog
             .create_table(

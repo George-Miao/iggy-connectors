@@ -15,8 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! End-to-end tests of the sink against the in-process fake BigQuery.
+//! End-to-end tests of the sink against the in-process fake `BigQuery`.
 
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Test helpers stop on setup errors and inspect writes recorded by the fake server"
+)]
 mod common;
 
 use arrow::array::{Array, AsArray, RecordBatch};
@@ -70,7 +77,7 @@ fn topic() -> TopicMetadata {
     }
 }
 
-fn metadata() -> MessagesMetadata {
+const fn metadata() -> MessagesMetadata {
     MessagesMetadata {
         partition_id: 2,
         current_offset: 99,
@@ -135,13 +142,12 @@ async fn given_json_messages_should_append_rows_with_metadata() {
     assert_eq!(append.default_missing_value_interpretation, 2);
 
     let batch = &append.batch;
-    let names: Vec<&str> = batch
+    let includes_created = batch
         .schema_ref()
         .fields()
         .iter()
-        .map(|f| f.name().as_str())
-        .collect();
-    assert!(!names.contains(&"created"), "unset column must be omitted");
+        .any(|f| f.name() == "created");
+    assert!(!includes_created, "unset column must be omitted");
     assert_eq!(
         batch
             .column_by_name("user_id")
@@ -260,7 +266,7 @@ async fn given_out_of_range_row_error_should_fail_the_chunk() {
         matches!(result, Err(Error::PermanentHttpError(_))),
         "{result:?}"
     );
-    assert!(fake.stored().is_empty());
+    assert_eq!(fake.stored(), [] as [arrow::array::RecordBatch; 0]);
 }
 
 #[tokio::test]
@@ -272,7 +278,7 @@ async fn given_all_rows_rejected_by_bigquery_should_fail_the_batch() {
     let result = sink.consume(&topic(), metadata(), events(0..2)).await;
 
     assert!(matches!(result, Err(Error::InvalidRecordValue(_))));
-    assert!(fake.stored().is_empty());
+    assert_eq!(fake.stored(), [] as [arrow::array::RecordBatch; 0]);
 }
 
 #[tokio::test]
@@ -290,7 +296,7 @@ async fn given_row_errors_twice_should_fail_the_chunk() {
         matches!(result, Err(Error::PermanentHttpError(_))),
         "{result:?}"
     );
-    assert!(fake.stored().is_empty());
+    assert_eq!(fake.stored(), [] as [arrow::array::RecordBatch; 0]);
 }
 
 #[tokio::test]
@@ -373,7 +379,7 @@ async fn given_transient_failure_beyond_retry_budget_should_fail() {
         matches!(result, Err(Error::CannotStoreData(_))),
         "{result:?}"
     );
-    assert!(fake.stored().is_empty());
+    assert_eq!(fake.stored(), [] as [arrow::array::RecordBatch; 0]);
     assert_eq!(fake.pending_script(), 1, "only two attempts were made");
 }
 
@@ -407,7 +413,7 @@ async fn given_permission_error_should_be_permanent() {
         matches!(result, Err(Error::PermanentHttpError(_))),
         "{result:?}"
     );
-    assert!(fake.stored().is_empty());
+    assert_eq!(fake.stored(), [] as [arrow::array::RecordBatch; 0]);
     assert_eq!(fake.pending_script(), 1, "permission error must not retry");
 }
 

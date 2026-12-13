@@ -34,12 +34,12 @@ async fn influxdb3_source_polls_and_produces_messages(
     harness: &TestHarness,
     fixture: InfluxDb3SourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     let lines: Vec<String> = (0..TEST_MESSAGE_COUNT)
         .map(|i| {
             format!(
                 "sensor_readings,loc=lab v={v} {ts}",
-                v = 20.0 + i as f64,
+                v = 20.0 + f64::from(u32::try_from(i).unwrap()),
                 ts = base_ts + i as u64 * 1000,
             )
         })
@@ -95,7 +95,7 @@ async fn influxdb3_source_message_payload_structure(
     harness: &TestHarness,
     fixture: InfluxDb3SourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[&format!("sensor_readings,loc=roof humidity=78.5 {base_ts}")])
         .await
@@ -154,7 +154,7 @@ async fn influxdb3_source_empty_db_produces_no_messages(
     fixture: InfluxDb3SourceFixture,
 ) {
     // Write nothing — DB intentionally empty for this test.
-    let _ = &fixture;
+    let _fixture = &fixture;
 
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
@@ -191,7 +191,7 @@ async fn influxdb3_source_empty_db_produces_no_messages(
     seed = seeds::connector_stream
 )]
 async fn influxdb3_source_multiple_rows(harness: &TestHarness, fixture: InfluxDb3SourceFixture) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[
             &format!("sensor_readings,room=living temp=21.5 {base_ts}"),

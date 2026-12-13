@@ -44,7 +44,7 @@ const LAST_TIMESTAMP_PROPERTY: &str = "iggy.last-timestamp";
 /// The messages of a partition that one append holds: every message from offset `first` to
 /// `last`, except the ones the sink skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Append {
+pub struct Append {
     first: u64,
     last: LastMessage,
 }
@@ -65,7 +65,7 @@ impl Append {
         })
     }
 
-    fn offsets(&self) -> (u64, u64) {
+    const fn offsets(&self) -> (u64, u64) {
         (self.first, self.last.offset)
     }
 }
@@ -101,10 +101,7 @@ impl LastMessage {
 }
 
 /// The snapshot summary properties that record `append` as the messages of `origin` it holds.
-pub(crate) fn snapshot_properties(
-    origin: &BatchOrigin<'_>,
-    append: Append,
-) -> HashMap<String, String> {
+pub fn snapshot_properties(origin: &BatchOrigin<'_>, append: Append) -> HashMap<String, String> {
     HashMap::from([
         (STREAM_PROPERTY.to_owned(), origin.stream.to_owned()),
         (TOPIC_PROPERTY.to_owned(), origin.topic.to_owned()),
@@ -162,7 +159,7 @@ struct Appends {
 
 impl Appends {
     fn record(&mut self, append: Append) {
-        self.by_last.insert(append.last.offset, append);
+        let _: Option<_> = self.by_last.insert(append.last.offset, append);
         self.newest = Some(append.last.offset);
     }
 }
@@ -171,7 +168,7 @@ impl Appends {
 /// until the sink reads the table's snapshot history, and again after a commit that failed,
 /// since the catalog may have applied it.
 #[derive(Debug, Default)]
-pub(crate) struct HeldMessages {
+pub struct HeldMessages {
     known: DashMap<TablePartition, Appends>,
 }
 
@@ -211,6 +208,7 @@ impl HeldMessages {
             }
             Prefix::Unproven => 0,
         };
+        drop(appends);
         Ok(&messages[held..])
     }
 
@@ -222,7 +220,7 @@ impl HeldMessages {
     }
 
     pub(crate) fn forget(&self, origin: &BatchOrigin<'_>, table: &Table) {
-        self.known.remove(&TablePartition::new(origin, table));
+        let _: Option<_> = self.known.remove(&TablePartition::new(origin, table));
     }
 
     /// Forgets the appends that end at or before the offset each of `partitions` flushed. The
@@ -265,8 +263,8 @@ fn appends_in(table: &Table, origin: &BatchOrigin<'_>) -> Appends {
             continue;
         };
         // The walk runs from the newest snapshot back, so the first one seen at an offset wins.
-        appends.by_last.entry(append.last.offset).or_insert(append);
-        appends.newest.get_or_insert(append.last.offset);
+        let _: &mut _ = appends.by_last.entry(append.last.offset).or_insert(append);
+        let _: &mut _ = appends.newest.get_or_insert(append.last.offset);
     }
     appends
 }

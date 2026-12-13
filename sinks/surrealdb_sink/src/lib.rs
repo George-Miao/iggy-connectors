@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes batches of records to a `SurrealDB` table using deterministic IDs.
+
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -38,7 +40,7 @@ use tracing::{debug, error, info, warn};
 
 sink_connector!(SurrealDbSink);
 
-const DEFAULT_BATCH_SIZE: usize = 1000;
+const DEFAULT_BATCH_SIZE: u32 = 1000;
 const DEFAULT_QUERY_TIMEOUT: &str = "30s";
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "100ms";
@@ -50,7 +52,11 @@ const ENCODING_TEXT: &str = "text";
 type SurrealDbClient = HttpClient;
 
 #[derive(Debug)]
-pub struct SurrealDbSink {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "TLS, metadata, table setup and logging are independent settings"
+)]
+struct SurrealDbSink {
     id: u32,
     client: Mutex<Option<SurrealDbClient>>,
     reconnecting: AtomicBool,
@@ -83,7 +89,7 @@ pub struct SurrealDbSink {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SurrealDbSinkConfig {
+struct SurrealDbSinkConfig {
     pub endpoint: String,
     pub namespace: String,
     pub database: String,
@@ -119,14 +125,14 @@ enum AuthScope {
 impl AuthScope {
     fn parse_config(value: Option<&str>) -> Result<Self, Error> {
         match value {
-            Some(value) if value.eq_ignore_ascii_case("namespace") => Ok(AuthScope::Namespace),
-            Some(value) if value.eq_ignore_ascii_case("database") => Ok(AuthScope::Database),
-            Some(value) if value.eq_ignore_ascii_case("none") => Ok(AuthScope::None),
-            Some(value) if value.eq_ignore_ascii_case("root") => Ok(AuthScope::Root),
+            Some(value) if value.eq_ignore_ascii_case("namespace") => Ok(Self::Namespace),
+            Some(value) if value.eq_ignore_ascii_case("database") => Ok(Self::Database),
+            Some(value) if value.eq_ignore_ascii_case("none") => Ok(Self::None),
+            Some(value) if value.eq_ignore_ascii_case("root") => Ok(Self::Root),
             Some(value) => Err(Error::InvalidConfigValue(format!(
                 "SurrealDB auth_scope must be one of root, namespace, database, or none: {value}"
             ))),
-            None => Ok(AuthScope::Root),
+            None => Ok(Self::Root),
         }
     }
 }
@@ -142,15 +148,15 @@ enum PayloadFormat {
 impl PayloadFormat {
     fn parse_config(value: Option<&str>) -> Result<Self, Error> {
         match value {
-            Some(value) if value.eq_ignore_ascii_case("json") => Ok(PayloadFormat::Json),
-            Some(value) if value.eq_ignore_ascii_case("text") => Ok(PayloadFormat::Text),
-            Some(value) if value.eq_ignore_ascii_case("base64") => Ok(PayloadFormat::Base64),
-            Some(value) if value.eq_ignore_ascii_case("binary") => Ok(PayloadFormat::Base64),
-            Some(value) if value.eq_ignore_ascii_case("auto") => Ok(PayloadFormat::Auto),
+            Some(value) if value.eq_ignore_ascii_case("json") => Ok(Self::Json),
+            Some(value) if value.eq_ignore_ascii_case("text") => Ok(Self::Text),
+            Some(value) if value.eq_ignore_ascii_case("base64") => Ok(Self::Base64),
+            Some(value) if value.eq_ignore_ascii_case("binary") => Ok(Self::Base64),
+            Some(value) if value.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
             Some(value) => Err(Error::InvalidConfigValue(format!(
                 "SurrealDB payload_format must be one of auto, json, text, base64, or binary: {value}"
             ))),
-            None => Ok(PayloadFormat::Auto),
+            None => Ok(Self::Auto),
         }
     }
 }
@@ -186,33 +192,28 @@ enum SurrealDbRequestError {
 impl fmt::Display for SurrealDbRequestError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SurrealDbRequestError::Request(error) => write!(formatter, "{error}"),
-            SurrealDbRequestError::HttpStatus { status, body } => {
+            Self::Request(error) => write!(formatter, "{error}"),
+            Self::HttpStatus { status, body } => {
                 write!(formatter, "HTTP status {status}: {body}")
             }
-            SurrealDbRequestError::Query(message) | SurrealDbRequestError::Decode(message) => {
-                formatter.write_str(message)
-            }
+            Self::Query(message) | Self::Decode(message) => formatter.write_str(message),
         }
     }
 }
 
 impl SurrealDbSink {
-    pub fn new(id: u32, config: SurrealDbSinkConfig) -> Self {
-        let endpoint = config.endpoint.clone();
-        let namespace = config.namespace.clone();
-        let database = config.database.clone();
-        let table = config.table.clone();
-        let username = config.username.clone();
-        let password = config.password.clone();
-        let auth_scope_config = config.auth_scope.clone();
-        let payload_format_config = config.payload_format.clone();
+    fn new(id: u32, config: SurrealDbSinkConfig) -> Self {
+        let endpoint = config.endpoint;
+        let namespace = config.namespace;
+        let database = config.database;
+        let table = config.table;
+        let username = config.username;
+        let password = config.password;
+        let auth_scope_config = config.auth_scope;
+        let payload_format_config = config.payload_format;
         let use_tls = config.use_tls.unwrap_or(false);
         let base_url = build_base_url(&endpoint, use_tls);
-        let batch_size = config
-            .batch_size
-            .unwrap_or(DEFAULT_BATCH_SIZE as u32)
-            .max(1) as usize;
+        let batch_size = config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1) as usize;
         let query_timeout = parse_duration(config.query_timeout.as_deref(), DEFAULT_QUERY_TIMEOUT);
         let retry_delay = parse_duration(config.retry_delay.as_deref(), DEFAULT_RETRY_DELAY);
         let mut max_retry_delay =
@@ -239,7 +240,7 @@ impl SurrealDbSink {
         let define_indexes = config.define_indexes.unwrap_or(false);
         let verbose = config.verbose_logging.unwrap_or(false);
 
-        SurrealDbSink {
+        Self {
             id,
             client: Mutex::new(None),
             reconnecting: AtomicBool::new(false),
@@ -330,7 +331,7 @@ impl Sink for SurrealDbSink {
 
     async fn close(&mut self) -> Result<(), Error> {
         info!("Closing SurrealDB sink connector with ID: {}", self.id);
-        self.client.get_mut().take();
+        drop(self.client.get_mut().take());
 
         let messages_processed = self.messages_processed.load(Ordering::Relaxed);
         let insertion_errors = self.insertion_errors.load(Ordering::Relaxed);
@@ -412,17 +413,19 @@ impl SurrealDbSink {
             )
         })?;
         let mut payload = Map::new();
-        payload.insert("user".to_string(), Value::String(username.clone()));
-        payload.insert(
+        let _: Option<_> = payload.insert("user".to_string(), Value::String(username.clone()));
+        let _: Option<_> = payload.insert(
             "pass".to_string(),
             Value::String(password.expose_secret().to_string()),
         );
 
         if matches!(self.auth_scope, AuthScope::Namespace | AuthScope::Database) {
-            payload.insert("ns".to_string(), Value::String(self.namespace.clone()));
+            let _: Option<_> =
+                payload.insert("ns".to_string(), Value::String(self.namespace.clone()));
         }
         if matches!(self.auth_scope, AuthScope::Database) {
-            payload.insert("db".to_string(), Value::String(self.database.clone()));
+            let _: Option<_> =
+                payload.insert("db".to_string(), Value::String(self.database.clone()));
         }
 
         let response = client
@@ -452,12 +455,13 @@ impl SurrealDbSink {
         if self.define_indexes {
             let offset_index = format!("{table}_iggy_offset_idx");
             validate_identifier("index", &offset_index)?;
-            query.push_str(&format!(
+            let _: Option<()> = write!(query,
                 " DEFINE INDEX IF NOT EXISTS {offset_index} ON TABLE {table} FIELDS iggy_stream, iggy_topic, iggy_partition_id, iggy_offset;"
-            ));
+            ).ok();
         }
 
-        self.execute_sql(client, query)
+        let _: Vec<_> = self
+            .execute_sql(client, query)
             .await
             .map_err(|e| Error::InitError(format!("Failed to define SurrealDB table: {e}")))?;
 
@@ -470,7 +474,8 @@ impl SurrealDbSink {
             self.namespace, self.namespace, self.database
         );
 
-        self.execute_sql_without_scope(client, query)
+        let _: Vec<_> = self
+            .execute_sql_without_scope(client, query)
             .await
             .map_err(|e| {
                 Error::InitError(format!(
@@ -621,7 +626,8 @@ impl SurrealDbSink {
                 successful_inserts += outcome.inserted_count;
 
                 if let Some(batch_error) = outcome.error {
-                    self.insertion_errors
+                    let _: u64 = self
+                        .insertion_errors
                         .fetch_add(outcome.error_count, Ordering::Relaxed);
                     error!(
                         "Failed to insert SurrealDB batch of {batch_len} messages for connector ID: {}, table: {}, error: {batch_error}",
@@ -640,7 +646,8 @@ impl SurrealDbSink {
             successful_inserts += outcome.inserted_count;
 
             if let Some(batch_error) = outcome.error {
-                self.insertion_errors
+                let _: u64 = self
+                    .insertion_errors
                     .fetch_add(outcome.error_count, Ordering::Relaxed);
                 error!(
                     "Failed to insert SurrealDB batch of {batch_len} messages for connector ID: {}, table: {}, error: {batch_error}",
@@ -650,7 +657,8 @@ impl SurrealDbSink {
             }
         }
 
-        self.messages_processed
+        let _: u64 = self
+            .messages_processed
             .fetch_add(successful_inserts, Ordering::Relaxed);
 
         if self.verbose {
@@ -665,11 +673,7 @@ impl SurrealDbSink {
             );
         }
 
-        if let Some(error) = last_error {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        last_error.map_or(Ok(()), Err)
     }
 
     async fn insert_batch(
@@ -800,7 +804,7 @@ impl SurrealDbSink {
         message: ConsumedMessage,
     ) -> Result<Value, Error> {
         let mut record = Map::new();
-        record.insert(
+        let _: Option<_> = record.insert(
             "id".to_string(),
             Value::String(build_record_id(
                 record_id_prefix,
@@ -809,47 +813,47 @@ impl SurrealDbSink {
                 message.offset,
             )),
         );
-        record.insert(
+        let _: Option<_> = record.insert(
             "iggy_message_id".to_string(),
             Value::String(message.id.to_string()),
         );
 
         if self.include_metadata {
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_stream".to_string(),
                 Value::String(topic_metadata.stream.clone()),
             );
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_topic".to_string(),
                 Value::String(topic_metadata.topic.clone()),
             );
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_partition_id".to_string(),
                 Value::String(messages_metadata.partition_id.to_string()),
             );
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_offset".to_string(),
                 Value::String(message.offset.to_string()),
             );
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_timestamp".to_string(),
                 Value::String(message.timestamp.to_string()),
             );
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_schema".to_string(),
                 Value::String(messages_metadata.schema.to_string()),
             );
         }
 
         if self.include_checksum {
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_checksum".to_string(),
                 Value::String(message.checksum.to_string()),
             );
         }
 
         if self.include_origin_timestamp {
-            record.insert(
+            let _: Option<_> = record.insert(
                 "iggy_origin_timestamp".to_string(),
                 Value::String(message.origin_timestamp.to_string()),
             );
@@ -859,12 +863,12 @@ impl SurrealDbSink {
             && let Some(headers) = &message.headers
             && !headers.is_empty()
         {
-            record.insert("iggy_headers".to_string(), encode_headers(headers)?);
+            let _: Option<_> = record.insert("iggy_headers".to_string(), encode_headers(headers));
         }
 
         let payload = self.build_payload_document(message.payload)?;
-        record.insert("payload".to_string(), payload.value);
-        record.insert(
+        let _: Option<_> = record.insert("payload".to_string(), payload.value);
+        let _: Option<_> = record.insert(
             "payload_encoding".to_string(),
             Value::String(payload.encoding.to_string()),
         );
@@ -911,20 +915,19 @@ fn build_auto_payload_document(payload: Payload) -> Result<PayloadDocument, Erro
 }
 
 fn build_json_payload_document(payload: Payload) -> Result<PayloadDocument, Error> {
-    match payload {
-        Payload::Json(value) => Ok(PayloadDocument {
+    if let Payload::Json(value) = payload {
+        Ok(PayloadDocument {
             value: owned_value_into_serde_json(value),
             encoding: ENCODING_JSON,
-        }),
-        _ => {
-            let bytes = payload.try_into_vec()?;
-            let value = serde_json::from_slice(&bytes)
-                .map_err(|e| Error::InvalidRecordValue(format!("Invalid JSON payload: {e}")))?;
-            Ok(PayloadDocument {
-                value,
-                encoding: ENCODING_JSON,
-            })
-        }
+        })
+    } else {
+        let bytes = payload.try_into_vec()?;
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::InvalidRecordValue(format!("Invalid JSON payload: {e}")))?;
+        Ok(PayloadDocument {
+            value,
+            encoding: ENCODING_JSON,
+        })
     }
 }
 
@@ -934,7 +937,7 @@ fn build_text_payload_document(payload: Payload) -> Result<PayloadDocument, Erro
             value: Value::String(text),
             encoding: ENCODING_TEXT,
         }),
-        _ => {
+        Payload::Json(_) | Payload::Raw(_) | Payload::FlatBuffer(_) | Payload::Avro(_) => {
             let bytes = payload.try_into_vec()?;
             let text = String::from_utf8(bytes)
                 .map_err(|e| Error::InvalidRecordValue(format!("Invalid UTF-8 payload: {e}")))?;
@@ -956,22 +959,23 @@ fn build_base64_payload_document(payload: Payload) -> Result<PayloadDocument, Er
 
 fn encode_headers(
     headers: &std::collections::BTreeMap<iggy_common::HeaderKey, iggy_common::HeaderValue>,
-) -> Result<Value, Error> {
+) -> Value {
     let mut encoded = Map::new();
 
     for (key, value) in headers {
-        let value = if let Ok(raw) = value.as_raw() {
-            json!({
-                "data": general_purpose::STANDARD.encode(raw),
-                "iggy_header_encoding": ENCODING_BASE64
-            })
-        } else {
-            Value::String(value.to_string_value())
-        };
-        encoded.insert(HeaderName(key).to_string(), value);
+        let value = value.as_raw().map_or_else(
+            |_| Value::String(value.to_string_value()),
+            |raw| {
+                json!({
+                    "data": general_purpose::STANDARD.encode(raw),
+                    "iggy_header_encoding": ENCODING_BASE64
+                })
+            },
+        );
+        let _: Option<_> = encoded.insert(HeaderName(key).to_string(), value);
     }
 
-    Ok(Value::Object(encoded))
+    Value::Object(encoded)
 }
 
 #[derive(Debug)]
@@ -1008,7 +1012,7 @@ fn build_record_id(
     id.push_str("_o");
     id.push_str(&offset.to_string());
     id.push_str("_m");
-    let _ = write!(&mut id, "{message_id:032x}");
+    let _: Option<()> = write!(&mut id, "{message_id:032x}").ok();
     id
 }
 
@@ -1100,8 +1104,8 @@ fn build_base_url(endpoint: &str, use_tls: bool) -> String {
     };
 
     if let Ok(mut url) = Url::parse(&endpoint) {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
+        let _: Option<()> = url.set_username("").ok();
+        let _: Option<()> = url.set_password(None).ok();
         url.set_path("");
         url.set_query(None);
         url.set_fragment(None);
@@ -1114,8 +1118,7 @@ fn build_base_url(endpoint: &str, use_tls: bool) -> String {
 fn value_to_error_message(value: &Value) -> String {
     value
         .as_str()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| value.to_string())
+        .map_or_else(|| value.to_string(), ToString::to_string)
 }
 
 fn is_transient_error(error: &SurrealDbRequestError) -> bool {
@@ -1167,6 +1170,12 @@ fn is_timeout_or_service_error(error: &SurrealDbRequestError) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Mock requests share counters and the test holds the captured body while checking it"
+)]
 mod tests {
     use super::*;
     use iggy_common::{HeaderKey, HeaderValue};
@@ -1233,8 +1242,8 @@ mod tests {
         }
     }
 
-    fn json_payload(value: serde_json::Value) -> Payload {
-        let mut bytes = serde_json::to_vec(&value).expect("Failed to serialize JSON");
+    fn json_payload(value: &serde_json::Value) -> Payload {
+        let mut bytes = serde_json::to_vec(value).expect("Failed to serialize JSON");
         Payload::Json(
             iggy_connector_sdk::json::to_owned_value(&mut bytes).expect("Failed to parse JSON"),
         )
@@ -1330,7 +1339,7 @@ mod tests {
     fn given_default_config_should_apply_expected_runtime_values() {
         let sink = SurrealDbSink::new(1, test_config());
 
-        assert_eq!(sink.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(sink.batch_size, DEFAULT_BATCH_SIZE as usize);
         assert_eq!(sink.auth_scope, AuthScope::Root);
         assert_eq!(sink.payload_format, PayloadFormat::Auto);
         assert_eq!(sink.query_timeout, Duration::from_secs(30));
@@ -1609,7 +1618,7 @@ mod tests {
 
     #[test]
     fn given_auto_payload_json_should_store_queryable_json() {
-        let payload = json_payload(json!({"name": "Alice", "active": true}));
+        let payload = json_payload(&json!({"name": "Alice", "active": true}));
         let document = build_auto_payload_document(payload).expect("Failed to build payload");
 
         assert_eq!(document.encoding, ENCODING_JSON);
@@ -1661,7 +1670,7 @@ mod tests {
 
     #[test]
     fn given_json_payload_format_should_convert_a_json_payload_directly() {
-        let payload = json_payload(json!({"count": 3}));
+        let payload = json_payload(&json!({"count": 3}));
         let document = build_json_payload_document(payload).expect("Failed to build payload");
 
         assert_eq!(document.encoding, ENCODING_JSON);
@@ -1696,7 +1705,7 @@ mod tests {
             HeaderValue::try_from(vec![1_u8, 2, 3]).expect("valid raw"),
         );
 
-        let encoded = encode_headers(&headers).expect("Failed to encode headers");
+        let encoded = encode_headers(&headers);
 
         assert_eq!(
             encoded,
@@ -1714,7 +1723,7 @@ mod tests {
     fn given_shared_header_cases_should_encode_them_under_header_names() {
         let cases = header_cases();
 
-        let encoded = encode_headers(&header_case_map()).expect("Failed to encode headers");
+        let encoded = encode_headers(&header_case_map());
 
         let encoded = encoded.as_object().expect("headers are an object");
         assert_eq!(encoded.len(), cases.len());
@@ -1730,7 +1739,7 @@ mod tests {
 
     #[test]
     fn given_message_should_build_full_record() {
-        let mut message = test_message(json_payload(json!({"event": "created"})));
+        let mut message = test_message(json_payload(&json!({"event": "created"})));
         let mut headers = BTreeMap::new();
         headers.insert(
             HeaderKey::try_from("source").expect("valid key"),

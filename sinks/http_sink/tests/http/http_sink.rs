@@ -44,7 +44,7 @@
 //!    plugin via FFI, polls topics, calls `iggy_sink_consume()` per batch
 //! 3. **HTTP sink plugin**: Transforms messages into HTTP requests (4 batch modes),
 //!    applies metadata envelope, retries on failure
-//! 4. **WireMock**: Docker container accepting all POSTs to `/ingest`, recording
+//! 4. **`WireMock`**: Docker container accepting all POSTs to `/ingest`, recording
 //!    requests for later verification via `/__admin/requests`
 //!
 //! **Runtime model**: One process can load multiple connector configurations.
@@ -88,7 +88,7 @@
 //! - **iggy-server**: Started by `#[iggy_harness]` macro, in-process
 //! - **Connector runtime**: Started by harness with `connectors_runtime(config_path = ...)`
 //! - **HTTP sink plugin**: Built from `sinks/http_sink/` (must be compiled)
-//! - **WireMock**: Docker container (`wiremock/wiremock:3.13.2`) via testcontainers
+//! - **`WireMock`**: Docker container (`wiremock/wiremock:3.13.2`) via testcontainers
 //! - **Test fixtures**: `HttpSink*Fixture` structs configure batch mode, metadata, topics
 //!   via environment variables that override `config.toml` fields
 //!
@@ -98,7 +98,7 @@
 //! sets URL, method, timeout, retries, stream/topic, and schema. Specialized fixtures
 //! (NDJSON, JSON array, raw, no-metadata, multi-topic) override specific fields.
 //!
-//! **WireMock Container**:
+//! **`WireMock` Container**:
 //! Accepts all POSTs to `/ingest` (via `accept-ingest.json` mapping). Exposes
 //! `/__admin/requests` for polling received requests. The container uses a bind mount
 //! for mappings and a health check wait strategy for readiness.
@@ -136,9 +136,9 @@
 //!
 //! ## Success Criteria
 //!
-//! - **All 4 batch modes**: Messages arrive in correct format (individual, ndjson, json_array, raw)
+//! - **All 4 batch modes**: Messages arrive in correct format (individual, ndjson, `json_array`, raw)
 //! - **Metadata envelope**: Present when `include_metadata=true`, absent when `false`
-//! - **Content types**: `application/json` (individual/json_array), `application/x-ndjson`,
+//! - **Content types**: `application/json` (`individual/json_array`), `application/x-ndjson`,
 //!   `application/octet-stream` (raw)
 //! - **Offset ordering**: Sequential, contiguous offsets in metadata
 //! - **Multi-topic routing**: `iggy_topic` metadata matches source topic for each message
@@ -150,10 +150,10 @@
 //!   deployment patterns, retry strategy, connection pooling, message flow
 //! - **Connector Runtime**: `runtime/src/sink.rs` — `setup_sink_consumers()`,
 //!   `spawn_consume_tasks()`, `consume_messages()`, FFI boundary
-//! - **SDK Macro**: `sdk/src/sink.rs` — `sink_connector!` macro, `SinkContainer`, DashMap
-//! - **Fixtures**: `tests/http/fixtures/`: WireMock container, fixture structs
-//! - **PR**: https://github.com/apache/iggy/pull/2925
-//! - **Discussion**: https://github.com/apache/iggy/discussions/2919
+//! - **SDK Macro**: `sdk/src/sink.rs` — `sink_connector!` macro, `SinkContainer`, `DashMap`
+//! - **Fixtures**: `tests/http/fixtures/`: `WireMock` container, fixture structs
+//! - **PR**: <https://github.com/apache/iggy/pull/2925>
+//! - **Discussion**: <https://github.com/apache/iggy/discussions/2919>
 //!
 //! ## Known Limitations
 //!
@@ -173,7 +173,7 @@
 //! - **2026-03-12**: Code review rounds 3+4 (double-review protocol). Fixed: magic string
 //!   match arms replaced with constants (M9).
 //! - **2026-03-20**: Maintainer review (hubcio). Addressed 13 items: consuming iterator,
-//!   DRY refactor, pre-built HeaderMap, HashSet status codes, UUID v8, iggy headers forwarding,
+//!   DRY refactor, pre-built `HeaderMap`, `HashSet` status codes, UUID v8, iggy headers forwarding,
 //!   overlap warning, latency docs, test doc trimming, config cleanup.
 
 use super::TEST_MESSAGE_COUNT;
@@ -775,7 +775,7 @@ async fn individual_messages_have_sequential_offsets(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     // Step 1: Build 5 messages (more than default 3 to better test ordering)
-    let mut messages: Vec<IggyMessage> = (0..5)
+    let mut messages: Vec<IggyMessage> = (0_usize..5)
         .map(|i| {
             let payload =
                 serde_json::to_vec(&serde_json::json!({"idx": i})).expect("Failed to serialize");
@@ -824,7 +824,7 @@ async fn individual_messages_have_sequential_offsets(
         .collect();
 
     // Step 5: Sort and verify contiguous offsets (delivery order may vary)
-    offsets.sort();
+    offsets.sort_unstable();
     assert_eq!(
         offsets.len(),
         5,

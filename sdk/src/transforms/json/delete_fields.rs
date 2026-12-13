@@ -15,23 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata, transforms::delete_fields::DeleteFields,
-};
+use crate::{DecodedMessage, Payload, transforms::delete_fields::DeleteFields};
 use simd_json::OwnedValue;
 
 impl DeleteFields {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
-            return Ok(Some(message));
+            return message;
         };
 
         map.retain(|k, v| !self.should_remove(k, v));
-        Ok(Some(message))
+        message
     }
 }
 
@@ -56,7 +50,7 @@ mod tests {
             r#"{"field1": "value1", "field2": "value2", "field3": 42, "field4": true}"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -86,7 +80,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -105,7 +99,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"field1": "value1", "field2": "value2", "field3": 42}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -120,7 +114,7 @@ mod tests {
         let transform = DeleteFields::new(DeleteFieldsConfig { fields: vec![] });
         let msg = create_test_message(r#"{"field1": "value1", "field2": "value2"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

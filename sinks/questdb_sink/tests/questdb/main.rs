@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks delivery, schema mapping and acknowledgements against a live database.
+
+#![expect(
+    unused_results,
+    clippy::panic,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::shadow_unrelated,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod questdb_sink;
 

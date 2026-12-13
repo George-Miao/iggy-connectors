@@ -42,11 +42,7 @@ async fn root_endpoint_returns_welcome_message(harness: &TestHarness) {
         .http_url();
     let client = Client::new();
 
-    let response = client
-        .get(format!("{}/", api_address))
-        .send()
-        .await
-        .unwrap();
+    let response = client.get(format!("{api_address}/")).send().await.unwrap();
 
     assert_eq!(response.status(), 200);
     let body = response.text().await.unwrap();
@@ -65,7 +61,7 @@ async fn health_endpoint_returns_healthy(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/health", api_address))
+        .get(format!("{api_address}/health"))
         .send()
         .await
         .unwrap();
@@ -87,7 +83,7 @@ async fn stats_endpoint_returns_runtime_stats(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/stats", api_address))
+        .get(format!("{api_address}/stats"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -116,7 +112,7 @@ async fn metrics_endpoint_returns_prometheus_format(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/metrics", api_address))
+        .get(format!("{api_address}/metrics"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -143,7 +139,7 @@ async fn sources_endpoint_returns_list(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/sources", api_address))
+        .get(format!("{api_address}/sources"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -166,7 +162,7 @@ async fn sinks_endpoint_returns_list(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -189,7 +185,7 @@ async fn api_key_authentication_required(harness: &TestHarness) {
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/stats", api_address))
+        .get(format!("{api_address}/stats"))
         .send()
         .await
         .unwrap();
@@ -197,7 +193,7 @@ async fn api_key_authentication_required(harness: &TestHarness) {
     assert_eq!(response.status(), 401);
 
     let response = client
-        .get(format!("{}/metrics", api_address))
+        .get(format!("{api_address}/metrics"))
         .send()
         .await
         .unwrap();
@@ -205,7 +201,7 @@ async fn api_key_authentication_required(harness: &TestHarness) {
     assert_eq!(response.status(), 401);
 
     let response = client
-        .get(format!("{}/sources", api_address))
+        .get(format!("{api_address}/sources"))
         .send()
         .await
         .unwrap();
@@ -213,7 +209,7 @@ async fn api_key_authentication_required(harness: &TestHarness) {
     assert_eq!(response.status(), 401);
 
     let response = client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .send()
         .await
         .unwrap();
@@ -233,7 +229,7 @@ async fn api_key_authentication_rejected_with_invalid_key(harness: &TestHarness)
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/stats", api_address))
+        .get(format!("{api_address}/stats"))
         .header("api-key", "invalid-key")
         .send()
         .await
@@ -242,7 +238,7 @@ async fn api_key_authentication_rejected_with_invalid_key(harness: &TestHarness)
     assert_eq!(response.status(), 401);
 
     let response = client
-        .get(format!("{}/metrics", api_address))
+        .get(format!("{api_address}/metrics"))
         .header("api-key", "wrong-api-key")
         .send()
         .await

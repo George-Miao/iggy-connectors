@@ -52,7 +52,10 @@ async fn given_an_avro_stream_when_the_sink_consumes_should_receive_json_payload
         .map(|index| {
             IggyMessage::builder()
                 .id((index + 1) as u128)
-                .payload(Bytes::from(avro_datum(&schema, index as i64)))
+                .payload(Bytes::from(avro_datum(
+                    &schema,
+                    i64::try_from(index).unwrap(),
+                )))
                 .build()
                 .expect("failed to build the message")
         })

@@ -58,8 +58,7 @@ pub struct QuickwitSearchResponse {
 }
 
 pub struct QuickwitContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     mapped_port: u16,
 }
 
@@ -104,7 +103,7 @@ impl QuickwitContainer {
         info!("Quickwit container mapped to port {mapped_port}");
 
         Ok(Self {
-            container,
+            _container: container,
             mapped_port,
         })
     }
@@ -262,8 +261,7 @@ pub trait QuickwitOps: Sync {
             }
             Err(TestBinaryError::InvalidState {
                 message: format!(
-                    "Expected {} documents but got {} after {} poll attempts",
-                    expected_count, last_count, DEFAULT_POLL_ATTEMPTS
+                    "Expected {expected_count} documents but got {last_count} after {DEFAULT_POLL_ATTEMPTS} poll attempts"
                 ),
             })
         }
@@ -272,7 +270,7 @@ pub trait QuickwitOps: Sync {
 
 fn get_index_config(index_id: &str) -> String {
     format!(
-        r#"
+        r"
 version: 0.8
 index_id: {index_id}
 doc_mapping:
@@ -300,7 +298,7 @@ doc_mapping:
 retention:
   period: 7 days
   schedule: daily
-"#
+"
     )
 }
 

@@ -46,7 +46,7 @@ impl Sink for S3Sink {
 
         self.validate_and_parse_config()?;
 
-        let bucket = crate::client::create_bucket(&self.config).await?;
+        let bucket = crate::client::create_bucket(&self.config)?;
         self.check_write_access(&bucket).await?;
         self.bucket = Some(bucket);
 
@@ -84,21 +84,14 @@ impl Sink for S3Sink {
 
         {
             let mut state = self.state.lock().await;
-            state.messages_received += batch_size;
+            state.received += batch_size;
         }
-
-        let buffer_arc = self
-            .buffers
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(FileBuffer::new())))
-            .clone();
 
         let mut processed = 0u64;
         let result = self
             .process_messages_inner(
                 bucket,
                 &key,
-                &buffer_arc,
                 topic_metadata,
                 &messages_metadata,
                 messages,
@@ -110,7 +103,7 @@ impl Sink for S3Sink {
             let lost = batch_size - processed;
             if lost > 0 {
                 let mut state = self.state.lock().await;
-                state.messages_lost += lost;
+                state.lost += lost;
                 error!(
                     "S3 sink ID: {} lost {lost} messages from batch of {batch_size} for {}/{}/{}: {e}",
                     self.id,
@@ -118,6 +111,7 @@ impl Sink for S3Sink {
                     topic_metadata.topic,
                     messages_metadata.partition_id,
                 );
+                drop(state);
             }
         }
 
@@ -137,7 +131,7 @@ impl Sink for S3Sink {
         info!("Closing S3 sink connector with ID: {}", self.id);
 
         if let Some(bucket) = &self.bucket {
-            for entry in self.buffers.iter() {
+            for entry in &self.buffers {
                 let key = entry.key().clone();
                 let buffer_arc = entry.value().clone();
                 let flush_payload = {
@@ -166,7 +160,7 @@ impl Sink for S3Sink {
             let pending: u64 = self
                 .buffers
                 .iter()
-                .map(|e| e.value().try_lock().map(|b| b.message_count()).unwrap_or(0))
+                .map(|e| e.value().try_lock().map_or(0, |b| b.message_count()))
                 .sum();
             if pending > 0 {
                 warn!(
@@ -179,8 +173,9 @@ impl Sink for S3Sink {
         let state = self.state.lock().await;
         info!(
             "S3 sink ID: {} closed. received={}, uploaded={}, lost={}",
-            self.id, state.messages_received, state.messages_uploaded, state.messages_lost,
+            self.id, state.received, state.uploaded, state.lost,
         );
+        drop(state);
 
         Ok(())
     }
@@ -229,11 +224,7 @@ impl S3Sink {
         retry_async(
             policy,
             &format!("S3 sink ID: {} abort write probe", self.id),
-            |error| match error {
-                S3Error::HttpFailWithBody(status, _) => is_retriable_status(*status),
-                S3Error::Reqwest(_) => true,
-                _ => false,
-            },
+            |error| matches!(error, S3Error::Reqwest(_)) || matches!(error,S3Error::HttpFailWithBody(status, _) if is_retriable_status(*status)),
             || bucket.abort_upload(&probe_key, &upload.upload_id),
         )
         .await
@@ -243,17 +234,21 @@ impl S3Sink {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn process_messages_inner(
         &self,
         bucket: &s3::Bucket,
         key: &BufferKey,
-        buffer_arc: &Arc<tokio::sync::Mutex<FileBuffer>>,
         topic_metadata: &TopicMetadata,
         messages_metadata: &MessagesMetadata,
         messages: Vec<ConsumedMessage>,
         processed: &mut u64,
     ) -> Result<(), Error> {
+        let buffer_arc = self
+            .buffers
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(FileBuffer::new())))
+            .clone();
+
         for message in messages {
             let resolved = self.resolved();
             let (offset, timestamp) = (message.offset, message.timestamp);
@@ -347,7 +342,8 @@ impl S3Sink {
                     self.id, payload.s3_key, payload.msg_count, uploaded_bytes,
                 );
                 let mut state = self.state.lock().await;
-                state.messages_uploaded += payload.msg_count;
+                state.uploaded += payload.msg_count;
+                drop(state);
                 Ok(())
             }
             Err(e) => {
@@ -360,7 +356,7 @@ impl S3Sink {
                     payload.last_offset,
                 );
                 let mut state = self.state.lock().await;
-                state.messages_lost += payload.msg_count;
+                state.lost += payload.msg_count;
 
                 self.write_lost_marker(
                     bucket,
@@ -371,6 +367,7 @@ impl S3Sink {
                     &e,
                 )
                 .await;
+                drop(state);
 
                 Err(e)
             }
@@ -456,11 +453,15 @@ impl S3Sink {
     }
 }
 
-fn is_retriable_status(status: u16) -> bool {
+const fn is_retriable_status(status: u16) -> bool {
     status >= 500 || status == 408 || status == 429
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Tests compare request snapshots before and after the final flush"
+)]
 mod tests {
     use iggy_connector_sdk::{Payload, Schema};
     use wiremock::matchers::{any, method, path, query_param};
@@ -572,79 +573,89 @@ mod tests {
                         ["{\"value\":0}{\"value\":1}", "{\"value\":2}"],
                     ),
                 ] {
-                    let server = MockServer::start().await;
-                    mock_write_probe(&server, "data/.iggy-sink-probe").await;
-                    Mock::given(method("PUT"))
-                        .respond_with(ResponseTemplate::new(200))
-                        .expect(2)
-                        .mount(&server)
-                        .await;
-                    let config = S3SinkConfig {
-                        endpoint: Some(server.uri()),
-                        access_key_id: Some("test-access-key".into()),
-                        secret_access_key: Some("test-secret-key".into()),
-                        path_template: "{stream}/{topic}".to_string(),
-                        file_rotation: FileRotation::Messages,
-                        max_messages_per_file: Some(2),
-                        output_format: format.to_string(),
-                        compression,
-                        include_metadata: false,
-                        ..test_config()
-                    };
-                    let mut sink = S3Sink::new(1, config);
-                    sink.open().await.unwrap();
-                    sink.consume(
-                        &TopicMetadata {
-                            stream: "events".to_string(),
-                            topic: "messages".to_string(),
-                        },
-                        raw_metadata(),
-                        (0..3).map(raw_message).collect(),
-                    )
-                    .await
-                    .unwrap();
-                    let requests = server.received_requests().await.unwrap();
-                    let puts = requests.iter().filter(|request| request.method == "PUT");
-                    assert_eq!(
-                        puts.count(),
-                        1,
-                        "Only the full buffer should be uploaded before close"
-                    );
-                    sink.close().await.unwrap();
-                    let requests = server.received_requests().await.unwrap();
-                    for request in &requests {
-                        assert!(!request.headers.contains_key("content-encoding"));
-                    }
-                    let uploads: Vec<_> = requests
-                        .iter()
-                        .filter(|request| request.method == "PUT")
-                        .collect();
-                    assert_eq!(uploads.len(), 2);
-                    for (index, request) in uploads.iter().enumerate() {
-                        let (start, end) = if index == 0 { (0, 1) } else { (2, 2) };
-                        let object = format!("00000-{start:020}-{end:020}.{extension}{suffix}");
-                        let content_length: usize = request.headers["content-length"]
-                            .to_str()
-                            .unwrap()
-                            .parse()
-                            .unwrap();
-                        assert_eq!(
-                            request.url.path(),
-                            format!("/test-bucket/data/events/messages/{object}")
-                        );
-                        assert_eq!(request.headers["content-type"], "application/octet-stream");
-                        assert_eq!(content_length, request.body.len());
-                        assert_eq!(
-                            compression.decode(&request.body),
-                            expected[index].as_bytes()
-                        );
-                    }
-                    let state = sink.state.lock().await;
-                    assert_eq!(state.messages_uploaded, 3);
-                    assert_eq!(state.messages_lost, 0);
+                    assert_rotated_files(compression, suffix, format, extension, expected).await;
                 }
             }
         });
+    }
+
+    async fn assert_rotated_files(
+        compression: Compression,
+        suffix: &str,
+        format: &str,
+        extension: &str,
+        expected: [&str; 2],
+    ) {
+        let server = MockServer::start().await;
+        mock_write_probe(&server, "data/.iggy-sink-probe").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let config = S3SinkConfig {
+            endpoint: Some(server.uri()),
+            access_key_id: Some("test-access-key".into()),
+            secret_access_key: Some("test-secret-key".into()),
+            path_template: "{stream}/{topic}".to_string(),
+            file_rotation: FileRotation::Messages,
+            max_messages_per_file: Some(2),
+            output_format: format.to_string(),
+            compression,
+            include_metadata: false,
+            ..test_config()
+        };
+        let mut sink = S3Sink::new(1, config);
+        sink.open().await.unwrap();
+        sink.consume(
+            &TopicMetadata {
+                stream: "events".to_string(),
+                topic: "messages".to_string(),
+            },
+            raw_metadata(),
+            (0..3).map(raw_message).collect(),
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let puts = requests.iter().filter(|request| request.method == "PUT");
+        assert_eq!(
+            puts.count(),
+            1,
+            "Only the full buffer should be uploaded before close"
+        );
+        sink.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests {
+            assert!(!request.headers.contains_key("content-encoding"));
+        }
+        let uploads: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .collect();
+        assert_eq!(uploads.len(), 2);
+        for (index, request) in uploads.iter().enumerate() {
+            let (start, end) = if index == 0 { (0, 1) } else { (2, 2) };
+            let object = format!("00000-{start:020}-{end:020}.{extension}{suffix}");
+            let content_length: usize = request.headers["content-length"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                request.url.path(),
+                format!("/test-bucket/data/events/messages/{object}")
+            );
+            assert_eq!(request.headers["content-type"], "application/octet-stream");
+            assert_eq!(content_length, request.body.len());
+            assert_eq!(
+                compression.decode(&request.body),
+                expected[index].as_bytes()
+            );
+        }
+        let state = sink.state.lock().await;
+        assert_eq!(state.uploaded, 3);
+        assert_eq!(state.lost, 0);
     }
 
     #[test]
@@ -701,8 +712,8 @@ mod tests {
                     assert_eq!(compression.decode(&request.body), b"{\"value\":0}");
                 }
                 let state = sink.state.lock().await;
-                assert_eq!(state.messages_uploaded, 1);
-                assert_eq!(state.messages_lost, 0);
+                assert_eq!(state.uploaded, 1);
+                assert_eq!(state.lost, 0);
             }
         });
     }
@@ -762,8 +773,8 @@ mod tests {
                 let marker = std::str::from_utf8(&uploads[1].body).unwrap();
                 assert!(marker.starts_with("offset_range: 0-0\nmessage_count: 1\nerror:"));
                 let state = sink.state.lock().await;
-                assert_eq!(state.messages_uploaded, 0);
-                assert_eq!(state.messages_lost, 1);
+                assert_eq!(state.uploaded, 0);
+                assert_eq!(state.lost, 1);
             }
         });
     }
@@ -802,8 +813,8 @@ mod tests {
                 assert_eq!(requests.len(), expected_attempts);
                 assert!(requests.iter().all(|request| request.method == "POST"));
                 let state = sink.state.lock().await;
-                assert_eq!(state.messages_received, 0);
-                assert_eq!(state.messages_lost, 0);
+                assert_eq!(state.received, 0);
+                assert_eq!(state.lost, 0);
             }
         });
     }
@@ -869,8 +880,8 @@ mod tests {
                 "/test-bucket/allowed/events/messages/00000-00000000000000000000-00000000000000000000.bin"
             );
             let state = sink.state.lock().await;
-            assert_eq!(state.messages_uploaded, 1);
-            assert_eq!(state.messages_lost, 0);
+            assert_eq!(state.uploaded, 1);
+            assert_eq!(state.lost, 0);
         });
     }
 
@@ -1258,10 +1269,10 @@ mod tests {
                     .await;
                 assert!(matches!(result, Err(Error::CannotStoreData(_))));
                 let state = sink.state.lock().await;
-                assert_eq!(state.messages_received, TOTAL_MESSAGES);
-                assert_eq!(state.messages_uploaded, 0);
+                assert_eq!(state.received, TOTAL_MESSAGES);
+                assert_eq!(state.uploaded, 0);
                 assert_eq!(
-                    state.messages_lost, TOTAL_MESSAGES,
+                    state.lost, TOTAL_MESSAGES,
                     "Upload failure must count the flushed buffer and unprocessed tail once, with {previously_buffered} previously buffered messages"
                 );
             }
@@ -1285,9 +1296,7 @@ mod tests {
                 max_attempts: Some(0),
                 ..test_config()
             };
-            let bucket = crate::client::create_bucket(&config)
-                .await
-                .expect("Create test client");
+            let bucket = crate::client::create_bucket(&config).expect("Create test client");
             let mut sink = S3Sink::new(1, config);
             sink.validate_and_parse_config()
                 .expect("Valid configuration");
@@ -1442,7 +1451,7 @@ mod tests {
     #[test]
     fn validate_rejects_empty_bucket() {
         let config = S3SinkConfig {
-            bucket: "".to_string(),
+            bucket: String::new(),
             ..test_config()
         };
         let mut sink = S3Sink::new(1, config);
@@ -1452,7 +1461,7 @@ mod tests {
     #[test]
     fn validate_rejects_empty_region() {
         let config = S3SinkConfig {
-            region: "".to_string(),
+            region: String::new(),
             ..test_config()
         };
         let mut sink = S3Sink::new(1, config);
@@ -1462,7 +1471,7 @@ mod tests {
     #[test]
     fn validate_rejects_empty_path_template() {
         let config = S3SinkConfig {
-            path_template: "".to_string(),
+            path_template: String::new(),
             ..test_config()
         };
         let mut sink = S3Sink::new(1, config);

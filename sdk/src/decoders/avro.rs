@@ -23,11 +23,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{error, info};
 
+/// Decoding options for Avro.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvroConfig {
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Inline Avro schema, preferred over the file path.
     pub schema_json: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Return a JSON document instead of the encoded bytes.
     pub extract_as_json: bool,
 }
 
@@ -42,6 +47,7 @@ impl Default for AvroConfig {
     }
 }
 
+/// Reads messages encoded as Avro.
 pub struct AvroStreamDecoder {
     config: AvroConfig,
     schema: Option<AvroSchema>,
@@ -60,6 +66,10 @@ impl AvroStreamDecoder {
         decoder
     }
 
+    /// Build the codec and report configuration errors.
+    ///
+    /// # Errors
+    /// Returns an error if the mappings or schema cannot be loaded.
     pub fn try_new(config: AvroConfig) -> Result<Self, Error> {
         let mut decoder = Self {
             config,
@@ -69,10 +79,16 @@ impl AvroStreamDecoder {
         Ok(decoder)
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(AvroConfig::default())
     }
 
+    /// Replace the codec settings.
+    ///
+    /// # Errors
+    /// Returns an error if the new configuration or schema is invalid.
     pub fn update_config(&mut self, config: AvroConfig) -> Result<(), Error> {
         let old_config = std::mem::replace(&mut self.config, config);
         if let Err(e) = self.load_schema() {
@@ -161,7 +177,7 @@ impl AvroStreamDecoder {
             Error::CannotDecode(Schema::Avro)
         })?;
 
-        #[allow(
+        #[expect(
             clippy::disallowed_methods,
             reason = "serde_json writes each key of an object once"
         )]
@@ -171,10 +187,6 @@ impl AvroStreamDecoder {
         })?;
 
         Ok(self.apply_field_transformations(Payload::Json(json_value)))
-    }
-
-    fn decode_as_raw(&self, payload: Vec<u8>) -> Result<Payload, Error> {
-        Ok(Payload::Avro(payload))
     }
 
     fn apply_field_transformations(&self, payload: Payload) -> Payload {
@@ -199,7 +211,7 @@ impl StreamDecoder for AvroStreamDecoder {
         if self.config.extract_as_json {
             self.decode_as_json(&payload)
         } else {
-            self.decode_as_raw(payload)
+            Ok(Payload::Avro(payload))
         }
     }
 }
@@ -299,7 +311,7 @@ mod tests {
         let avro_data = encode_test_avro_data(&schema_json);
 
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("name".to_string(), "full_name".to_string());
+        let _: Option<_> = field_mappings.insert("name".to_string(), "full_name".to_string());
 
         let config = AvroConfig {
             schema_json: Some(schema_json),
@@ -384,7 +396,7 @@ mod tests {
     fn update_config_should_rollback_on_invalid_schema() {
         let valid_schema = create_test_schema_json();
         let mut decoder = AvroStreamDecoder::new(AvroConfig {
-            schema_json: Some(valid_schema.clone()),
+            schema_json: Some(valid_schema),
             extract_as_json: true,
             ..AvroConfig::default()
         });

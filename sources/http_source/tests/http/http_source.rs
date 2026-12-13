@@ -52,7 +52,7 @@ async fn webhook_post_produces_message_to_iggy(harness: &TestHarness, fixture: H
         .post(fixture.webhook_url(GITHUB_ENDPOINT_ID))
         .header(
             GITHUB_HMAC_HEADER,
-            fixture.github_signature(body.as_bytes()),
+            HttpSourceFixture::github_signature(body.as_bytes()),
         )
         .header("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958")
         .body(body)
@@ -181,7 +181,7 @@ async fn two_instances_share_one_listener(harness: &TestHarness, fixture: HttpSo
         .post(fixture.webhook_url(GITHUB_ENDPOINT_ID))
         .header(
             GITHUB_HMAC_HEADER,
-            fixture.github_signature(github_body.as_bytes()),
+            HttpSourceFixture::github_signature(github_body.as_bytes()),
         )
         .body(github_body)
         .send()
@@ -360,7 +360,7 @@ async fn revoked_static_endpoint_stays_revoked_across_restart(
         .post(fixture.webhook_url(GITHUB_ENDPOINT_ID))
         .header(
             GITHUB_HMAC_HEADER,
-            fixture.github_signature(body.as_bytes()),
+            HttpSourceFixture::github_signature(body.as_bytes()),
         )
         .body(body)
         .send()
@@ -398,7 +398,7 @@ async fn revoked_static_endpoint_stays_revoked_across_restart(
         .post(fixture.webhook_url(GITHUB_ENDPOINT_ID))
         .header(
             GITHUB_HMAC_HEADER,
-            fixture.github_signature(body.as_bytes()),
+            HttpSourceFixture::github_signature(body.as_bytes()),
         )
         .body(body)
         .send()
@@ -438,15 +438,12 @@ async fn wait_for_gateway(http: &Client, fixture: &HttpSourceFixture) {
             && response.status() == StatusCode::OK
             && let Ok(health) = response.json::<Value>().await
         {
-            let joined: Vec<&str> = health["instances"]
-                .as_array()
-                .map(|instances| {
-                    instances
-                        .iter()
-                        .filter_map(|instance| instance["instance"].as_str())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let joined: Vec<&str> = health["instances"].as_array().map_or_default(|instances| {
+                instances
+                    .iter()
+                    .filter_map(|instance| instance["instance"].as_str())
+                    .collect()
+            });
             if joined.contains(&GITHUB_INSTANCE) && joined.contains(&PARTNER_INSTANCE) {
                 return;
             }
@@ -522,7 +519,7 @@ fn registry_state_path(harness: &TestHarness) -> PathBuf {
 /// `submitted` goes red at random.
 ///
 /// Waiting for the file to merely change is not enough either: a flush already in
-/// flight would satisfy that without carrying the mutation. MessagePack stores
+/// flight would satisfy that without carrying the mutation. `MessagePack` stores
 /// strings as a length prefix followed by their raw bytes, so `marker` appears
 /// verbatim once the mutation carrying it has landed.
 async fn wait_for_registry_on_disk(state_path: &Path, marker: &str) {

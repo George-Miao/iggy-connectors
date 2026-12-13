@@ -57,8 +57,7 @@ async fn start_and_init_container(
         return Err(TestBinaryError::FixtureSetup {
             fixture_type: "ClickHouseSink".to_string(),
             message: format!(
-                "ClickHouse did not become healthy after {} attempts",
-                HEALTH_CHECK_ATTEMPTS
+                "ClickHouse did not become healthy after {HEALTH_CHECK_ATTEMPTS} attempts"
             ),
         });
     }
@@ -106,7 +105,7 @@ fn base_envs(container: &ClickHouseContainer, schema: &str) -> HashMap<String, S
     );
     envs.insert(
         ENV_SINK_STREAMS_0_TOPICS.to_string(),
-        format!("[{}]", DEFAULT_TEST_TOPIC),
+        format!("[{DEFAULT_TEST_TOPIC}]"),
     );
     envs.insert(ENV_SINK_STREAMS_0_SCHEMA.to_string(), schema.to_string());
     envs.insert(
@@ -122,7 +121,7 @@ fn base_envs(container: &ClickHouseContainer, schema: &str) -> HashMap<String, S
 
 // ── JSONEachRow fixture ───────────────────────────────────────────────────────
 
-/// ClickHouse sink fixture using the default `json_each_row` insert format.
+/// `ClickHouse` sink fixture using the default `json_each_row` insert format.
 pub struct ClickHouseSinkFixture {
     pub container: ClickHouseContainer,
     pub http_client: HttpClient,
@@ -171,10 +170,10 @@ impl TestFixture for ClickHouseSinkFixture {
 
 // ── RowBinary fixture ─────────────────────────────────────────────────────────
 
-/// ClickHouse sink fixture using `row_binary` insert format.
+/// `ClickHouse` sink fixture using `row_binary` insert format.
 ///
 /// The connector fetches the table schema at startup and serialises each JSON
-/// message to ClickHouse's RowBinaryWithDefaults wire format.
+/// message to `ClickHouse`'s `RowBinaryWithDefaults` wire format.
 pub struct ClickHouseSinkRowBinaryFixture {
     inner: ClickHouseSinkFixture,
 }
@@ -208,9 +207,9 @@ impl TestFixture for ClickHouseSinkRowBinaryFixture {
 
 // ── String (CSV) passthrough fixture ─────────────────────────────────────────
 
-/// ClickHouse sink fixture using `string` insert format with CSV sub-format.
+/// `ClickHouse` sink fixture using `string` insert format with CSV sub-format.
 ///
-/// Payloads are raw CSV bytes forwarded directly to ClickHouse without any
+/// Payloads are raw CSV bytes forwarded directly to `ClickHouse` without any
 /// parsing by the connector.
 pub struct ClickHouseSinkStringFixture {
     inner: ClickHouseSinkFixture,

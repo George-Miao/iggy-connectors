@@ -32,7 +32,7 @@
 //! integers, the fixed-width lowercase hex of `to_bits()` for floats, `true` or
 //! `false` for bool bytes 1 and 0 (two hex digits for any other byte), and
 //! unpadded base64url for raw keys. No generated part contains a `.`, which
-//! Elasticsearch and OpenSearch would read as an object path.
+//! Elasticsearch and `OpenSearch` would read as an object path.
 
 use base64::display::Base64Display;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -75,7 +75,17 @@ impl Display for HeaderName<'_> {
                 write!(f, "~{kind}:")?;
                 write_hex(f, bytes.iter().rev())
             }
-            kind => {
+            kind @ (HeaderKind::Bool
+            | HeaderKind::Int8
+            | HeaderKind::Int16
+            | HeaderKind::Int32
+            | HeaderKind::Int64
+            | HeaderKind::Int128
+            | HeaderKind::Uint8
+            | HeaderKind::Uint16
+            | HeaderKind::Uint32
+            | HeaderKind::Uint64
+            | HeaderKind::Uint128) => {
                 write!(f, "~{kind}:")?;
                 write_scalar(f, key)
             }
@@ -118,11 +128,25 @@ pub struct JsonHeaderValue<'a>(pub &'a HeaderValue);
 
 impl JsonHeaderValue<'_> {
     /// The `data_encoding` that [`JsonHeaderValue`] writes for this value.
+    #[must_use]
     pub fn data_encoding(&self) -> &'static str {
         match self.0.kind() {
             HeaderKind::Raw => DATA_ENCODING_BASE64,
             HeaderKind::String if self.0.as_str().is_err() => DATA_ENCODING_BASE64,
-            _ => DATA_ENCODING_UTF8,
+            HeaderKind::String
+            | HeaderKind::Bool
+            | HeaderKind::Int8
+            | HeaderKind::Int16
+            | HeaderKind::Int32
+            | HeaderKind::Int64
+            | HeaderKind::Int128
+            | HeaderKind::Uint8
+            | HeaderKind::Uint16
+            | HeaderKind::Uint32
+            | HeaderKind::Uint64
+            | HeaderKind::Uint128
+            | HeaderKind::Float32
+            | HeaderKind::Float64 => DATA_ENCODING_UTF8,
         }
     }
 }
@@ -161,7 +185,17 @@ impl Display for HeaderData<'_> {
                 Some(bits) => write!(f, "{}", f64::from_le_bytes(bits)),
                 None => write_hex(f, bytes),
             },
-            _ => write_scalar(f, value),
+            HeaderKind::Bool
+            | HeaderKind::Int8
+            | HeaderKind::Int16
+            | HeaderKind::Int32
+            | HeaderKind::Int64
+            | HeaderKind::Int128
+            | HeaderKind::Uint8
+            | HeaderKind::Uint16
+            | HeaderKind::Uint32
+            | HeaderKind::Uint64
+            | HeaderKind::Uint128 => write_scalar(f, value),
         }
     }
 }
@@ -314,11 +348,11 @@ mod tests {
     #[test]
     fn given_headers_should_serialize_names_as_map_keys() {
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("1").unwrap(),
             HeaderValue::try_from("a").unwrap(),
         );
-        headers.insert(HeaderKey::from(1i32), HeaderValue::from(7i32));
+        let _: Option<_> = headers.insert(HeaderKey::from(1i32), HeaderValue::from(7i32));
 
         let json = serde_json::to_value(JsonHeaders(&headers)).unwrap();
 
@@ -334,11 +368,11 @@ mod tests {
     #[test]
     fn given_binary_values_should_serialize_standard_base64() {
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("raw").unwrap(),
             value(HeaderKind::Raw, &[0xfb, 0xff]),
         );
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("lossy").unwrap(),
             value(HeaderKind::String, &[0xff, 0xfe]),
         );
@@ -358,7 +392,7 @@ mod tests {
     #[test]
     fn given_bool_byte_two_value_should_serialize_hex_not_true() {
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("flag").unwrap(),
             value(HeaderKind::Bool, &[2]),
         );
@@ -371,19 +405,19 @@ mod tests {
     #[test]
     fn given_float_values_should_serialize_decimal_text() {
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("f32").unwrap(),
             HeaderValue::from(1.5f32),
         );
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("f64").unwrap(),
             HeaderValue::from(-0.25f64),
         );
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("nan").unwrap(),
             HeaderValue::from(f64::NAN),
         );
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::try_from("negative_zero").unwrap(),
             HeaderValue::from(-0.0f32),
         );
@@ -405,7 +439,8 @@ mod tests {
     #[test]
     fn given_headers_should_serialize_through_simd_json() {
         let mut headers = BTreeMap::new();
-        headers.insert(HeaderKey::from(1i32), HeaderValue::try_from("a").unwrap());
+        let _: Option<_> =
+            headers.insert(HeaderKey::from(1i32), HeaderValue::try_from("a").unwrap());
 
         let value = simd_json::serde::to_owned_value(JsonHeaders(&headers)).unwrap();
         let text = simd_json::to_string(&value).unwrap();

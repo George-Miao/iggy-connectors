@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{Transform, TransformType};
-use crate::{DecodedMessage, Error, Payload, TopicMetadata};
+use crate::{DecodedMessage, Error, TopicMetadata};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use simd_json::OwnedValue;
@@ -24,7 +24,7 @@ use simd_json::prelude::{TypedArrayValue, TypedObjectValue, TypedScalarValue, Va
 use std::collections::HashSet;
 
 /// Pattern matching for field keys with various string matching strategies
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyPattern<T = String> {
     /// Exact string match
@@ -41,28 +41,32 @@ pub enum KeyPattern<T = String> {
 
 impl KeyPattern<String> {
     /// Compiles string patterns into regex patterns for efficient matching
+    ///
+    /// # Errors
+    /// Returns an error if the filter expression is invalid.
     pub fn compile(self) -> Result<KeyPattern<Regex>, Error> {
         Ok(match self {
-            KeyPattern::Regex(pattern) => {
+            Self::Regex(pattern) => {
                 KeyPattern::Regex(Regex::new(&pattern).map_err(|_| Error::InvalidConfig)?)
             }
-            KeyPattern::Exact(s) => KeyPattern::Exact(s),
-            KeyPattern::StartsWith(s) => KeyPattern::StartsWith(s),
-            KeyPattern::EndsWith(s) => KeyPattern::EndsWith(s),
-            KeyPattern::Contains(s) => KeyPattern::Contains(s),
+            Self::Exact(s) => KeyPattern::Exact(s),
+            Self::StartsWith(s) => KeyPattern::StartsWith(s),
+            Self::EndsWith(s) => KeyPattern::EndsWith(s),
+            Self::Contains(s) => KeyPattern::Contains(s),
         })
     }
 }
 
 impl KeyPattern<Regex> {
     /// Checks if a key matches this pattern
+    #[must_use]
     pub fn matches(&self, k: &str) -> bool {
         match self {
-            KeyPattern::Exact(s) => k == s,
-            KeyPattern::StartsWith(s) => k.starts_with(s),
-            KeyPattern::EndsWith(s) => k.ends_with(s),
-            KeyPattern::Contains(s) => k.contains(s),
-            KeyPattern::Regex(re) => re.is_match(k),
+            Self::Exact(s) => k == s,
+            Self::StartsWith(s) => k.starts_with(s),
+            Self::EndsWith(s) => k.ends_with(s),
+            Self::Contains(s) => k.contains(s),
+            Self::Regex(re) => re.is_match(k),
         }
     }
 }
@@ -101,8 +105,14 @@ pub enum ValuePattern<T = String> {
 
 impl ValuePattern<String> {
     /// Compiles string patterns into regex patterns for efficient matching
+    ///
+    /// # Errors
+    /// Returns an error if the filter expression is invalid.
     pub fn compile(self) -> Result<ValuePattern<Regex>, Error> {
-        use ValuePattern::*;
+        use ValuePattern::{
+            Between, Contains, Equals, GreaterThan, IsArray, IsBoolean, IsNotNull, IsNull,
+            IsNumber, IsObject, IsString, LessThan, Regex,
+        };
         Ok(match self {
             Regex(pattern) => Regex(regex::Regex::new(&pattern).map_err(|_| Error::InvalidConfig)?),
             Equals(v) => Equals(v),
@@ -123,8 +133,12 @@ impl ValuePattern<String> {
 
 impl ValuePattern<Regex> {
     /// Checks if a value matches this pattern
+    #[must_use]
     pub fn matches(&self, v: &OwnedValue) -> bool {
-        use ValuePattern::*;
+        use ValuePattern::{
+            Between, Contains, Equals, GreaterThan, IsArray, IsBoolean, IsNotNull, IsNull,
+            IsNumber, IsObject, IsString, LessThan, Regex,
+        };
         match self {
             Equals(x) => v == x,
             Contains(s) => v.as_str().is_some_and(|x| x.contains(s)),
@@ -143,7 +157,7 @@ impl ValuePattern<Regex> {
     }
 }
 
-/// Configuration for the FilterFields transform
+/// Configuration for the `FilterFields` transform
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilterFieldsConfig {
     /// Fields to always keep regardless of pattern matching
@@ -157,8 +171,8 @@ pub struct FilterFieldsConfig {
     pub include_matching: bool,
 }
 
-/// Default value for include_matching field
-fn default_include() -> bool {
+/// Default value for `include_matching` field
+const fn default_include() -> bool {
     true
 }
 
@@ -198,18 +212,21 @@ pub struct FilterFields {
 }
 
 impl FilterFields {
-    /// Creates a new FilterFields transform from configuration
+    /// Creates a new `FilterFields` transform from configuration
     ///
     /// This compiles all regex patterns for efficient matching during transformation.
     /// Returns an error if any regex patterns are invalid.
+    ///
+    /// # Errors
+    /// Returns an error for invalid transform settings.
     pub fn new(cfg: FilterFieldsConfig) -> Result<Self, Error> {
         let keep_set = cfg.keep_fields.into_iter().collect();
 
         let mut patterns = Vec::with_capacity(cfg.patterns.len());
         for p in cfg.patterns {
             patterns.push(CompiledPattern {
-                key_pattern: p.key_pattern.map(|kp| kp.compile()).transpose()?,
-                value_pattern: p.value_pattern.map(|vp| vp.compile()).transpose()?,
+                key_pattern: p.key_pattern.map(KeyPattern::compile).transpose()?,
+                value_pattern: p.value_pattern.map(ValuePattern::compile).transpose()?,
             });
         }
 
@@ -226,6 +243,7 @@ impl FilterFields {
     /// (if specified) match. If only one pattern type is specified, only that
     /// pattern needs to match.
     #[inline]
+    #[must_use]
     pub fn matches_patterns(&self, k: &str, v: &OwnedValue) -> bool {
         self.patterns.iter().any(|pat| {
             let key_ok = pat.key_pattern.as_ref().is_none_or(|kp| kp.matches(k));
@@ -242,16 +260,9 @@ impl Transform for FilterFields {
 
     fn transform(
         &self,
-        metadata: &TopicMetadata,
+        _metadata: &TopicMetadata,
         message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
-        if self.keep_set.is_empty() && self.patterns.is_empty() {
-            return Ok(Some(message)); // nothing to do
-        }
-
-        match &message.payload {
-            Payload::Json(_) => self.transform_json(metadata, message),
-            _ => Ok(Some(message)),
-        }
+        Ok(Some(self.transform_json(message)))
     }
 }

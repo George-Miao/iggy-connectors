@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -42,7 +43,7 @@ use super::container::{
 use crate::{POLL_ATTEMPTS, POLL_INTERVAL_MS};
 
 /// Every fixture writes to its own `iggy_events_<millis>_<id>` table, because
-/// the tests share one QuestDB server. The creation time in the name is what
+/// the tests share one `QuestDB` server. The creation time in the name is what
 /// lets [`QuestDbSinkFixture::drop_stale_tables`] find leftovers from earlier
 /// runs.
 const TABLE_PREFIX: &str = "iggy_events_";
@@ -94,7 +95,7 @@ pub struct QuestDbSinkOptions {
     /// the table to exist with settings QWP cannot infer, such as
     /// `DEDUP` keys.
     pub pre_create_ddl: Option<fn(&str) -> String>,
-    /// Run on a QuestDB server of its own instead of the shared one, for a
+    /// Run on a `QuestDB` server of its own instead of the shared one, for a
     /// test that pauses the server.
     pub dedicated_container: bool,
     /// Run the connector with the runtime's at-least-once delivery, and a
@@ -119,12 +120,59 @@ impl QuestDbOps for QuestDbSinkFixture {
     fn container(&self) -> &QuestDbContainer {
         &self.container
     }
+
     fn http_client(&self) -> &HttpClient {
         &self.http_client
     }
 }
 
 impl QuestDbSinkFixture {
+    fn add_options(&self, envs: &mut HashMap<String, String>) {
+        if let Some(value) = self.options.numbers_as_double {
+            envs.insert(ENV_SINK_NUMBERS_AS_DOUBLE.to_string(), value.to_string());
+        }
+        if let Some(value) = self.options.include_headers {
+            envs.insert(ENV_SINK_INCLUDE_HEADERS.to_string(), value.to_string());
+        }
+        if let Some(value) = self.options.log_rejected_payload {
+            envs.insert(ENV_SINK_LOG_REJECTED_PAYLOAD.to_string(), value.to_string());
+        }
+        if let Some(value) = self.options.batch_size {
+            envs.insert(ENV_SINK_BATCH_SIZE.to_string(), value.to_string());
+        }
+        let guarantee = if self.options.at_least_once {
+            "at_least_once"
+        } else {
+            "at_most_once"
+        };
+        envs.insert(
+            ENV_SINK_DELIVERY_GUARANTEE.to_string(),
+            guarantee.to_string(),
+        );
+        if self.options.at_least_once {
+            envs.insert(
+                ENV_SINK_DELIVERY_RETRY_INITIAL_BACKOFF.to_string(),
+                "200ms".to_string(),
+            );
+            envs.insert(
+                ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF.to_string(),
+                "1s".to_string(),
+            );
+        }
+        if let Some(value) = self.options.max_flush_bytes {
+            envs.insert(ENV_SINK_MAX_FLUSH_BYTES.to_string(), value.to_string());
+        }
+        if let Some(value) = &self.options.flush_timeout {
+            envs.insert(ENV_SINK_FLUSH_TIMEOUT.to_string(), value.clone());
+        }
+        if let Some(value) = &self.options.ack_level {
+            envs.insert(ENV_SINK_ACK_LEVEL.to_string(), value.clone());
+        }
+        if let Some(value) = &self.options.runtime_log_level {
+            envs.insert("RUST_LOG".to_string(), value.clone());
+        }
+    }
+
     pub fn table(&self) -> String {
         self.table.clone()
     }
@@ -181,7 +229,7 @@ impl QuestDbSinkFixture {
         })
     }
 
-    /// Column name to type, as QuestDB actually created them.
+    /// Column name to type, as `QuestDB` actually created them.
     pub async fn column_types(&self) -> Result<HashMap<String, String>, TestBinaryError> {
         let query = format!("show columns from '{}'", self.table());
         let value = self.exec(&query).await?;
@@ -207,7 +255,7 @@ impl QuestDbSinkFixture {
 
     /// Every value of `column`, in insertion order.
     ///
-    /// Deliberately unordered: QuestDB cannot `ORDER BY` an array column, and
+    /// Deliberately unordered: `QuestDB` cannot `ORDER BY` an array column, and
     /// callers that care about order sort the values themselves.
     pub async fn column_values(
         &self,
@@ -235,7 +283,7 @@ impl QuestDbSinkFixture {
 
     /// The QWP store-and-forward root, when the fixture enabled it.
     pub fn sf_dir(&self) -> Option<&std::path::Path> {
-        self.sf_dir.as_ref().map(|dir| dir.path())
+        self.sf_dir.as_ref().map(tempfile::TempDir::path)
     }
 
     /// Slot directories the client has minted under the store-and-forward root.
@@ -398,8 +446,7 @@ impl QuestDbSinkFixture {
 fn unix_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default()
+        .map_or_default(|elapsed| elapsed.as_millis())
 }
 
 #[async_trait]
@@ -416,17 +463,20 @@ impl TestFixture for QuestDbSinkFixture {
         if let Some(dir) = self.sf_dir() {
             // A sender id per fixture, so tests sharing one server never
             // present the same sender identity to it.
-            connection_string.push_str(&format!(
+            write!(
+                connection_string,
                 "sf_dir={};sender_id={};",
                 dir.display(),
                 self.table
-            ));
+            )
+            .expect("write fixture settings");
         }
         if let Some(value) = &self.options.request_durable_ack {
-            connection_string.push_str(&format!("request_durable_ack={value};"));
+            write!(connection_string, "request_durable_ack={value};")
+                .expect("write fixture settings");
         }
         if let Some(value) = self.options.max_buf_size {
-            connection_string.push_str(&format!("max_buf_size={value};"));
+            write!(connection_string, "max_buf_size={value};").expect("write fixture settings");
         }
         envs.insert(ENV_SINK_CONNECTION_STRING.to_string(), connection_string);
         envs.insert(ENV_SINK_TABLE.to_string(), self.table());
@@ -492,49 +542,7 @@ impl TestFixture for QuestDbSinkFixture {
                 .unwrap_or(false)
                 .to_string(),
         );
-        if let Some(value) = self.options.numbers_as_double {
-            envs.insert(ENV_SINK_NUMBERS_AS_DOUBLE.to_string(), value.to_string());
-        }
-        if let Some(value) = self.options.include_headers {
-            envs.insert(ENV_SINK_INCLUDE_HEADERS.to_string(), value.to_string());
-        }
-        if let Some(value) = self.options.log_rejected_payload {
-            envs.insert(ENV_SINK_LOG_REJECTED_PAYLOAD.to_string(), value.to_string());
-        }
-        if let Some(value) = self.options.batch_size {
-            envs.insert(ENV_SINK_BATCH_SIZE.to_string(), value.to_string());
-        }
-        let guarantee = if self.options.at_least_once {
-            "at_least_once"
-        } else {
-            "at_most_once"
-        };
-        envs.insert(
-            ENV_SINK_DELIVERY_GUARANTEE.to_string(),
-            guarantee.to_string(),
-        );
-        if self.options.at_least_once {
-            envs.insert(
-                ENV_SINK_DELIVERY_RETRY_INITIAL_BACKOFF.to_string(),
-                "200ms".to_string(),
-            );
-            envs.insert(
-                ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF.to_string(),
-                "1s".to_string(),
-            );
-        }
-        if let Some(value) = self.options.max_flush_bytes {
-            envs.insert(ENV_SINK_MAX_FLUSH_BYTES.to_string(), value.to_string());
-        }
-        if let Some(value) = &self.options.flush_timeout {
-            envs.insert(ENV_SINK_FLUSH_TIMEOUT.to_string(), value.clone());
-        }
-        if let Some(value) = &self.options.ack_level {
-            envs.insert(ENV_SINK_ACK_LEVEL.to_string(), value.clone());
-        }
-        if let Some(value) = &self.options.runtime_log_level {
-            envs.insert("RUST_LOG".to_string(), value.clone());
-        }
+        self.add_options(&mut envs);
         envs
     }
 }
@@ -626,7 +634,7 @@ delegate_fixture!(
 );
 
 delegate_fixture!(
-    /// Store-and-forward on a QuestDB server of its own, because the outage
+    /// Store-and-forward on a `QuestDB` server of its own, because the outage
     /// test pauses the server and a paused shared one would stall every other
     /// test.
     QuestDbSinkOutageFixture,
@@ -639,7 +647,7 @@ delegate_fixture!(
 );
 
 delegate_fixture!(
-    /// At-least-once delivery on a QuestDB server of its own, without
+    /// At-least-once delivery on a `QuestDB` server of its own, without
     /// `sf_dir`, into a table whose DEDUP keys absorb a retried batch. The
     /// test pauses the server, so it cannot share one.
     QuestDbSinkAtLeastOnceFixture,
@@ -744,7 +752,7 @@ delegate_fixture!(
 );
 
 delegate_fixture!(
-    /// Lets QuestDB stamp the designated timestamp on arrival.
+    /// Lets `QuestDB` stamp the designated timestamp on arrival.
     QuestDbSinkServerTimestampFixture,
     QuestDbSinkOptions {
         timestamp_source: Some("server".to_string()),

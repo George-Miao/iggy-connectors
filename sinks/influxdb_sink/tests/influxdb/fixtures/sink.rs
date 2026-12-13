@@ -74,9 +74,7 @@ impl InfluxDbSinkFixture {
         expected: usize,
     ) -> Result<usize, TestBinaryError> {
         let flux = format!(
-            r#"from(bucket:"{b}") |> range(start:-1h) |> filter(fn:(r)=>r._measurement=="{m}")"#,
-            b = INFLUXDB_BUCKET,
-            m = measurement,
+            r#"from(bucket:"{INFLUXDB_BUCKET}") |> range(start:-1h) |> filter(fn:(r)=>r._measurement=="{measurement}")"#,
         );
         info!("Flux Query {} ", flux);
         for _ in 0..POLL_ATTEMPTS {
@@ -153,7 +151,7 @@ impl TestFixture for InfluxDbSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
 
         let payload_format = self

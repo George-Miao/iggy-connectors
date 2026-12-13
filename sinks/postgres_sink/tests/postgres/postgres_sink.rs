@@ -56,7 +56,7 @@ async fn oversized_callback_stores_all_rows(fixture: PostgresSinkLargeBatchFixtu
         .expect("Every row must survive bind-limit chunking");
     assert_eq!(rows.len(), POSTGRES_LARGE_BATCH_SIZE);
     for (sequence, (offset, payload)) in rows.into_iter().enumerate() {
-        assert_eq!(offset, sequence as i64);
+        assert_eq!(offset, i64::try_from(sequence).unwrap());
         assert_eq!(payload, serde_json::json!({"sequence": sequence}));
     }
 }
@@ -82,7 +82,7 @@ async fn failed_chunk_reports_runtime_error_and_preserves_later_chunks(
     assert_eq!(rows.len(), expected_rows);
     for (position, (offset, payload)) in rows.into_iter().enumerate() {
         let sequence = MAX_DEFAULT_INSERT_ROWS + position;
-        assert_eq!(offset, sequence as i64);
+        assert_eq!(offset, i64::try_from(sequence).unwrap());
         assert_eq!(payload, serde_json::json!({"sequence": sequence}));
     }
 
@@ -216,7 +216,11 @@ async fn json_messages_sink_stores_as_bytea(harness: &TestHarness, fixture: Post
     );
 
     for (i, (offset, stream, topic, payload)) in rows.iter().enumerate() {
-        assert_eq!(*offset, i as i64, "Offset mismatch at row {i}");
+        assert_eq!(
+            *offset,
+            i64::try_from(i).unwrap(),
+            "Offset mismatch at row {i}"
+        );
         assert_eq!(stream, seeds::names::STREAM, "Stream mismatch at row {i}");
         assert_eq!(topic, seeds::names::TOPIC, "Topic mismatch at row {i}");
 
@@ -285,7 +289,11 @@ async fn binary_messages_sink_stores_as_bytea(
     );
 
     for (i, (offset, _, _, payload)) in rows.iter().enumerate() {
-        assert_eq!(*offset, i as i64, "Offset mismatch at row {i}");
+        assert_eq!(
+            *offset,
+            i64::try_from(i).unwrap(),
+            "Offset mismatch at row {i}"
+        );
         assert_eq!(payload, &raw_payloads[i], "Payload mismatch at row {i}");
     }
 }
@@ -348,7 +356,11 @@ async fn json_messages_sink_stores_as_jsonb(
     );
 
     for (i, (offset, payload)) in rows.iter().enumerate() {
-        assert_eq!(*offset, i as i64, "Offset mismatch at row {i}");
+        assert_eq!(
+            *offset,
+            i64::try_from(i).unwrap(),
+            "Offset mismatch at row {i}"
+        );
         assert_eq!(
             payload, &json_payloads[i],
             "JSON payload mismatch at row {i}"

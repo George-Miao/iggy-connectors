@@ -122,7 +122,11 @@ async fn json_messages_sink_to_mongodb(harness: &TestHarness, fixture: MongoDbSi
     // Verify offset sequence is contiguous.
     for (i, doc) in docs.iter().enumerate() {
         let offset = doc.get_i64("iggy_offset").expect("iggy_offset missing");
-        assert_eq!(offset, i as i64, "Offset mismatch at document {i}");
+        assert_eq!(
+            offset,
+            i64::try_from(i).expect("fixture index fits i64"),
+            "Offset mismatch at document {i}"
+        );
     }
 
     // Verify payload is stored as a BSON Document (queryable) not Binary.
@@ -184,20 +188,18 @@ async fn binary_messages_sink_as_bson_binary(harness: &TestHarness, fixture: Mon
 
     for (i, doc) in docs.iter().enumerate() {
         let payload = doc.get("payload").expect("payload field missing");
-        match payload {
-            mongodb::bson::Bson::Binary(bin) => {
-                assert_eq!(
-                    bin.subtype,
-                    mongodb::bson::spec::BinarySubtype::Generic,
-                    "Expected Generic subtype at doc {i}"
-                );
-                assert_eq!(
-                    bin.bytes, raw_payloads[i],
-                    "Payload bytes mismatch at doc {i}"
-                );
-            }
-            other => panic!("Expected Binary, got {other:?} at doc {i}"),
-        }
+        let mongodb::bson::Bson::Binary(bin) = payload else {
+            panic!("Expected Binary, got {payload:?} at doc {i}");
+        };
+        assert_eq!(
+            bin.subtype,
+            mongodb::bson::spec::BinarySubtype::Generic,
+            "Expected Generic subtype at doc {i}"
+        );
+        assert_eq!(
+            bin.bytes, raw_payloads[i],
+            "Payload bytes mismatch at doc {i}"
+        );
     }
 }
 
@@ -251,7 +253,11 @@ async fn large_batch_processed_correctly(harness: &TestHarness, fixture: MongoDb
     // Verify offsets are contiguous (0..N).
     for (i, doc) in docs.iter().enumerate() {
         let offset = doc.get_i64("iggy_offset").expect("iggy_offset missing");
-        assert_eq!(offset, i as i64, "Offset gap detected at position {i}");
+        assert_eq!(
+            offset,
+            i64::try_from(i).expect("fixture index fits i64"),
+            "Offset gap detected at position {i}"
+        );
     }
 }
 
@@ -380,7 +386,7 @@ async fn duplicate_key_is_idempotent_replay_not_sink_error(
             .is_some();
 
         let sinks_response = http_client
-            .get(format!("{}/sinks", api_address))
+            .get(format!("{api_address}/sinks"))
             .send()
             .await
             .expect("Failed to get sinks");
@@ -393,7 +399,7 @@ async fn duplicate_key_is_idempotent_replay_not_sink_error(
         sink_error_reported = sink.last_error.is_some();
 
         let stats_response = http_client
-            .get(format!("{}/stats", api_address))
+            .get(format!("{api_address}/stats"))
             .send()
             .await
             .expect("Failed to get stats");
@@ -520,7 +526,7 @@ async fn unordered_duplicate_partial_insert_has_exact_accounting(
             .is_some();
 
         let sinks_response = http_client
-            .get(format!("{}/sinks", api_address))
+            .get(format!("{api_address}/sinks"))
             .send()
             .await
             .expect("Failed to fetch /sinks");
@@ -534,7 +540,7 @@ async fn unordered_duplicate_partial_insert_has_exact_accounting(
         sink_status = sink.status;
 
         let stats_response = http_client
-            .get(format!("{}/stats", api_address))
+            .get(format!("{api_address}/stats"))
             .send()
             .await
             .expect("Failed to fetch /stats");
@@ -894,7 +900,7 @@ async fn retryable_write_failover_keeps_single_doc_per_id(
             .expect("Failed to count documents after retryable failover");
 
         let sinks_response = http_client
-            .get(format!("{}/sinks", api_address))
+            .get(format!("{api_address}/sinks"))
             .send()
             .await
             .expect("Failed to fetch /sinks");
@@ -908,7 +914,7 @@ async fn retryable_write_failover_keeps_single_doc_per_id(
         sink_status = sink.status;
 
         let stats_response = http_client
-            .get(format!("{}/stats", api_address))
+            .get(format!("{api_address}/stats"))
             .send()
             .await
             .expect("Failed to fetch /stats");
@@ -1042,7 +1048,7 @@ async fn no_writes_performed_label_path_preserves_state_accuracy(
             .expect("Failed to count documents for NoWritesPerformed path");
 
         let sinks_response = http_client
-            .get(format!("{}/sinks", api_address))
+            .get(format!("{api_address}/sinks"))
             .send()
             .await
             .expect("Failed to fetch /sinks");
@@ -1056,7 +1062,7 @@ async fn no_writes_performed_label_path_preserves_state_accuracy(
         sink_status = sink.status;
 
         let stats_response = http_client
-            .get(format!("{}/stats", api_address))
+            .get(format!("{api_address}/stats"))
             .send()
             .await
             .expect("Failed to fetch /stats");

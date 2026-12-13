@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies BSON documents, collection creation and retry behavior in MongoDB.
+
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod mongodb_sink;
 

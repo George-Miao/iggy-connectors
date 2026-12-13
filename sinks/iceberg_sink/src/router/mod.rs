@@ -104,14 +104,14 @@ async fn load_table(route_field_val: &str, catalog: &dyn Catalog) -> iceberg::Re
 /// it is committed, so that storing its offset, as an operator does to move past it, gives up
 /// this message alone.
 #[derive(Debug)]
-pub(crate) struct Rejection {
+pub struct Rejection {
     pub(crate) offset: u64,
     pub(crate) error: Error,
 }
 
 /// What a write of a call's messages to one table did.
 #[derive(Debug, Default)]
-pub(crate) struct Written {
+pub struct Written {
     /// The rows committed, which leaves out the rows the sink skipped.
     pub(crate) committed_rows: u64,
     pub(crate) rejection: Option<Rejection>,
@@ -130,17 +130,14 @@ fn before<'m>(
     messages: &'m [ConsumedMessage],
     rejection: Option<&Rejection>,
 ) -> &'m [ConsumedMessage] {
-    match rejection {
-        Some(rejection) => {
-            &messages[..messages.partition_point(|message| message.offset < rejection.offset)]
-        }
-        None => messages,
-    }
+    rejection.map_or(messages, |rejection| {
+        &messages[..messages.partition_point(|message| message.offset < rejection.offset)]
+    })
 }
 
 /// What both routers need to append messages to a table.
 #[derive(Debug)]
-pub(crate) struct Appender {
+pub struct Appender {
     catalog: Box<dyn Catalog>,
     invalid_rows: InvalidRows,
     commit_retry: RetryPolicy,
@@ -264,21 +261,17 @@ async fn write_data_files(
     invalid_rows: InvalidRows,
     without_json: InvalidRows,
 ) -> Result<(Vec<DataFile>, Option<Rejection>), Error> {
-    let location = DefaultLocationGenerator::new(table.metadata()).map_err(|err| {
-        error!(
-            "Failed to get location on table: {}. Error: {}",
-            table.metadata().uuid(),
-            err
-        );
-        Error::InvalidConfig
-    })?;
-
+    let location = table_location(table)?;
     let file_name_gen = DefaultFileNameGenerator::new(
         Uuid::new_v4().to_string(),
         None,
         iceberg::spec::DataFileFormat::Parquet,
     );
 
+    #[expect(
+        clippy::default_trait_access,
+        reason = "Writer properties belong to the transitive Parquet dependency"
+    )]
     let parquet_writer_builder = ParquetWriterBuilder::new(
         Default::default(),
         table.metadata().current_schema().clone(),
@@ -378,6 +371,17 @@ async fn write_data_files(
     Ok((data_files, rejection))
 }
 
+fn table_location(table: &Table) -> Result<DefaultLocationGenerator, Error> {
+    DefaultLocationGenerator::new(table.metadata()).map_err(|err| {
+        error!(
+            "Failed to get location on table: {}. Error: {}",
+            table.metadata().uuid(),
+            err
+        );
+        Error::InvalidConfig
+    })
+}
+
 /// Decodes the JSON documents into a record batch of `schema`. A row that does not match is
 /// logged with its offset, origin and table. `invalid_rows = "skip"` leaves it out and decodes
 /// the others. `invalid_rows = "fail"` decodes the rows before it and rejects it. The batch is
@@ -400,12 +404,9 @@ fn decode_rows(
     let mut valid = Vec::with_capacity(rows.len());
     let mut rejection = None;
     for (offset, document) in documents {
-        let row_error = match read_batch(schema, &[document.as_ref()]) {
-            Ok(_) => {
-                valid.push(document.as_ref());
-                continue;
-            }
-            Err(row_error) => row_error,
+        let Err(row_error) = read_batch(schema, &[document.as_ref()]) else {
+            valid.push(document.as_ref());
+            continue;
         };
         let reason = format!(
             "The row at offset: {offset} ({origin}) does not match the schema of table: {table}. {row_error}"
@@ -548,7 +549,7 @@ impl TableWriter {
             match writer.close().await {
                 Ok(files) => data_files.extend(files),
                 Err(err) => {
-                    let close_error = write_failure(err);
+                    let close_error = write_failure(&err);
                     if first_error.is_none() {
                         first_error = Some(close_error);
                     }
@@ -567,22 +568,25 @@ async fn write_partition(
     batch: RecordBatch,
 ) -> Result<(), Error> {
     if let Some(writer) = writers.get_mut(partition_key.data()) {
-        return writer.write(batch).await.map_err(write_failure);
+        return writer
+            .write(batch)
+            .await
+            .map_err(|error| write_failure(&error));
     }
     let writer = builder
         .build(Some(partition_key.clone()))
         .await
-        .map_err(write_failure)?;
+        .map_err(|error| write_failure(&error))?;
     writers
         .entry(partition_key.data().clone())
         .or_insert(writer)
         .write(batch)
         .await
-        .map_err(write_failure)
+        .map_err(|error| write_failure(&error))
 }
 
-fn write_failure(err: iceberg::Error) -> Error {
-    let chain = format_error_chain(&err);
+fn write_failure(err: &iceberg::Error) -> Error {
+    let chain = format_error_chain(err);
     error!("Error while writing data file: {}", chain);
     Error::WriteFailure(chain)
 }
@@ -766,7 +770,7 @@ mod tests {
             ))
             .expect("a rejected message is not a failed write");
 
-        assert!(data_files.is_empty());
+        assert_eq!(data_files, [] as [iceberg::spec::DataFile; 0]);
         let rejection = rejection.expect("proto text that is not JSON has no document to write");
         assert_eq!(rejection.offset, 0);
         assert!(rejection.error.is_permanent(), "{}", rejection.error);
@@ -835,7 +839,7 @@ mod tests {
 
         assert_eq!(data_files.len(), 1);
         assert_eq!(data_files[0].record_count(), 2);
-        assert!(data_files[0].partition().fields().is_empty());
+        assert_eq!(data_files[0].partition().fields(), []);
         assert!(data_files[0].file_path().contains("/data/"));
         assert!(!data_files[0].file_path().contains("region="));
     }
@@ -856,7 +860,7 @@ mod tests {
             ))
             .expect("skipping every row is not an error");
 
-        assert!(data_files.is_empty());
+        assert_eq!(data_files, [] as [iceberg::spec::DataFile; 0]);
         assert!(rejection.is_none());
     }
 
@@ -901,14 +905,14 @@ mod tests {
         let (data_files, rejection) = write_with(&table, &payloads, InvalidRows::Skip)
             .expect("skipping every row is not an error");
 
-        assert!(data_files.is_empty());
+        assert_eq!(data_files, [] as [iceberg::spec::DataFile; 0]);
         assert!(rejection.is_none());
     }
 
     #[test]
     fn given_an_invalid_row_in_a_later_batch_when_invalid_rows_skip_should_write_the_other_rows() {
         let table = in_memory_table(UnboundPartitionSpec::builder().build());
-        let mut payloads = json_payloads(&[(1, "eu"); ROWS_PER_BATCH + 10]);
+        let mut payloads = json_payloads(&vec![(1, "eu"); ROWS_PER_BATCH + 10]);
         payloads[ROWS_PER_BATCH + 5] = Payload::Json(simd_json::json!({ "id": "not a number" }));
 
         let (data_files, _) = write_with(&table, &payloads, InvalidRows::Skip)
@@ -921,7 +925,7 @@ mod tests {
     fn given_an_invalid_row_in_a_later_batch_when_invalid_rows_fail_should_write_the_rows_before_it()
      {
         let table = in_memory_table(UnboundPartitionSpec::builder().build());
-        let mut payloads = json_payloads(&[(1, "eu"); ROWS_PER_BATCH + 10]);
+        let mut payloads = json_payloads(&vec![(1, "eu"); ROWS_PER_BATCH + 10]);
         payloads[ROWS_PER_BATCH + 5] = Payload::Json(simd_json::json!({ "id": "not a number" }));
 
         let (data_files, rejection) = write_with(&table, &payloads, InvalidRows::Fail)

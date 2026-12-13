@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::stream::Value;
+use std::fmt::Write as _;
 
 pub const SQLT_CHR: u16 = 1;
 pub const SQLT_VNU: u16 = 6;
@@ -52,7 +53,7 @@ pub fn decode_scalar(dtype: u16, bytes: &[u8]) -> Option<Value> {
     }
 }
 
-pub fn is_datetime_descriptor(dtype: u16) -> bool {
+pub const fn is_datetime_descriptor(dtype: u16) -> bool {
     matches!(dtype, SQLT_TIMESTAMP | SQLT_TIMESTAMP_TZ)
 }
 
@@ -104,7 +105,7 @@ pub fn decode_number(raw: &[u8]) -> Option<String> {
     }
     text.truncate(text.trim_end_matches('0').len());
     if text.len() == point + 1 {
-        text.pop();
+        let _: Option<char> = text.pop();
     }
     (!invalid_digit).then_some(text)
 }
@@ -165,7 +166,7 @@ pub fn format_timestamp(parts: &DateTimeParts) -> String {
     );
     if let Some((hours, minutes)) = parts.offset {
         let sign = if hours < 0 || minutes < 0 { '-' } else { '+' };
-        text.push_str(&format!("{sign}{:02}:{:02}", hours.abs(), minutes.abs()));
+        let _written = write!(text, "{sign}{:02}:{:02}", hours.abs(), minutes.abs());
     }
     text
 }

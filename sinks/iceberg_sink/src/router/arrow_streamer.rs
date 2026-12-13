@@ -45,7 +45,7 @@ impl<'a> JsonArrowReader<'a> {
     }
 }
 
-impl<'a> Read for JsonArrowReader<'a> {
+impl Read for JsonArrowReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
             let n = self.cursor.read(out)?;
@@ -59,11 +59,12 @@ impl<'a> Read for JsonArrowReader<'a> {
     }
 }
 
-impl<'a> BufRead for JsonArrowReader<'a> {
+impl BufRead for JsonArrowReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         loop {
             if self.cursor.position() < self.cursor.get_ref().len() as u64 {
-                return Ok(&self.cursor.get_ref()[self.cursor.position() as usize..]);
+                return Ok(&self.cursor.get_ref()
+                    [usize::try_from(self.cursor.position()).map_err(io::Error::other)?..]);
             }
 
             if !self.load_next()? {
@@ -73,6 +74,6 @@ impl<'a> BufRead for JsonArrowReader<'a> {
     }
 
     fn consume(&mut self, amt: usize) {
-        self.cursor.consume(amt)
+        self.cursor.consume(amt);
     }
 }

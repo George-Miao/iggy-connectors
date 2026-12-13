@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Loads connector plugins and coordinates delivery between Iggy and external systems.
+
+#![expect(
+    clippy::too_many_arguments,
+    reason = "WrapperApi generates the fixed seven-argument consume symbol with a receiver"
+)]
+
 use crate::configs::connectors::{
     ConnectorKey, ConnectorsConfig, ConnectorsConfigProvider, SinkConfig, SourceConfig,
     create_connectors_config_provider,
@@ -49,6 +56,8 @@ use std::{
 };
 use system_stats::capture_allowed_cpus;
 use tokio::runtime::Builder;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
 mod api;
@@ -109,6 +118,10 @@ static PLUGIN_ID: AtomicU32 = AtomicU32::new(1);
 const ALLOWED_PLUGIN_EXTENSIONS: [&str; 3] = ["so", "dylib", "dll"];
 const DEFAULT_CONFIG_PATH: &str = "runtime/config.toml";
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "Field names must match the dynamic library exports"
+)]
 #[derive(WrapperApi, Debug)]
 pub(crate) struct SourceApi {
     iggy_source_open: extern "C" fn(
@@ -127,6 +140,10 @@ pub(crate) struct SourceApi {
     iggy_source_version: extern "C" fn() -> *const std::ffi::c_char,
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "Field names must match the dynamic library exports"
+)]
 #[derive(WrapperApi, Debug)]
 pub(crate) struct SinkApi {
     iggy_sink_open: extern "C" fn(
@@ -143,7 +160,6 @@ pub(crate) struct SinkApi {
             log_callback: iggy_connector_sdk::LogCallback,
         ) -> i32,
     >,
-    #[allow(clippy::too_many_arguments)]
     iggy_sink_consume: extern "C" fn(
         id: u32,
         topic_meta_ptr: *const u8,
@@ -215,37 +231,24 @@ fn print_config_env_vars() -> std::io::Result<()> {
     let names = ConnectorsRuntimeConfig::env_templates()
         .iter()
         .map(|t| t.env_name.to_string())
-        .chain(CONNECTORS_RUNTIME_ENV_VARS.iter().map(|s| s.to_string()))
+        .chain(
+            CONNECTORS_RUNTIME_ENV_VARS
+                .iter()
+                .map(std::string::ToString::to_string),
+        )
         .chain(sink_source_templates);
 
     let mut stdout = std::io::stdout();
     print_env_var_names(names, &mut stdout)
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the guard through the complete state transition and its reporting"
+)]
 async fn run() -> Result<(), RuntimeError> {
-    println!("{STARTUP_BANNER}");
-
-    if let Ok(env_path) = std::env::var(CONNECTORS_ENV_PATH_ENV) {
-        if dotenvy::from_path(&env_path).is_ok() {
-            println!("Loaded environment variables from path: {env_path}");
-        }
-    } else if let Ok(path) = dotenv() {
-        println!(
-            "Loaded environment variables from .env file at path: {}",
-            path.display()
-        );
-    }
-
-    let config_path =
-        env::var(CONNECTORS_CONFIG_PATH_ENV).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-    println!("Starting Iggy Connectors Runtime, loading configuration from: {config_path}...");
-
-    let config: ConnectorsRuntimeConfig = ConnectorsRuntimeConfig::config_provider(config_path)
-        .load_config()
-        .await
-        .expect("Failed to load configuration");
-
-    log::init_logging(&config.telemetry, &config.logging, VERSION);
+    let config = load_config().await?;
+    log::init_logging(&config.telemetry, &config.logging, VERSION)?;
 
     let state_factory = state::factory_from_config(&config.state)?;
 
@@ -278,7 +281,7 @@ async fn run() -> Result<(), RuntimeError> {
         let container = Arc::new(sink.container);
         let callback = container.iggy_sink_consume;
         for plugin in &sink.plugins {
-            sink_containers_by_key.insert(plugin.key.clone(), container.clone());
+            let _: Option<_> = sink_containers_by_key.insert(plugin.key.clone(), container.clone());
         }
         sink_wrappers.push(SinkConnectorWrapper {
             callback,
@@ -294,7 +297,8 @@ async fn run() -> Result<(), RuntimeError> {
         let register_stop_callback = container.iggy_source_register_stop_callback;
         let batch_result_callback = container.iggy_source_batch_result;
         for plugin in &source.plugins {
-            source_containers_by_key.insert(plugin.key.clone(), container.clone());
+            let _: Option<_> =
+                source_containers_by_key.insert(plugin.key.clone(), container.clone());
         }
         source_wrappers.push(SourceConnectorWrapper {
             handle_callback,
@@ -317,13 +321,13 @@ async fn run() -> Result<(), RuntimeError> {
         state_factory,
     );
     for (key, container) in sink_containers_by_key {
-        if let Some(details) = context.sinks.get(&key).await {
+        if let Some(details) = context.sinks.get(&key) {
             let mut details = details.lock().await;
             details.container = Some(container);
         }
     }
     for (key, container) in source_containers_by_key {
-        if let Some(details) = context.sources.get(&key).await {
+        if let Some(details) = context.sources.get(&key) {
             let mut details = details.lock().await;
             details.container = Some(container);
         }
@@ -331,17 +335,68 @@ async fn run() -> Result<(), RuntimeError> {
 
     let context = Arc::new(context);
 
-    let source_handles = source::handle(source_wrappers, context.clone());
+    start_connectors(source_wrappers, sink_wrappers, &context).await;
+
+    // At-most-once polls can already have committed offsets when API setup fails.
+    let result = match api::init(&config.http, context.clone()).await {
+        Ok(()) => wait_for_signal().await,
+        Err(error) => {
+            error!("{error}");
+            Err(error)
+        }
+    };
+    stop_connectors(&context).await;
+    let shutdown = iggy_clients.producer.shutdown().await;
+    result?;
+    shutdown?;
+    info!("All connectors closed. Runtime shutdown complete.");
+    Ok(())
+}
+
+async fn load_config() -> Result<ConnectorsRuntimeConfig, RuntimeError> {
+    println!("{STARTUP_BANNER}");
+
+    if let Ok(env_path) = std::env::var(CONNECTORS_ENV_PATH_ENV) {
+        if dotenvy::from_path(&env_path).is_ok() {
+            println!("Loaded environment variables from path: {env_path}");
+        }
+    } else if let Ok(path) = dotenv() {
+        println!(
+            "Loaded environment variables from .env file at path: {}",
+            path.display()
+        );
+    }
+
+    let config_path =
+        env::var(CONNECTORS_CONFIG_PATH_ENV).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+    println!("Starting Iggy Connectors Runtime, loading configuration from: {config_path}...");
+
+    let config: ConnectorsRuntimeConfig = ConnectorsRuntimeConfig::config_provider(config_path)
+        .load_config()
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!("Failed to load configuration: {error}"))
+        })?;
+
+    Ok(config)
+}
+
+async fn start_connectors(
+    source_wrappers: Vec<SourceConnectorWrapper>,
+    sink_wrappers: Vec<SinkConnectorWrapper>,
+    context: &Arc<context::RuntimeContext>,
+) {
+    let source_handles = source::handle(source_wrappers, context);
     for (key, handler_tasks) in source_handles {
-        if let Some(details) = context.sources.get(&key).await {
+        if let Some(details) = context.sources.get(&key) {
             let mut details = details.lock().await;
             details.handler_tasks = handler_tasks;
         }
     }
 
-    let sink_handles = sink::consume(sink_wrappers, context.clone());
+    let sink_handles = sink::consume(sink_wrappers, context);
     for (key, shutdown_tx, task_handles) in sink_handles {
-        if let Some(details) = context.sinks.get(&key).await {
+        if let Some(details) = context.sinks.get(&key) {
             let mut details = details.lock().await;
             details.shutdown_tx = Some(shutdown_tx);
             details.task_handles = task_handles;
@@ -353,14 +408,14 @@ async fn run() -> Result<(), RuntimeError> {
     }
 
     info!("All sources and sinks spawned.");
-    api::init(&config.http, context.clone()).await;
+}
 
+async fn wait_for_signal() -> Result<(), RuntimeError> {
     #[cfg(unix)]
     let (mut ctrl_c, mut sigterm) = {
-        use tokio::signal::unix::{SignalKind, signal};
         (
-            signal(SignalKind::interrupt()).expect("Failed to create SIGINT signal"),
-            signal(SignalKind::terminate()).expect("Failed to create SIGTERM signal"),
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
         )
     };
 
@@ -374,6 +429,12 @@ async fn run() -> Result<(), RuntimeError> {
         }
     }
 
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+async fn stop_connectors(context: &context::RuntimeContext) {
     let source_keys: Vec<String> = context
         .sources
         .get_all()
@@ -407,10 +468,6 @@ async fn run() -> Result<(), RuntimeError> {
             error!("Failed to stop sink connector: {key}. {err}");
         }
     }
-
-    iggy_clients.producer.shutdown().await?;
-    info!("All connectors closed. Runtime shutdown complete.");
-    Ok(())
 }
 
 /// Keys loaded from a provider are not held to `ConnectorKey`, so existing
@@ -478,7 +535,7 @@ pub(crate) fn resolve_plugin_path(path: &str) -> Result<String, RuntimeError> {
         let search_dirs: Vec<std::path::PathBuf> = [
             std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf())),
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
             std::env::current_dir().ok(),
             Some(std::path::PathBuf::from("/usr/lib")),
             Some(std::path::PathBuf::from("/usr/lib64")),
@@ -509,7 +566,7 @@ pub(crate) fn resolve_plugin_path(path: &str) -> Result<String, RuntimeError> {
         let searched: Vec<String> = std::iter::once(with_extension.clone())
             .chain(search_dirs.iter().filter_map(|d| {
                 let full = d.join(file_name);
-                full.to_str().map(|s| s.to_owned())
+                full.to_str().map(std::borrow::ToOwned::to_owned)
             }))
             .collect();
 

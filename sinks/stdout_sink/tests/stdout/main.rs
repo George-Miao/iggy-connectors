@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises stdout delivery, metrics and delivery guarantees through the runtime.
+
 mod stdout_sink;
 
 integration::install_log_capture!();

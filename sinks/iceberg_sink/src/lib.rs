@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Routes messages into Apache Iceberg tables and retries catalog commits.
+
 use crate::router::Router;
 use humantime::Duration as HumanDuration;
 use iggy_connector_sdk::retry::RetryPolicy;
@@ -39,7 +41,7 @@ const DEFAULT_MAX_RETRY_DELAY: &str = "30s";
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, StrumDisplay)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
-pub enum InvalidRows {
+enum InvalidRows {
     /// Commit the rows before the first row that does not match, then fail the call at it.
     #[default]
     Fail,
@@ -49,13 +51,21 @@ pub enum InvalidRows {
 
 #[derive(Debug, Serialize, Deserialize, StrumDisplay)]
 #[serde(rename_all = "lowercase")]
-pub enum IcebergSinkTypes {
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "Catalog labels also appear in display output"
+)]
+enum IcebergSinkTypes {
     REST,
 }
 
 #[derive(Debug, Serialize, Deserialize, StrumDisplay)]
 #[serde(rename_all = "lowercase")]
-pub enum IcebergSinkStoreClass {
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "Storage class labels also appear in display output"
+)]
+enum IcebergSinkStoreClass {
     S3,
     FS,
     GCS,
@@ -66,7 +76,7 @@ pub enum IcebergSinkStoreClass {
 sink_connector!(IcebergSink);
 
 #[derive(Debug)]
-pub struct IcebergSink {
+struct IcebergSink {
     id: u32,
     config: IcebergSinkConfig,
     commit_retry: RetryPolicy,
@@ -76,46 +86,50 @@ pub struct IcebergSink {
 // `Deserialize` only: nothing re-serializes the config, and leaving `Serialize` off keeps the
 // store credentials unserializable.
 #[derive(Debug, Deserialize)]
-pub struct IcebergSinkConfig {
+struct IcebergSinkConfig {
     #[serde(default)]
-    pub tables: Vec<String>,
-    pub catalog_type: IcebergSinkTypes,
-    pub warehouse: String,
-    pub uri: String,
-    pub dynamic_routing: bool,
+    tables: Vec<String>,
+    catalog_type: IcebergSinkTypes,
+    warehouse: String,
+    uri: String,
+    dynamic_routing: bool,
     #[serde(default)]
-    pub dynamic_route_field: String,
-    pub store_url: String,
-    pub store_access_key_id: Option<SecretString>,
-    pub store_secret_access_key: Option<SecretString>,
-    pub store_region: String,
-    pub store_class: IcebergSinkStoreClass,
+    dynamic_route_field: String,
+    store_url: String,
+    store_access_key_id: Option<SecretString>,
+    store_secret_access_key: Option<SecretString>,
+    store_region: String,
+    store_class: IcebergSinkStoreClass,
     /// Path-style S3 addressing (`http://host/bucket/key`). MinIO-style endpoints
     /// need it; iceberg 0.10 defaults to the virtual-host style otherwise.
     #[serde(default = "default_true")]
-    pub store_path_style_access: bool,
+    store_path_style_access: bool,
     #[serde(default)]
-    pub invalid_rows: Option<InvalidRows>,
+    invalid_rows: Option<InvalidRows>,
     /// Total attempts per catalog commit, including the first (default 5).
-    pub max_retries: Option<u32>,
+    max_retries: Option<u32>,
     /// Base delay before a commit retry, e.g. `"1s"` (default `1s`).
-    pub retry_delay: Option<String>,
+    retry_delay: Option<String>,
     /// Upper bound for one delay before a commit retry (default `30s`).
-    pub max_retry_delay: Option<String>,
+    max_retry_delay: Option<String>,
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
 fn slice_user_table(table: &str) -> Vec<String> {
-    table.split('.').map(|s| s.to_string()).collect()
+    table
+        .split('.')
+        .map(std::string::ToString::to_string)
+        .collect()
 }
 
 impl IcebergSink {
-    pub fn new(id: u32, config: IcebergSinkConfig) -> Self {
+    #[must_use]
+    fn new(id: u32, config: IcebergSinkConfig) -> Self {
         let commit_retry = commit_retry_policy(id, &config);
-        IcebergSink {
+        Self {
             id,
             config,
             commit_retry,
@@ -146,16 +160,13 @@ fn commit_retry_policy(id: u32, config: &IcebergSinkConfig) -> RetryPolicy {
 
 fn parse_duration(id: u32, input: Option<&str>, default: &str) -> Duration {
     let raw = input.unwrap_or(default);
-    HumanDuration::from_str(raw)
-        .map(|duration| *duration)
-        .unwrap_or_else(|error| {
+    HumanDuration::from_str(raw).map_or_else(|error| {
             warn!(
                 "Iceberg sink ID: {id}: invalid duration '{raw}': {error}, using default '{default}'"
             );
             HumanDuration::from_str(default)
-                .map(|duration| *duration)
-                .unwrap_or(Duration::from_secs(1))
-        })
+                .map_or(Duration::from_secs(1), |duration| *duration)
+        }, |duration| *duration)
 }
 
 #[cfg(test)]
@@ -179,8 +190,8 @@ mod tests {
             .unwrap();
             let config: IcebergSinkConfig =
                 simd_json::from_slice(&mut json).expect("Unused routing fields must be optional");
-            assert!(config.tables.is_empty());
-            assert!(config.dynamic_route_field.is_empty());
+            assert_eq!(config.tables, [] as [std::string::String; 0]);
+            assert_eq!(config.dynamic_route_field, "");
             let mut sink = IcebergSink::new(1, config);
             let error = sink
                 .open()

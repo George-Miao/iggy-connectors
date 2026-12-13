@@ -15,23 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata, transforms::filter_fields::FilterFields,
-};
+use crate::{DecodedMessage, Payload, transforms::filter_fields::FilterFields};
 use simd_json::OwnedValue;
 
 impl FilterFields {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         if self.keep_set.is_empty() && self.patterns.is_empty() {
-            return Ok(Some(message)); // nothing to do
+            return message; // nothing to do
         }
 
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
-            return Ok(Some(message));
+            return message;
         };
 
         let include = self.include_matching;
@@ -45,7 +39,7 @@ impl FilterFields {
             include ^ !matched // xor gives us include / exclude in one line
         });
 
-        Ok(Some(message))
+        message
     }
 }
 
@@ -133,7 +127,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -164,7 +158,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -195,7 +189,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -226,7 +220,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -258,7 +252,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -290,7 +284,7 @@ mod tests {
         }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -311,7 +305,7 @@ mod tests {
         .unwrap();
         let msg = create_test_message(r#"{"id": 1, "name": "test"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

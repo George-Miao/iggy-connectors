@@ -103,7 +103,7 @@ impl HttpStateFactory {
                     ))
                 })?;
             header_value.set_sensitive(true);
-            headers.insert(header_name, header_value);
+            let _: Option<_> = headers.insert(header_name, header_value);
         }
 
         // Redirects are disabled: a redirected conditional PUT could drop the
@@ -137,7 +137,7 @@ impl StateStorageFactory for HttpStateFactory {
     fn storage_for(&self, connector_key: &str) -> Result<StateStorage, RuntimeError> {
         let mut resource_url = self.base_url.clone();
         {
-            let mut segments = resource_url.path_segments_mut().map_err(|_| {
+            let mut segments = resource_url.path_segments_mut().map_err(|()| {
                 RuntimeError::InvalidConfiguration(format!(
                     "State URL cannot host per-connector resources: {}",
                     self.base_url_label
@@ -146,8 +146,8 @@ impl StateStorageFactory for HttpStateFactory {
             // push() percent-encodes the segment, so any connector key is safe
             // in the path. pop_if_empty() tolerates a trailing slash in the
             // configured base URL.
-            segments.pop_if_empty();
-            segments.push(&format!("source_{connector_key}"));
+            let _: &mut _ = segments.pop_if_empty();
+            let _: &mut _ = segments.push(&format!("source_{connector_key}"));
         }
         Ok(StateStorage::Http(Box::new(HttpStateProvider::new(
             self.client.clone(),
@@ -222,6 +222,10 @@ impl HttpStateProvider {
         self.latched.load(Ordering::Acquire)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     pub(crate) async fn resolve_pending(&self) -> Result<(), Error> {
         if self.is_latched() {
             return Err(Error::StateLatched);
@@ -379,10 +383,7 @@ impl HttpStateProvider {
                         pending.condition_name.clone(),
                         pending.condition_value.clone(),
                     )
-                    .header(
-                        IDEMPOTENCY_KEY_HEADER.clone(),
-                        pending.idempotency_key.as_str(),
-                    )
+                    .header(IDEMPOTENCY_KEY_HEADER, pending.idempotency_key.as_str())
                     .header(CONTENT_TYPE, OCTET_STREAM)
                     .body(pending.body.clone())
             })
@@ -435,6 +436,10 @@ impl HttpStateProvider {
 }
 
 impl StateProvider for HttpStateProvider {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     async fn load(&self) -> Result<Option<ConnectorState>, Error> {
         let mut tracker = self.tracker.lock().await;
         let result = self.load_with_version(&mut tracker.version).await;
@@ -445,6 +450,10 @@ impl StateProvider for HttpStateProvider {
         result
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     async fn save(&self, state: ConnectorState) -> Result<(), Error> {
         if self.is_latched() {
             return Err(Error::StateLatched);
@@ -462,7 +471,7 @@ impl StateProvider for HttpStateProvider {
                 "Saving state to {} before any load; loading first to resolve the stored version",
                 self.resource_label
             );
-            self.load_with_version(&mut tracker.version).await?;
+            let _: Option<_> = self.load_with_version(&mut tracker.version).await?;
         }
         let body = Bytes::from(state.0);
         if let Some(pending) = tracker.pending.as_ref() {
@@ -551,7 +560,7 @@ enum TrackedVersion {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RetryPolicy {
+pub struct RetryPolicy {
     enabled: bool,
     max_attempts: u32,
     initial_backoff: Duration,
@@ -597,28 +606,28 @@ enum TransientFailure {
 impl TransientFailure {
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            TransientFailure::Status(response) => response
+            Self::Status(response) => response
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .map(Duration::from_secs),
-            TransientFailure::Send(_) | TransientFailure::Read(_) => None,
+            Self::Send(_) | Self::Read(_) => None,
         }
     }
 
     fn describe(&self, operation: &str, url: &str, attempts: u32) -> String {
         match self {
-            TransientFailure::Status(response) => format!(
+            Self::Status(response) => format!(
                 "{operation} against {url} still failing with HTTP {} after {attempts} attempts",
                 response.status()
             ),
-            TransientFailure::Send(send_error) => {
+            Self::Send(send_error) => {
                 format!(
                     "{operation} against {url} still failing after {attempts} attempts: {send_error}"
                 )
             }
-            TransientFailure::Read(read_error) => format!(
+            Self::Read(read_error) => format!(
                 "{operation} against {url} still failing while reading the response body after {attempts} attempts: {read_error}"
             ),
         }
@@ -637,9 +646,11 @@ fn load_method(method: HttpStateMethod) -> Result<Method, RuntimeError> {
     match method {
         HttpStateMethod::Get => Ok(Method::GET),
         HttpStateMethod::Post => Ok(Method::POST),
-        other => Err(RuntimeError::InvalidConfiguration(format!(
-            "state.http.load_method must be GET or POST, got {other}"
-        ))),
+        other @ (HttpStateMethod::Put | HttpStateMethod::Patch) => {
+            Err(RuntimeError::InvalidConfiguration(format!(
+                "state.http.load_method must be GET or POST, got {other}"
+            )))
+        }
     }
 }
 
@@ -648,7 +659,7 @@ fn save_method(method: HttpStateMethod) -> Result<Method, RuntimeError> {
         HttpStateMethod::Put => Ok(Method::PUT),
         HttpStateMethod::Post => Ok(Method::POST),
         HttpStateMethod::Patch => Ok(Method::PATCH),
-        other => Err(RuntimeError::InvalidConfiguration(format!(
+        other @ HttpStateMethod::Get => Err(RuntimeError::InvalidConfiguration(format!(
             "state.http.save_method must be PUT, POST, or PATCH, got {other}"
         ))),
     }
@@ -719,6 +730,11 @@ async fn describe_failure(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use iggy_common::IggyDuration;
@@ -1005,7 +1021,7 @@ mod tests {
                 .expect("send truncated state body");
             connection.shutdown().await.expect("close state response");
         };
-        let (_, result) = tokio::time::timeout(config.timeout.get_duration(), async {
+        let ((), result) = tokio::time::timeout(config.timeout.get_duration(), async {
             tokio::join!(respond, storage.load())
         })
         .await
@@ -1144,7 +1160,9 @@ mod tests {
             );
             assert_eq!(put.body, vec![1u8, 2, 3], "retries must be byte-identical");
             assert_eq!(
-                put.headers.get(IF_NONE_MATCH).map(|v| v.as_bytes()),
+                put.headers
+                    .get(IF_NONE_MATCH)
+                    .map(reqwest::header::HeaderValue::as_bytes),
                 Some(b"*".as_slice())
             );
         }
@@ -1319,15 +1337,13 @@ mod tests {
                 request
                     .headers
                     .get(IF_NONE_MATCH)
-                    .map(|value| value.as_bytes() == b"*")
-                    .unwrap_or(false)
+                    .is_some_and(|value| value.as_bytes() == b"*")
             } else {
                 request
                     .headers
                     .get(IF_MATCH)
                     .and_then(|value| value.to_str().ok())
-                    .map(|value| value == format!("\"v{current}\""))
-                    .unwrap_or(false)
+                    .is_some_and(|value| value == format!("\"v{current}\""))
             };
             if !matches {
                 return ResponseTemplate::new(412);

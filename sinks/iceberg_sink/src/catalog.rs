@@ -32,7 +32,6 @@ pub async fn init_catalog(config: &IcebergSinkConfig) -> Result<Box<dyn Catalog>
     }
 }
 
-#[inline(always)]
 async fn get_rest_catalog(
     config: &IcebergSinkConfig,
     props: HashMap<String, String>,
@@ -50,7 +49,10 @@ async fn get_rest_catalog(
         IcebergSinkStoreClass::S3 => Arc::new(OpenDalStorageFactory::S3 {
             customized_credential_load: None,
         }),
-        other => {
+        other @ (IcebergSinkStoreClass::FS
+        | IcebergSinkStoreClass::GCS
+        | IcebergSinkStoreClass::AZDLS
+        | IcebergSinkStoreClass::OSS) => {
             return Err(Error::InitError(format!(
                 "Unsupported store class: {other}"
             )));
@@ -62,7 +64,7 @@ async fn get_rest_catalog(
         .load("rest", new_props)
         .await
         .map_err(|err| {
-            let error = format!("Failed to initialize REST catalog: {}", err);
+            let error = format!("Failed to initialize REST catalog: {err}");
             Error::InitError(error)
         })?;
 

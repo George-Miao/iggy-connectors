@@ -48,29 +48,29 @@ pub enum StateStorage {
 impl StateStorage {
     pub async fn load(&self) -> Result<Option<ConnectorState>, Error> {
         match self {
-            StateStorage::File(provider) => provider.load().await,
-            StateStorage::Http(provider) => provider.load().await,
+            Self::File(provider) => provider.load().await,
+            Self::Http(provider) => provider.load().await,
         }
     }
 
     pub async fn save(&self, state: ConnectorState) -> Result<(), Error> {
         match self {
-            StateStorage::File(provider) => provider.save(state).await,
-            StateStorage::Http(provider) => provider.save(state).await,
+            Self::File(provider) => provider.save(state).await,
+            Self::Http(provider) => provider.save(state).await,
         }
     }
 
     pub async fn resolve_pending(&self) -> Result<(), Error> {
         match self {
-            StateStorage::File(_) => Ok(()),
-            StateStorage::Http(provider) => provider.resolve_pending().await,
+            Self::File(_) => Ok(()),
+            Self::Http(provider) => provider.resolve_pending().await,
         }
     }
 
     pub fn is_latched(&self) -> bool {
         match self {
-            StateStorage::File(_) => false,
-            StateStorage::Http(provider) => provider.is_latched(),
+            Self::File(_) => false,
+            Self::Http(provider) => provider.is_latched(),
         }
     }
 }
@@ -114,7 +114,7 @@ pub struct FileStateFactory {
 }
 
 impl FileStateFactory {
-    pub fn new(path: String) -> Self {
+    pub const fn new(path: String) -> Self {
         Self { path }
     }
 }
@@ -142,7 +142,7 @@ impl FileStateProvider {
             path.display()
         );
         let tmp_path = tmp_path_for(&path);
-        FileStateProvider {
+        Self {
             path,
             tmp_path,
             save_lock: Mutex::new(()),
@@ -151,39 +151,26 @@ impl FileStateProvider {
 
     /// Writes + fdatasyncs the tmp file, cleaning it up on its own failures.
     async fn write_tmp(&self, bytes: &[u8]) -> Result<(), Error> {
-        let result = self.write_tmp_inner(bytes).await;
-        if result.is_err() {
+        let result = match open_options_for_state().open(&self.tmp_path).await {
+            Ok(tmp) => Self::write_and_sync(tmp, bytes).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            error!(
+                "Cannot persist temp state file: {}. {error}.",
+                self.tmp_path.display()
+            );
             cleanup_tmp(&self.tmp_path).await;
+            return Err(Error::CannotWriteStateFile);
         }
-        result
+        Ok(())
     }
 
-    async fn write_tmp_inner(&self, bytes: &[u8]) -> Result<(), Error> {
-        let mut tmp = open_options_for_state()
-            .open(&self.tmp_path)
-            .await
-            .map_err(|error| {
-                error!(
-                    "Cannot create temp state file: {}. {error}.",
-                    self.tmp_path.display()
-                );
-                Error::CannotWriteStateFile
-            })?;
-        tmp.write_all(bytes).await.map_err(|error| {
-            error!(
-                "Cannot write temp state file: {}. {error}.",
-                self.tmp_path.display()
-            );
-            Error::CannotWriteStateFile
-        })?;
-        // fdatasync: skip mtime/atime sync. Parent dir is synced separately.
-        tmp.sync_data().await.map_err(|error| {
-            error!(
-                "Cannot sync temp state file: {}. {error}.",
-                self.tmp_path.display()
-            );
-            Error::CannotWriteStateFile
-        })
+    async fn write_and_sync(mut tmp: fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        tmp.write_all(bytes).await?;
+        // Tokio can defer the final write error until flush, even when sync_data succeeds.
+        tmp.flush().await?;
+        tmp.sync_data().await
     }
 }
 
@@ -249,17 +236,16 @@ impl StateProvider for FileStateProvider {
 fn tmp_path_for(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
+        .map_or_default(std::ffi::OsStr::to_os_string);
     name.push(".tmp");
     path.with_file_name(name)
 }
 
 fn open_options_for_state() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let _: &mut _ = options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    options.mode(0o600); // owner-only: state may carry cursors / tokens
+    let _: &mut _ = options.mode(0o600); // owner-only: state may carry cursors / tokens
     options
 }
 
@@ -308,6 +294,21 @@ mod tests {
 
     fn provider_in(dir: &TempDir, name: &str) -> FileStateProvider {
         FileStateProvider::new(dir.path().join(name).to_string_lossy().to_string())
+    }
+
+    #[tokio::test]
+    async fn given_read_only_file_when_last_write_fails_should_report_the_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("checkpoint");
+        fs::write(&path, b"previous").await.unwrap();
+        let read_only = fs::File::open(&path).await.unwrap();
+        assert!(
+            FileStateProvider::write_and_sync(read_only, b"next")
+                .await
+                .is_err(),
+            "sync_data alone can succeed after a deferred write failure"
+        );
+        assert_eq!(fs::read(path).await.unwrap(), b"previous");
     }
 
     #[tokio::test]

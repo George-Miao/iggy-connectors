@@ -15,21 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata, transforms::unwrap_envelope::UnwrapEnvelope,
-};
+use crate::{DecodedMessage, Payload, transforms::unwrap_envelope::UnwrapEnvelope};
 use simd_json::OwnedValue;
 use tracing::debug;
 
 impl UnwrapEnvelope {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
             debug!("unwrap_envelope: payload is not a JSON object, passing through unchanged");
-            return Ok(Some(message));
+            return message;
         };
 
         let Some(inner) = map.remove(self.field.as_str()) else {
@@ -37,11 +31,11 @@ impl UnwrapEnvelope {
                 "unwrap_envelope: field '{}' not found in payload, passing through unchanged",
                 self.field
             );
-            return Ok(Some(message));
+            return message;
         };
 
         message.payload = Payload::Json(inner);
-        Ok(Some(message))
+        message
     }
 }
 
@@ -73,7 +67,7 @@ mod tests {
             }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -93,7 +87,7 @@ mod tests {
         .unwrap();
         let msg = create_test_message(r#"{"table_name": "users", "operation_type": "INSERT"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -109,13 +103,13 @@ mod tests {
         .unwrap();
         let msg = create_test_message(r#"{"payload": "just a string", "meta": 1}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
-        match &result.payload {
-            Payload::Json(OwnedValue::String(s)) => assert_eq!(s.as_str(), "just a string"),
-            other => panic!("Expected Json(String), got {other:?}"),
-        }
+        let Payload::Json(OwnedValue::String(s)) = &result.payload else {
+            panic!("Expected Json(String), got {:?}", result.payload);
+        };
+        assert_eq!(s.as_str(), "just a string");
     }
 
     #[test]
@@ -126,13 +120,12 @@ mod tests {
         .unwrap();
         let msg = create_test_message(r#"{"data": {"id": 1}, "old_data": null}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
-        match &result.payload {
-            Payload::Json(OwnedValue::Static(simd_json::StaticNode::Null)) => {}
-            other => panic!("Expected Json(Null), got {other:?}"),
-        }
+        let Payload::Json(OwnedValue::Static(simd_json::StaticNode::Null)) = &result.payload else {
+            panic!("Expected Json(Null), got {:?}", result.payload);
+        };
     }
 
     #[test]
@@ -175,10 +168,10 @@ mod tests {
             .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
-        match &result.payload {
-            Payload::Json(OwnedValue::Array(arr)) => assert_eq!(arr.len(), 2),
-            other => panic!("Expected Json(Array), got {other:?}"),
-        }
+        let Payload::Json(OwnedValue::Array(arr)) = &result.payload else {
+            panic!("Expected Json(Array), got {:?}", result.payload);
+        };
+        assert_eq!(arr.len(), 2);
     }
 
     #[test]
@@ -189,13 +182,13 @@ mod tests {
         .unwrap();
         let msg = create_test_message(r#"{"items": [1, 2, 3], "count": 3}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
-        match &result.payload {
-            Payload::Json(OwnedValue::Array(arr)) => assert_eq!(arr.len(), 3),
-            other => panic!("Expected Json(Array), got {other:?}"),
-        }
+        let Payload::Json(OwnedValue::Array(arr)) = &result.payload else {
+            panic!("Expected Json(Array), got {:?}", result.payload);
+        };
+        assert_eq!(arr.len(), 3);
     }
 
     #[test]
@@ -211,7 +204,7 @@ mod tests {
             }"#,
         );
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

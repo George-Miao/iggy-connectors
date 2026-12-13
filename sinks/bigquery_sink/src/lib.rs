@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Google BigQuery sink connector.
+//! Google `BigQuery` sink connector.
 //!
-//! Writes Iggy messages into a BigQuery table through the Storage Write API
+//! Writes Iggy messages into a `BigQuery` table through the Storage Write API
 //! `_default` stream, with rows encoded as Arrow record batches.
 //!
 //! Module map:
-//! - `schema`: BigQuery table schema (from `tables.get`) to Arrow schema.
+//! - `schema`: `BigQuery` table schema (from `tables.get`) to Arrow schema.
 //! - `encode`: `ConsumedMessage`s to Arrow record batches, split by size.
 //! - `client`: credentials, `tables.get`, and `AppendRows` calls.
 //! - `error`: gRPC status classification into retryable and permanent.
@@ -66,8 +66,11 @@ const DEFAULT_TIMEOUT: &str = "30s";
 /// `Serialize` off is what keeps `credentials_json` unserializable.
 #[derive(Clone, Deserialize)]
 pub struct BigQuerySinkConfig {
+    /// Google Cloud project that owns the destination dataset.
     pub project_id: String,
+    /// Dataset containing the target table.
     pub dataset: String,
+    /// Destination table name within the dataset.
     pub table: String,
     /// `mapped` (default) or `raw`.
     pub mode: Option<WriteMode>,
@@ -84,7 +87,7 @@ pub struct BigQuerySinkConfig {
     pub include_metadata: Option<bool>,
     /// Write message headers into an `iggy_headers` column (default `false`).
     pub include_headers: Option<bool>,
-    /// How BigQuery fills columns absent from a request: `default` (column
+    /// How `BigQuery` fills columns absent from a request: `default` (column
     /// default value, else NULL) or `null`.
     pub missing_value: Option<MissingValue>,
     /// Upper bound for one `AppendRows` request (default 8 MiB).
@@ -122,17 +125,19 @@ pub enum WriteMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingValue {
+    /// Use the table default for omitted fields.
     #[default]
     Default,
+    /// Write null for omitted fields.
     Null,
 }
 
 impl MissingValue {
     /// Wire value of `AppendRowsRequest.MissingValueInterpretation`.
-    pub(crate) fn as_proto(self) -> i32 {
+    pub(crate) const fn as_proto(self) -> i32 {
         match self {
-            MissingValue::Null => MissingValueInterpretation::NullValue as i32,
-            MissingValue::Default => MissingValueInterpretation::DefaultValue as i32,
+            Self::Null => MissingValueInterpretation::NullValue as i32,
+            Self::Default => MissingValueInterpretation::DefaultValue as i32,
         }
     }
 }
@@ -156,10 +161,10 @@ pub(crate) struct Settings {
 /// Counters updated on the hot path without taking a lock.
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
-    pub rows_written: AtomicU64,
-    pub rows_rejected: AtomicU64,
-    pub rows_failed: AtomicU64,
-    pub rows_unconfirmed: AtomicU64,
+    pub written: AtomicU64,
+    pub rejected: AtomicU64,
+    pub failed: AtomicU64,
+    pub unconfirmed: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -168,6 +173,7 @@ struct OpenState {
     layout: schema::TableLayout,
 }
 
+/// Encodes batches as Arrow records for the `BigQuery` Storage Write API.
 #[derive(Debug)]
 pub struct BigQuerySink {
     id: u32,
@@ -180,10 +186,12 @@ pub struct BigQuerySink {
 }
 
 impl BigQuerySink {
+    /// Builds a sink without opening the write stream.
+    #[must_use]
     pub fn new(id: u32, config: BigQuerySinkConfig) -> Self {
         let settings = Settings::from_config(id, &config);
         let target = format!("{}.{}.{}", config.project_id, config.dataset, config.table);
-        BigQuerySink {
+        Self {
             id,
             config,
             settings,
@@ -220,7 +228,7 @@ impl Settings {
             );
         }
 
-        Settings {
+        Self {
             mode: config.mode.unwrap_or_default(),
             payload_column: config
                 .payload_column
@@ -315,23 +323,22 @@ impl fmt::Debug for BigQuerySinkConfig {
 
 fn parse_duration(id: u32, input: Option<&str>, default: &str) -> Duration {
     let raw = input.unwrap_or(default);
-    HumanDuration::from_str(raw)
-        .map(|d| *d)
-        .unwrap_or_else(|e| {
+    HumanDuration::from_str(raw).map_or_else(
+        |e| {
             warn!(
                 "BigQuery sink ID: {id}: invalid duration '{raw}': {e}, using default '{default}'"
             );
-            HumanDuration::from_str(default)
-                .map(|d| *d)
-                .unwrap_or(Duration::from_secs(1))
-        })
+            HumanDuration::from_str(default).map_or(Duration::from_secs(1), |d| *d)
+        },
+        |d| *d,
+    )
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
 
-    pub(crate) fn config() -> BigQuerySinkConfig {
+    pub fn config() -> BigQuerySinkConfig {
         BigQuerySinkConfig {
             project_id: "proj".into(),
             dataset: "ds".into(),
@@ -354,7 +361,7 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn settings(mode: WriteMode, include_metadata: bool) -> Settings {
+    pub fn settings(mode: WriteMode, include_metadata: bool) -> Settings {
         let mut config = config();
         config.mode = Some(mode);
         config.include_metadata = Some(include_metadata);
@@ -526,9 +533,9 @@ mod tests {
     #[test]
     fn given_new_counters_should_all_start_at_zero() {
         let counters = Counters::default();
-        assert_eq!(counters.rows_written.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.rows_rejected.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.rows_failed.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.rows_unconfirmed.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.written.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.unconfirmed.load(Ordering::Relaxed), 0);
     }
 }

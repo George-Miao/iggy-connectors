@@ -46,7 +46,7 @@ pub fn columns_to_field_info(columns: &[tokio_postgres::Column]) -> Vec<FieldInf
         .collect()
 }
 
-pub fn tokio_type_to_wire(t: &PgType) -> PgWireType {
+pub const fn tokio_type_to_wire(t: &PgType) -> PgWireType {
     match *t {
         PgType::BOOL => PgWireType::BOOL,
         PgType::INT2 => PgWireType::INT2,
@@ -67,7 +67,7 @@ pub fn tokio_type_to_wire(t: &PgType) -> PgWireType {
     }
 }
 
-/// Convert one backend row into a wire DataRow, column by column, by OID.
+/// Convert one backend row into a wire `DataRow`, column by column, by OID.
 pub fn row_to_data_row(row: &Row, fields: &[FieldInfo]) -> PgWireResult<DataRow> {
     let cols = Arc::new(fields.to_vec());
     let mut encoder = DataRowEncoder::new(cols);
@@ -75,37 +75,35 @@ pub fn row_to_data_row(row: &Row, fields: &[FieldInfo]) -> PgWireResult<DataRow>
     for (i, field) in fields.iter().enumerate() {
         match field.datatype() {
             &PgWireType::BOOL => {
-                encoder.encode_field(&row.try_get::<_, Option<bool>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<bool>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::INT2 => {
-                encoder.encode_field(&row.try_get::<_, Option<i16>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<i16>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::INT4 => {
-                encoder.encode_field(&row.try_get::<_, Option<i32>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<i32>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::INT8 => {
-                encoder.encode_field(&row.try_get::<_, Option<i64>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<i64>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::FLOAT4 => {
-                encoder.encode_field(&row.try_get::<_, Option<f32>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<f32>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::FLOAT8 => {
-                encoder.encode_field(&row.try_get::<_, Option<f64>>(i).map_err(backend_err)?)?
+                encoder.encode_field(&row.try_get::<_, Option<f64>>(i).map_err(backend_err)?)?;
             }
-            &PgWireType::TEXT | &PgWireType::VARCHAR | &PgWireType::NAME => {
-                encoder.encode_field(&row.try_get::<_, Option<String>>(i).map_err(backend_err)?)?
-            }
-            &PgWireType::NUMERIC => {
-                encoder.encode_field(&row.try_get::<_, Option<String>>(i).map_err(backend_err)?)?
+            &PgWireType::TEXT | &PgWireType::VARCHAR | &PgWireType::NAME | &PgWireType::NUMERIC => {
+                encoder.encode_field(&row.try_get::<_, Option<String>>(i).map_err(backend_err)?)?;
             }
             &PgWireType::BYTEA => {
-                encoder.encode_field(&row.try_get::<_, Option<Vec<u8>>>(i).map_err(backend_err)?)?
+                encoder
+                    .encode_field(&row.try_get::<_, Option<Vec<u8>>>(i).map_err(backend_err)?)?;
             }
             _ => {
                 // Unknown/unhandled OID: fall back to text representation via
                 // an explicit cast rather than guessing at binary layout.
                 let v: Option<String> = row.try_get(i).ok();
-                encoder.encode_field(&v)?
+                encoder.encode_field(&v)?;
             }
         }
     }
@@ -126,7 +124,7 @@ pub fn user_err(msg: impl Into<String>) -> PgWireError {
     )))
 }
 
-/// Decode one Bind parameter into a boxed ToSql, given the OID Describe
+/// Decode one Bind parameter into a boxed `ToSql`, given the OID Describe
 pub fn decode_param(
     portal: &Portal<ParsedStatement>,
     oid: &PgType,

@@ -41,7 +41,7 @@ use crate::CONNECTOR_NAME;
 
 /// Where the designated timestamp comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum TimestampSource {
+pub enum TimestampSource {
     /// The Apache Iggy message timestamp (microseconds).
     #[default]
     Message,
@@ -49,13 +49,13 @@ pub(crate) enum TimestampSource {
     Origin,
     /// A field inside the payload, named by `timestamp_field`.
     Payload,
-    /// Let QuestDB stamp the row on arrival.
+    /// Let `QuestDB` stamp the row on arrival.
     Server,
 }
 
 /// A configuration value that names none of the enum's variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnknownVariant;
+pub struct UnknownVariant;
 
 impl TimestampSource {
     /// The accepted names, for the error of a value that is none of them.
@@ -80,7 +80,7 @@ impl FromStr for TimestampSource {
 /// Unit of a payload-sourced timestamp. `Auto` guesses from magnitude, which
 /// covers the common case of a producer that switched units between releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum TimestampUnit {
+pub enum TimestampUnit {
     #[default]
     Auto,
     Seconds,
@@ -105,6 +105,8 @@ impl FromStr for TimestampUnit {
     }
 }
 
+const I64_UPPER_BOUND: f64 = 9_223_372_036_854_775_808.0;
+
 impl TimestampUnit {
     /// The accepted names, for the error of a value that is none of them.
     pub(crate) const NAMES: &'static str =
@@ -114,7 +116,7 @@ impl TimestampUnit {
     /// `Auto` also catches a magnitude that was bucketed as a coarser unit than
     /// it really is: multiplying it up overflows rather than quietly saturating
     /// to a timestamp centuries away.
-    fn to_nanos(self, value: i64) -> Option<i64> {
+    const fn to_nanos(self, value: i64) -> Option<i64> {
         value.checked_mul(self.resolve(value).nanos_per_unit())
     }
 
@@ -124,6 +126,11 @@ impl TimestampUnit {
     /// scaled on its own and rounded to the nearest nanosecond. Casting the float
     /// to whole units first would drop up to one unit, for example half a
     /// second of `1788523200.5` seconds.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "Input is range checked, and the fractional part rounds to at most one billion nanoseconds"
+    )]
     fn float_to_nanos(self, value: f64) -> Option<i64> {
         let whole = value.trunc();
         let whole_units = whole as i64;
@@ -133,7 +140,7 @@ impl TimestampUnit {
     }
 
     /// The concrete unit of `value`. Only `Auto` depends on the value.
-    fn resolve(self, value: i64) -> Self {
+    const fn resolve(self, value: i64) -> Self {
         match self {
             // Each threshold is the point above which a value cannot be the
             // smaller unit any more: 1e11 seconds is far past any plausible
@@ -145,11 +152,11 @@ impl TimestampUnit {
                 100_000_000_000_000..=99_999_999_999_999_999 => Self::Micros,
                 _ => Self::Nanos,
             },
-            unit => unit,
+            Self::Seconds | Self::Millis | Self::Micros | Self::Nanos => self,
         }
     }
 
-    fn nanos_per_unit(self) -> i64 {
+    const fn nanos_per_unit(self) -> i64 {
         match self {
             Self::Seconds => 1_000_000_000,
             Self::Millis => 1_000_000,
@@ -159,11 +166,11 @@ impl TimestampUnit {
     }
 }
 
-/// QuestDB's column-name limit. The client enforces it on the buffer from the
+/// `QuestDB`'s column-name limit. The client enforces it on the buffer from the
 /// server's `cairo.max.file.name.length`, whose default this matches; a server
 /// configured lower will refuse a name this accepts, which the caller recovers
 /// from as an ordinary rejection.
-pub(crate) const MAX_NAME_LEN: usize = 127;
+pub const MAX_NAME_LEN: usize = 127;
 
 /// The longest symbol value, in bytes, that the client encodes. It matches
 /// the client's own limit for a symbol dictionary entry.
@@ -176,10 +183,10 @@ const RESERVED_COLUMNS: usize = 4;
 
 // The metadata columns carry an `iggy_` prefix, as in the other sinks, so that
 // common payload fields such as `stream` or `offset` do not collide with them.
-pub(crate) const STREAM_COLUMN: &str = "iggy_stream";
-pub(crate) const TOPIC_COLUMN: &str = "iggy_topic";
-pub(crate) const PARTITION_COLUMN: &str = "iggy_partition_id";
-pub(crate) const OFFSET_COLUMN: &str = "iggy_offset";
+pub const STREAM_COLUMN: &str = "iggy_stream";
+pub const TOPIC_COLUMN: &str = "iggy_topic";
+pub const PARTITION_COLUMN: &str = "iggy_partition_id";
+pub const OFFSET_COLUMN: &str = "iggy_offset";
 const HEADER_PREFIX: &str = "header_";
 // The symbol that marks a base64 header value wraps the header column in
 // `iggy_` and `_encoding`. No header key gives a name that starts with
@@ -189,18 +196,18 @@ const HEADER_ENCODING_SUFFIX: &str = "_encoding";
 
 /// Where a rounded integer came from, which decides what the warning tells the
 /// operator to do. An array element and a value past `i64::MAX` have no exact
-/// QuestDB form, so pointing them at `integer_columns` would be wrong: that
+/// `QuestDB` form, so pointing them at `integer_columns` would be wrong: that
 /// list refuses both. Each source warns once on its own, so an early array
 /// rounding cannot hide the `integer_columns` remedy for a scalar column.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Rounding {
+pub enum Rounding {
     Scalar,
     PastLong,
     ArrayElement,
 }
 
 impl Rounding {
-    fn remedy(self) -> &'static str {
+    const fn remedy(self) -> &'static str {
         match self {
             Self::Scalar => "list the column in integer_columns to keep it exact",
             Self::PastLong => "a value above i64::MAX has no exact QuestDB column",
@@ -220,12 +227,12 @@ const MAX_TRACKED_HEADER_COLUMNS: usize = 4096;
 /// the connector.
 ///
 /// Two keys can give one column, for example `a.b` and `a-b`, or `Host` and
-/// `host`, because the column name replaces refused characters and QuestDB
+/// `host`, because the column name replaces refused characters and `QuestDB`
 /// matches names without regard to case. In one record that is a collision,
 /// and the row is rejected. In different records, the keys write to the same
 /// column, and this is what notices it, once per connector.
 #[derive(Debug, Default)]
-pub(crate) struct HeaderKeys {
+pub struct HeaderKeys {
     first: std::sync::Mutex<HashMap<String, HeaderKey>>,
     warned: AtomicBool,
 }
@@ -247,14 +254,14 @@ impl HeaderKeys {
 /// integer on its way to a `DOUBLE`, so each warning is logged once per
 /// connector rather than per row.
 #[derive(Debug, Default)]
-pub(crate) struct RoundingWarned {
+pub struct RoundingWarned {
     scalar: AtomicBool,
     past_long: AtomicBool,
     array_element: AtomicBool,
 }
 
 impl RoundingWarned {
-    fn flag(&self, source: Rounding) -> &AtomicBool {
+    const fn flag(&self, source: Rounding) -> &AtomicBool {
         match source {
             Rounding::Scalar => &self.scalar,
             Rounding::PastLong => &self.past_long,
@@ -277,24 +284,32 @@ impl RoundingWarned {
     }
 }
 
-/// Widens an integer to the `DOUBLE` QuestDB stores, and says whether that
+/// Widens an integer to the `DOUBLE` `QuestDB` stores, and says whether that
 /// lost precision. The test goes through `i128`, because casting the double
 /// back to the source width saturates at the extremes and would call
 /// `i64::MAX` exact after rounding it to 2^63.
-fn widen_exact(number: i128) -> (f64, bool) {
+const fn widen_exact(number: i128) -> (f64, bool) {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "The following round trip detects loss of precision"
+    )]
     let widened = number as f64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "All inputs are integers from i64 or u64 and fit back into i128"
+    )]
     (widened, widened as i128 == number)
 }
 
 /// A message that could not be turned into a row. The batch continues; the
 /// caller counts and logs these.
 #[derive(Debug)]
-pub(crate) enum RowError {
+pub enum RowError {
     /// The payload was not a JSON object, or a required field was missing.
     /// Caught before the first write, so the buffer is untouched and the batch
     /// continues.
     Invalid(String),
-    /// The QuestDB client rejected the row. Carries the underlying error so the
+    /// The `QuestDB` client rejected the row. Carries the underlying error so the
     /// caller can decide whether it is transient.
     ///
     /// Every column and symbol setter rolls the half-written row back before
@@ -320,7 +335,7 @@ impl From<questdb::Error> for RowError {
 
 /// Configured column names, matched without regard to case.
 ///
-/// QuestDB resolves a column name case-insensitively, so `uuid_columns =
+/// `QuestDB` resolves a column name case-insensitively, so `uuid_columns =
 /// ["trade_id"]` has to match a payload field named `Trade_Id`. Matching it
 /// case-sensitively instead would write that field as a plain string column and
 /// report nothing.
@@ -329,7 +344,7 @@ impl From<questdb::Error> for RowError {
 /// per configured column, while the lookup runs for every field of every row,
 /// and hashing would need a freshly lowercased copy of each field name.
 #[derive(Debug, Default)]
-pub(crate) struct ColumnNames(Vec<String>);
+pub struct ColumnNames(Vec<String>);
 
 impl ColumnNames {
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -356,11 +371,15 @@ impl FromIterator<String> for ColumnNames {
     }
 }
 
-/// Everything needed to turn a `ConsumedMessage` into a QuestDB row. Held
+/// Everything needed to turn a `ConsumedMessage` into a `QuestDB` row. Held
 /// behind an `Arc` so it can cross into `spawn_blocking` without cloning
 /// per batch.
 #[derive(Debug)]
-pub(crate) struct Mapping {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each metadata column can be enabled independently"
+)]
+pub struct Mapping {
     /// The connector ID, for the one log line this module writes.
     pub(crate) id: u32,
     pub(crate) table: String,
@@ -402,7 +421,7 @@ pub(crate) struct Mapping {
 
 /// Per-batch context that is constant across every row.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RowContext<'a> {
+pub struct RowContext<'a> {
     pub(crate) stream: &'a str,
     pub(crate) topic: &'a str,
     pub(crate) partition_id: u32,
@@ -440,7 +459,12 @@ impl Mapping {
         // parsed.
         let document = match &message.payload {
             Payload::Proto(text) if !text.trim_start().starts_with('{') => None,
-            payload => payload.json_document(),
+            Payload::Proto(_)
+            | Payload::Json(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Avro(_)
+            | Payload::Text(_)
+            | Payload::Raw(_) => message.payload.json_document(),
         };
         // A document that is not an object carries no fields to map, so it takes
         // the payload column rather than being rejected. That covers a JSON
@@ -467,17 +491,16 @@ impl Mapping {
             .header_keys
             .first
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (column, key) in scratch.header_keys.drain() {
             match first.get(&column) {
                 Some(seen) if *seen != key => {
                     self.header_keys.warn_once(self.id, &column, seen, &key);
                 }
-                Some(_) => {}
                 None if first.len() < MAX_TRACKED_HEADER_COLUMNS => {
-                    first.insert(column, key);
+                    let _: Option<_> = first.insert(column, key);
                 }
-                None => {}
+                Some(_) | None => {}
             }
         }
     }
@@ -493,7 +516,64 @@ impl Mapping {
         self.append_row_with(buffer, message, context, &mut RowScratch::default())
     }
 
-    /// Builds every value of one row, rejecting anything QuestDB would refuse.
+    fn validate_columns<'a>(
+        &self,
+        message: &ConsumedMessage,
+        row: &'a PreparedRow<'_>,
+        seen: &mut Vec<&'a str>,
+    ) -> Result<(), RowError> {
+        // The prefixed names are owned, so they are claimed from the row
+        // that already holds them rather than being built a second time.
+        // `header_column` already replaced every character that the client
+        // refuses, so only the length can still be wrong.
+        for header in &row.headers {
+            for column in header.columns() {
+                // The rewritten name alone does not lead back to a raw or
+                // non-UTF-8 key, so the error names the key too.
+                if let Err(RowError::Invalid(reason)) = validate_name_length(column) {
+                    return Err(RowError::Invalid(format!(
+                        "{reason}{}",
+                        header_keys_of(message, column)
+                    )));
+                }
+                seen.push(column);
+            }
+        }
+        if let Some((first, second)) = case_collision(seen) {
+            let columns = if first == second {
+                format!("column {first} is claimed twice")
+            } else {
+                format!(
+                    "columns {first} and {second} collide, because QuestDB matches column names case-insensitively"
+                )
+            };
+            // A header column starts with `header_` and a metadata column with
+            // `iggy_`, so at most one of the two explanations applies.
+            let source = match self
+                .reserved_columns_with_flags()
+                .find(|(reserved, _)| reserved.eq_ignore_ascii_case(first))
+            {
+                Some((reserved, flag)) => format!(
+                    ". The connector writes a metadata column {reserved}, so set {flag} = false or rename the field"
+                ),
+                None => header_keys_of(message, first),
+            };
+            return Err(RowError::Invalid(format!("{columns}{source}")));
+        }
+
+        // Every QuestDB row needs at least one symbol or column before its
+        // designated timestamp; `at` is refused otherwise. `seen` holds every
+        // claimed name, reserved columns and headers included, and the payload
+        // column is the one write that claims no name.
+        if seen.is_empty() && row.payload.is_none() {
+            return Err(RowError::Invalid(
+                "row would have no columns, so QuestDB cannot accept it".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds every value of one row, rejecting anything `QuestDB` would refuse.
     fn prepare_row<'m>(
         &self,
         message: &'m ConsumedMessage,
@@ -505,7 +585,7 @@ impl Mapping {
         // dropped without a word. The claimed names are borrowed, then sorted
         // and compared once the row is complete, so a wide row costs
         // O(n log n) compares and no name is copied.
-        let field_count = fields.map_or(0, |fields| fields.len());
+        let field_count = fields.map_or(0, simd_json::owned::Object::len);
         let header_count = match &message.headers {
             Some(headers) if self.include_headers => headers.len(),
             _ => 0,
@@ -589,7 +669,7 @@ impl Mapping {
                     }
                 }
                 None => {
-                    row.payload = Some(self.payload_text(message, scratch)?);
+                    row.payload = Some(Self::payload_text(message, scratch)?);
                 }
             }
             Ok(())
@@ -604,57 +684,7 @@ impl Mapping {
                     row.headers.push(header);
                 }
             }
-            checked = 'claimed: {
-                // The prefixed names are owned, so they are claimed from the row
-                // that already holds them rather than being built a second time.
-                // `header_column` already replaced every character that the client
-                // refuses, so only the length can still be wrong.
-                for header in &row.headers {
-                    for column in header.columns() {
-                        // The rewritten name alone does not lead back to a raw or
-                        // non-UTF-8 key, so the error names the key too.
-                        if let Err(RowError::Invalid(reason)) = validate_name_length(column) {
-                            break 'claimed Err(RowError::Invalid(format!(
-                                "{reason}{}",
-                                header_keys_of(message, column)
-                            )));
-                        }
-                        seen.push(column);
-                    }
-                }
-                if let Some((first, second)) = case_collision(&mut seen) {
-                    let columns = if first == second {
-                        format!("column {first} is claimed twice")
-                    } else {
-                        format!(
-                            "columns {first} and {second} collide, because QuestDB matches column names case-insensitively"
-                        )
-                    };
-                    // A header column starts with `header_` and a metadata column with
-                    // `iggy_`, so at most one of the two explanations applies.
-                    let source = match self
-                        .reserved_columns_with_flags()
-                        .find(|(reserved, _)| reserved.eq_ignore_ascii_case(first))
-                    {
-                        Some((reserved, flag)) => format!(
-                            ". The connector writes a metadata column {reserved}, so set {flag} = false or rename the field"
-                        ),
-                        None => header_keys_of(message, first),
-                    };
-                    break 'claimed Err(RowError::Invalid(format!("{columns}{source}")));
-                }
-
-                // Every QuestDB row needs at least one symbol or column before its
-                // designated timestamp; `at` is refused otherwise. `seen` holds every
-                // claimed name, reserved columns and headers included, and the payload
-                // column is the one write that claims no name.
-                if seen.is_empty() && row.payload.is_none() {
-                    break 'claimed Err(RowError::Invalid(
-                        "row would have no columns, so QuestDB cannot accept it".to_owned(),
-                    ));
-                }
-                Ok(())
-            };
+            checked = self.validate_columns(message, &row, &mut seen);
         }
         scratch.seen = recycle(seen);
         match checked.and_then(|()| self.prepare_timestamp(message, timestamp_value)) {
@@ -796,7 +826,11 @@ impl Mapping {
             // which QuestDB stores as NULL.
             OwnedValue::Static(StaticNode::F64(number)) if declared_integer => {
                 let number = *number;
-                if number.fract() == 0.0 && number > i64::MIN as f64 && number < i64::MAX as f64 {
+                if number.fract() == 0.0 && number > -I64_UPPER_BOUND && number < I64_UPPER_BOUND {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "The guard requires integral input strictly within the signed range"
+                    )]
                     Ok(PreparedValue::I64(number as i64))
                 } else {
                     Err(RowError::Invalid(format!(
@@ -929,64 +963,66 @@ impl Mapping {
         message: &ConsumedMessage,
         context: RowContext<'_>,
     ) -> Result<(), RowError> {
-        buffer.table(TableName::new_unchecked(&self.table))?;
+        let _: &mut _ = buffer.table(TableName::new_unchecked(&self.table))?;
 
         // QuestDB requires every symbol to precede every non-symbol column.
         if self.include_stream_column {
-            buffer.symbol(checked(STREAM_COLUMN), context.stream)?;
+            let _: &mut _ = buffer.symbol(checked(STREAM_COLUMN), context.stream)?;
         }
         if self.include_topic_column {
-            buffer.symbol(checked(TOPIC_COLUMN), context.topic)?;
+            let _: &mut _ = buffer.symbol(checked(TOPIC_COLUMN), context.topic)?;
         }
         for (name, text) in &row.symbols {
-            buffer.symbol(checked(name), text.as_ref())?;
+            let _: &mut _ = buffer.symbol(checked(name), text.as_ref())?;
         }
         for column in row
             .headers
             .iter()
             .filter_map(|header| header.encoding.as_deref())
         {
-            buffer.symbol(checked(column), DATA_ENCODING_BASE64)?;
+            let _: &mut _ = buffer.symbol(checked(column), DATA_ENCODING_BASE64)?;
         }
 
         if self.include_partition_column {
-            buffer.column_i64(checked(PARTITION_COLUMN), i64::from(context.partition_id))?;
+            let _: &mut _ =
+                buffer.column_i64(checked(PARTITION_COLUMN), i64::from(context.partition_id))?;
         }
         if self.include_offset_column {
-            buffer.column_i64(checked(OFFSET_COLUMN), message.offset as i64)?;
+            let _: &mut _ =
+                buffer.column_i64(checked(OFFSET_COLUMN), message.offset.cast_signed())?;
         }
         for header in &row.headers {
-            buffer.column_str(checked(&header.column), header.text.as_ref())?;
+            let _: &mut _ = buffer.column_str(checked(&header.column), header.text.as_ref())?;
         }
         for (name, value) in &row.columns {
             match value {
                 PreparedValue::Bool(flag) => {
-                    buffer.column_bool(checked(name), *flag)?;
+                    let _: &mut _ = buffer.column_bool(checked(name), *flag)?;
                 }
                 PreparedValue::I64(number) => {
-                    buffer.column_i64(checked(name), *number)?;
+                    let _: &mut _ = buffer.column_i64(checked(name), *number)?;
                 }
                 PreparedValue::F64(number) => {
-                    buffer.column_f64(checked(name), *number)?;
+                    let _: &mut _ = buffer.column_f64(checked(name), *number)?;
                 }
                 PreparedValue::Str(text) => {
-                    buffer.column_str(checked(name), *text)?;
+                    let _: &mut _ = buffer.column_str(checked(name), *text)?;
                 }
                 PreparedValue::Uuid(lo, hi) => {
-                    buffer.column_uuid(checked(name), *lo, *hi)?;
+                    let _: &mut _ = buffer.column_uuid(checked(name), *lo, *hi)?;
                 }
                 PreparedValue::Array(values) => {
-                    buffer.column_arr(checked(name), values)?;
+                    let _: &mut _ = buffer.column_arr(checked(name), values)?;
                 }
                 PreparedValue::Json(text) => {
-                    buffer.column_str(checked(name), text.as_str())?;
+                    let _: &mut _ = buffer.column_str(checked(name), text.as_str())?;
                 }
             }
         }
         // A record with no field structure lands in a single column rather than
         // being silently dropped.
         if let Some(payload) = &row.payload {
-            buffer.column_str(checked("payload"), payload.as_ref())?;
+            let _: &mut _ = buffer.column_str(checked("payload"), payload.as_ref())?;
         }
 
         // `at` refuses a negative timestamp without rolling the row back, so
@@ -1017,7 +1053,6 @@ impl Mapping {
     /// this only when the document is not an object, which has no fields to map,
     /// and is rendered back to JSON text, in a string that the chunk reuses.
     fn payload_text<'m>(
-        &self,
         message: &'m ConsumedMessage,
         scratch: &mut RowScratch,
     ) -> Result<Cow<'m, str>, RowError> {
@@ -1068,7 +1103,7 @@ const MAX_KEPT_CAPACITY: usize = 64 * 1024;
 /// [`recycle`] gives each one to the next row with that row's lifetime. A
 /// rejected row gives its vectors back too.
 #[derive(Default)]
-pub(crate) struct RowScratch {
+pub struct RowScratch {
     symbols: Vec<(&'static str, Cow<'static, str>)>,
     columns: Vec<(&'static str, PreparedValue<'static>)>,
     headers: Vec<PreparedHeader<'static>>,
@@ -1121,7 +1156,11 @@ impl RowScratch {
             match value {
                 PreparedValue::Json(text) => self.keep_text(text),
                 PreparedValue::Array(array) => self.keep_array(array.values),
-                _ => {}
+                PreparedValue::Bool(_)
+                | PreparedValue::I64(_)
+                | PreparedValue::F64(_)
+                | PreparedValue::Str(_)
+                | PreparedValue::Uuid(..) => {}
             }
         }
         self.symbols = recycle(row.symbols);
@@ -1176,7 +1215,7 @@ impl RowScratch {
             Some(first) if first != key => keys.warn_once(id, column, first, key),
             Some(_) => {}
             None => {
-                self.header_keys.insert(lowered.to_owned(), key.clone());
+                let _: Option<_> = self.header_keys.insert(lowered.to_owned(), key.clone());
             }
         }
     }
@@ -1220,24 +1259,26 @@ impl<'m> PreparedHeader<'m> {
         let column = header_column(HeaderName(key), reuse_name(names));
         // `HeaderData` writes a valid UTF-8 string value as it is, so only the
         // other values need a formatted copy, and only they can be base64.
-        let (text, encoding) = match value.as_str() {
-            Ok(text) => (Cow::Borrowed(text), None),
-            Err(_) => (
-                Cow::Owned({
-                    let mut text = reuse_name(names);
-                    // Writing to a `String` never fails.
-                    let _ = write!(text, "{}", HeaderData(value));
-                    text
-                }),
-                (JsonHeaderValue(value).data_encoding() == DATA_ENCODING_BASE64).then(|| {
-                    let mut encoding = reuse_name(names);
-                    encoding.push_str(HEADER_ENCODING_PREFIX);
-                    encoding.push_str(&column);
-                    encoding.push_str(HEADER_ENCODING_SUFFIX);
-                    encoding
-                }),
-            ),
-        };
+        let (text, encoding) = value.as_str().map_or_else(
+            |_| {
+                (
+                    Cow::Owned({
+                        let mut text = reuse_name(names);
+                        // Writing to a `String` never fails.
+                        let _written = write!(text, "{}", HeaderData(value));
+                        text
+                    }),
+                    (JsonHeaderValue(value).data_encoding() == DATA_ENCODING_BASE64).then(|| {
+                        let mut encoding = reuse_name(names);
+                        encoding.push_str(HEADER_ENCODING_PREFIX);
+                        encoding.push_str(&column);
+                        encoding.push_str(HEADER_ENCODING_SUFFIX);
+                        encoding
+                    }),
+                )
+            },
+            |text| (Cow::Borrowed(text), None),
+        );
         Self {
             column,
             encoding,
@@ -1278,15 +1319,15 @@ enum PreparedTimestamp {
 /// Iggy, so the row takes the clock of the connector host rather than landing
 /// at the Unix epoch.
 fn micros_timestamp(label: &str, micros: u64) -> Result<TimestampMicros, RowError> {
-    if micros > i64::MAX as u64 {
+    let Ok(micros) = i64::try_from(micros) else {
         return Err(RowError::Invalid(format!(
             "{label} {micros} is too large for a QuestDB timestamp"
         )));
-    }
+    };
     if micros == 0 {
         Ok(TimestampMicros::now())
     } else {
-        Ok(TimestampMicros::new(micros as i64))
+        Ok(TimestampMicros::new(micros))
     }
 }
 
@@ -1305,10 +1346,13 @@ fn timestamp_number(value: &OwnedValue) -> Option<TimestampNumber> {
             let number = *number;
             // Strict on the upper side: `i64::MAX as f64` is 2^63, which `as
             // i64` would saturate to a timestamp one short of the one sent.
-            (number.is_finite() && number >= i64::MIN as f64 && number < i64::MAX as f64)
+            (number.is_finite() && (-I64_UPPER_BOUND..I64_UPPER_BOUND).contains(&number))
                 .then_some(TimestampNumber::Float(number))
         }
-        _ => None,
+        OwnedValue::Static(_)
+        | OwnedValue::String(_)
+        | OwnedValue::Array(_)
+        | OwnedValue::Object(_) => None,
     }
 }
 
@@ -1324,19 +1368,19 @@ enum TimestampNumber {
 /// `names`, so a symbol copies nothing and allocates nothing once the row
 /// scratch has grown, on a path that runs for every symbol of every row.
 fn scalar_to_symbol<'v>(value: &'v OwnedValue, names: &mut Vec<String>) -> Option<Cow<'v, str>> {
-    fn rendered<'v>(names: &mut Vec<String>, value: impl fmt::Display) -> Option<Cow<'v, str>> {
+    fn rendered<'v>(names: &mut Vec<String>, value: impl fmt::Display) -> Cow<'v, str> {
         let mut text = reuse_name(names);
         // Writing to a `String` never fails.
-        let _ = write!(text, "{value}");
-        Some(Cow::Owned(text))
+        let _written = write!(text, "{value}");
+        Cow::Owned(text)
     }
     match value {
-        OwnedValue::Static(StaticNode::Bool(flag)) => rendered(names, flag),
-        OwnedValue::Static(StaticNode::I64(number)) => rendered(names, number),
-        OwnedValue::Static(StaticNode::U64(number)) => rendered(names, number),
-        OwnedValue::Static(StaticNode::F64(number)) => rendered(names, number),
+        OwnedValue::Static(StaticNode::Bool(flag)) => Some(rendered(names, flag)),
+        OwnedValue::Static(StaticNode::I64(number)) => Some(rendered(names, number)),
+        OwnedValue::Static(StaticNode::U64(number)) => Some(rendered(names, number)),
+        OwnedValue::Static(StaticNode::F64(number)) => Some(rendered(names, number)),
         OwnedValue::String(text) => Some(Cow::Borrowed(text.as_str())),
-        _ => None,
+        OwnedValue::Static(_) | OwnedValue::Array(_) | OwnedValue::Object(_) => None,
     }
 }
 
@@ -1358,7 +1402,7 @@ fn case_collision<'n>(seen: &mut [&'n str]) -> Option<(&'n str, &'n str)> {
 }
 
 /// The column a header is written to: its [`HeaderName`] behind `header_`, with
-/// every character QuestDB refuses in a column name replaced by `_`.
+/// every character `QuestDB` refuses in a column name replaced by `_`.
 ///
 /// Header keys follow no naming rule, and the MQTT source sets `mqtt.protocol`
 /// on every message, so refusing such a key would reject every record that
@@ -1377,7 +1421,7 @@ fn header_column(name: HeaderName<'_>, mut column: String) -> String {
     column.reserve(HEADER_PREFIX.len() + 12 + name.0.as_bytes().len() * 4 / 3);
     column.push_str(HEADER_PREFIX);
     // `ColumnNameWriter` never fails, so neither does the write.
-    let _ = write!(ColumnNameWriter(&mut column), "{name}");
+    let _written = write!(ColumnNameWriter(&mut column), "{name}");
     column
 }
 
@@ -1403,7 +1447,7 @@ fn header_keys_of(message: &ConsumedMessage, column: &str) -> String {
     }
 }
 
-/// Appends text with every character QuestDB refuses replaced by `_`.
+/// Appends text with every character `QuestDB` refuses replaced by `_`.
 struct ColumnNameWriter<'c>(&'c mut String);
 
 impl fmt::Write for ColumnNameWriter<'_> {
@@ -1420,7 +1464,7 @@ impl fmt::Write for ColumnNameWriter<'_> {
 }
 
 /// The characters that `ColumnName::new` in questdb-rs refuses.
-fn refused_in_name(character: char) -> bool {
+const fn refused_in_name(character: char) -> bool {
     matches!(
         character,
         '\0'..='\u{000f}'
@@ -1473,7 +1517,7 @@ fn validate_name_length(name: &str) -> Result<(), RowError> {
 
 /// A numeric array of up to three dimensions, held flat in row-major order.
 ///
-/// QuestDB stores only `DOUBLE` arrays, so integer input is widened. Nesting is
+/// `QuestDB` stores only `DOUBLE` arrays, so integer input is widened. Nesting is
 /// supported to three dimensions. One flat vector means one allocation per
 /// array, where nested vectors cost one for every inner row.
 #[derive(Debug, PartialEq)]
@@ -1508,7 +1552,7 @@ impl NdArrayView<f64> for ArrayValues {
     }
 }
 
-/// Renders a value that has no QuestDB column type as its JSON text, in a
+/// Renders a value that has no `QuestDB` column type as its JSON text, in a
 /// string taken from `scratch`.
 fn json_text<'v>(
     name: &str,
@@ -1535,11 +1579,11 @@ fn is_absent(value: &OwnedValue) -> bool {
         OwnedValue::Array(items) => items
             .iter()
             .all(|item| matches!(item, OwnedValue::Array(_)) && is_absent(item)),
-        _ => false,
+        OwnedValue::Static(_) | OwnedValue::String(_) | OwnedValue::Object(_) => false,
     }
 }
 
-/// Why a JSON array cannot be a QuestDB array.
+/// Why a JSON array cannot be a `QuestDB` array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArrayShapeError {
     TooDeep,
@@ -1562,7 +1606,7 @@ impl fmt::Display for ArrayShapeError {
 }
 
 /// Builds the array the write pass will hand to the client, or hands
-/// `values` back with the reason when the JSON array is not one that QuestDB
+/// `values` back with the reason when the JSON array is not one that `QuestDB`
 /// can hold.
 ///
 /// Building it is what checks its shape, so the rules cannot be held in two
@@ -1635,7 +1679,10 @@ fn array_element(item: &OwnedValue, rounded: &mut bool) -> Option<f64> {
         OwnedValue::Static(StaticNode::I64(number)) => i128::from(*number),
         OwnedValue::Static(StaticNode::U64(number)) => i128::from(*number),
         OwnedValue::Static(StaticNode::F64(number)) => return Some(*number),
-        _ => return None,
+        OwnedValue::Static(_)
+        | OwnedValue::String(_)
+        | OwnedValue::Array(_)
+        | OwnedValue::Object(_) => return None,
     };
     let (widened, exact) = widen_exact(number);
     *rounded |= !exact;
@@ -1656,6 +1703,13 @@ fn parse_uuid(text: &str) -> Option<(u64, u64)> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "Cases reuse fixture names and inspect the resulting buffer or scratch space"
+)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -1703,8 +1757,8 @@ mod tests {
             // The production default, so the common path is what the tests
             // exercise. The tests that pin integer typing set it back.
             numbers_as_double: true,
-            rounding_warned: Default::default(),
-            header_keys: Default::default(),
+            rounding_warned: RoundingWarned::default(),
+            header_keys: HeaderKeys::default(),
         }
     }
 
@@ -2347,16 +2401,16 @@ mod tests {
             buffer.as_bytes().to_vec()
         };
         let rejected = [
-            (r#"[[1,2],[3]]"#, "not a rectangular", "ragged rows"),
+            (r"[[1,2],[3]]", "not a rectangular", "ragged rows"),
             (
-                r#"[[[1,2]],[[3,4],[5,6]]]"#,
+                r"[[[1,2]],[[3,4],[5,6]]]",
                 "not a rectangular",
                 "ragged planes",
             ),
-            (r#"[[[[1]]]]"#, "nesting depth", "depth four"),
+            (r"[[[[1]]]]", "nesting depth", "depth four"),
             (r#"[1,"two"]"#, "not a numeric", "mixed types"),
-            (r#"[1,[2]]"#, "not a numeric", "mixed nesting"),
-            (r#"[1,null,3]"#, "not a numeric", "a null element"),
+            (r"[1,[2]]", "not a numeric", "mixed nesting"),
+            (r"[1,null,3]", "not a numeric", "a null element"),
             (r#"["a","b"]"#, "not a numeric", "strings"),
             (r#"[{"k":1}]"#, "not a numeric", "objects"),
         ];
@@ -2707,8 +2761,8 @@ mod tests {
 
         // A declared integer column is never widened, so it never trips it.
         let mut declared = Mapping {
-            rounding_warned: Default::default(),
-            header_keys: Default::default(),
+            rounding_warned: RoundingWarned::default(),
+            header_keys: HeaderKeys::default(),
             ..mapping
         };
         declared.integer_columns.insert("big".to_owned());
@@ -2900,7 +2954,7 @@ mod tests {
     fn given_a_float_timestamp_of_2_to_63_when_resolved_should_be_out_of_range() {
         // The same strict bound as the integer column, for the same reason.
         assert_eq!(
-            timestamp_number(&OwnedValue::Static(StaticNode::F64(9223372036854775808.0))),
+            timestamp_number(&OwnedValue::Static(StaticNode::F64(I64_UPPER_BOUND))),
             None
         );
         assert_eq!(
@@ -3216,7 +3270,7 @@ mod tests {
 
         // Two chunks, one record each: the merge notices it.
         let mapping = Mapping {
-            header_keys: Default::default(),
+            header_keys: HeaderKeys::default(),
             ..mapping
         };
         for key in ["Host", "host"] {
@@ -3231,7 +3285,7 @@ mod tests {
 
         // The same key in every chunk is not a merge.
         let mapping = Mapping {
-            header_keys: Default::default(),
+            header_keys: HeaderKeys::default(),
             ..mapping
         };
         for _ in 0..2 {
@@ -3254,7 +3308,7 @@ mod tests {
         names.push(text.as_str());
         let capacity = names.capacity();
         let recycled: Vec<&'static str> = recycle(names);
-        assert!(recycled.is_empty());
+        assert_eq!(recycled, Vec::<&str>::new());
         assert_eq!(recycled.capacity(), capacity);
     }
 
@@ -3635,9 +3689,9 @@ mod tests {
 
     #[test]
     fn given_nested_arrays_when_measuring_depth_should_count_levels() {
-        let mut flat = br#"[1.0, 2.0]"#.to_vec();
+        let mut flat = br"[1.0, 2.0]".to_vec();
         let flat: OwnedValue = iggy_connector_sdk::json::to_owned_value(&mut flat).unwrap();
-        let mut nested = br#"[[1.0], [2.0]]"#.to_vec();
+        let mut nested = br"[[1.0], [2.0]]".to_vec();
         let nested: OwnedValue = iggy_connector_sdk::json::to_owned_value(&mut nested).unwrap();
 
         assert_eq!(array_depth(flat.as_array().unwrap()), 1);

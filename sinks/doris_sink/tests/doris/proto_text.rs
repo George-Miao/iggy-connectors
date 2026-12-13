@@ -45,6 +45,7 @@ async fn given_proto_text_messages_should_store(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 10;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let test_messages = create_test_messages(message_count);
     let mut messages: Vec<IggyMessage> = test_messages
         .iter()
@@ -70,8 +71,8 @@ async fn given_proto_text_messages_should_store(
         .expect("send messages");
 
     let count = fixture
-        .wait_for_rows(fixture.database(), TEST_TABLE, message_count as i64)
+        .wait_for_rows(fixture.database(), TEST_TABLE, expected_rows)
         .await
         .expect("the proto text batch must be loaded, not aborted");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 }

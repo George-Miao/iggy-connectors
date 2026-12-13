@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls `InfluxDB` using Flux or SQL and tracks timestamp ties across batches.
+
 mod common;
 mod row;
 mod v2;
@@ -35,7 +37,7 @@ use iggy_connector_sdk::retry::{
 };
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{
-    ConnectorState, Error, ProducedMessages, Schema, Source, source_connector,
+    ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source, source_connector,
 };
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -69,7 +71,7 @@ enum VersionState {
 // ── Connector struct ──────────────────────────────────────────────────────────
 
 #[derive(Debug)]
-pub struct InfluxDbSource {
+struct InfluxDbSource {
     id: u32,
     config: InfluxDbSourceConfig,
     client: Option<ClientWithMiddleware>,
@@ -87,7 +89,160 @@ pub struct InfluxDbSource {
 }
 
 impl InfluxDbSource {
-    pub fn new(id: u32, config: InfluxDbSourceConfig, state: Option<ConnectorState>) -> Self {
+    fn validate_query(&self) -> Result<(), Error> {
+        validate_cursor_field(self.config.cursor_field(), self.config.version_label())?;
+        if let Some(offset) = self.config.initial_offset() {
+            validate_cursor(offset)?;
+        }
+        if let Some(fmt) = self.config.payload_format() {
+            PayloadFormat::validate(fmt)?;
+        }
+
+        // #10 — non-empty required fields
+        match &self.config {
+            InfluxDbSourceConfig::V2(c) if c.org.trim().is_empty() => {
+                return Err(Error::InvalidConfigValue(
+                    "V2 source config requires a non-empty 'org'".into(),
+                ));
+            }
+            InfluxDbSourceConfig::V3(c) if c.db.trim().is_empty() => {
+                return Err(Error::InvalidConfigValue(
+                    "V3 source config requires a non-empty 'db'".into(),
+                ));
+            }
+            InfluxDbSourceConfig::V2(_) | InfluxDbSourceConfig::V3(_) => {}
+        }
+
+        // #11 — $cursor placeholder must be present; without it apply_query_params
+        // never substitutes the cursor and the same rows are re-delivered every poll.
+        // V2 Flux uses // for line comments; V3 SQL uses --.
+        let has_cursor = match &self.config {
+            InfluxDbSourceConfig::V2(c) => query_has_cursor_placeholder_flux(&c.query),
+            InfluxDbSourceConfig::V3(c) => query_has_cursor_placeholder(&c.query),
+        };
+        if !has_cursor {
+            return Err(Error::InvalidConfigValue(
+                "query must contain the '$cursor' placeholder — without it the connector \
+                 cannot advance and will re-deliver the same rows on every poll."
+                    .into(),
+            ));
+        }
+
+        self.validate_batch_size()?;
+        // Skip-N dedup for V2 requires rows to arrive sorted by time. If the Flux
+        // query uses `>=` semantics (inclusive cursor) without an explicit sort,
+        // InfluxDB may return rows in storage order, causing skip-N to silently
+        // skip the wrong rows and produce incorrect output. Hard-error so operators
+        // don't discover this only after data loss. Queries using strict `>` do not
+        // need skip-N and are not affected.
+        if let InfluxDbSourceConfig::V2(cfg) = &self.config
+            && query_has_inclusive_cursor(&cfg.query, "//")
+            && !query_has_sort_call(&cfg.query)
+        {
+            return Err(Error::InvalidConfigValue(format!(
+                "{CONNECTOR_NAME} ID: {}: V2 query uses '>=' (inclusive cursor) but does \
+                 not contain `|> sort(columns: [\"_time\"])`. Skip-N dedup is \
+                 order-dependent; without sorting, InfluxDB may return rows in storage \
+                 order and the wrong rows will be silently skipped. \
+                 Add `|> sort(columns: [\"_time\"])` before `|> limit(...)` in your query.",
+                self.id
+            )));
+        }
+
+        // #12 — V3 uses strict `> $cursor` semantics. If the query uses
+        // `>= '$cursor'`, rows at the cursor timestamp are re-fetched and
+        // re-delivered on the next poll (there is no skip-N dedup for V3).
+        if let InfluxDbSourceConfig::V3(cfg) = &self.config
+            && query_has_inclusive_cursor(&cfg.query, "--")
+        {
+            return Err(Error::InvalidConfigValue(
+                "V3 source query uses '>= $cursor' (inclusive). V3 uses strict \
+                 '> $cursor' semantics — an inclusive cursor causes rows at the \
+                 cursor timestamp to be re-delivered on the next poll. \
+                 Change '>=' to '>' in your query."
+                    .into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_batch_size(&self) -> Result<(), Error> {
+        if let InfluxDbSourceConfig::V3(cfg) = &self.config
+            && let Some(cap) = cfg.stuck_batch_cap_factor
+            && cap > v3::MAX_STUCK_CAP_FACTOR
+        {
+            return Err(Error::InvalidConfigValue(format!(
+                "stuck_batch_cap_factor {cap} exceeds maximum of {}; \
+                 reduce it to avoid querying up to {cap}×batch_size rows per poll.",
+                v3::MAX_STUCK_CAP_FACTOR
+            )));
+        }
+
+        if let InfluxDbSourceConfig::V3(cfg) = &self.config
+            && cfg.stuck_batch_cap_factor == Some(1)
+        {
+            return Err(Error::InvalidConfigValue(
+                "stuck_batch_cap_factor 1 is invalid — cap equals base_batch so \
+                 the connector trips the circuit breaker on the first stuck poll \
+                 with no inflation at all; use 0 to disable stuck detection or >= 2."
+                    .into(),
+            ));
+        }
+
+        // V3 stuck-batch inflation writes last_timestamp_row_offset to state and
+        // passes it as `$offset` on the next poll so already-seen rows at the same
+        // timestamp are skipped. If the query template lacks `$offset`, apply_query_params
+        // silently no-ops and the same head rows are re-fetched and re-emitted on
+        // every poll — duplicate delivery with no error.
+        if let InfluxDbSourceConfig::V3(cfg) = &self.config {
+            let cap = cfg
+                .stuck_batch_cap_factor
+                .unwrap_or(v3::DEFAULT_STUCK_CAP_FACTOR);
+            if cap > 0 && !query_has_offset_placeholder(&cfg.query) {
+                return Err(Error::InvalidConfigValue(
+                    "V3 source query must contain the '$offset' placeholder when \
+                     stuck_batch_cap_factor > 0 (the default). Add 'OFFSET $offset' \
+                     to your query to prevent duplicate delivery during stuck-batch \
+                     inflation. For simple queries add it at the top level: \
+                     \"WHERE time > '$cursor' ORDER BY time LIMIT $limit OFFSET $offset\". \
+                     For queries with subqueries or CTEs, $offset must appear on the \
+                     innermost SELECT that filters by time."
+                        .into(),
+                ));
+            }
+            // DataFusion does not guarantee stable row ordering for tied timestamps
+            // unless ORDER BY is present. OFFSET-based dedup relies on consistent ordering:
+            // without it, different rows may be skipped on each poll, causing silent data
+            // loss or re-delivery.
+            if cap > 0 && !query_has_order_by(&cfg.query) {
+                return Err(Error::InvalidConfigValue(
+                    "V3 source query must contain an ORDER BY clause when \
+                     stuck_batch_cap_factor > 0 (the default). DataFusion does not \
+                     guarantee stable row ordering for tied timestamps without ORDER BY; \
+                     OFFSET-based dedup relies on consistent ordering. Add \
+                     'ORDER BY <cursor_field>' to your query, for example: \
+                     \"SELECT * FROM <measurement> WHERE time > '$cursor' ORDER BY time LIMIT $limit OFFSET $offset\"."
+                        .into(),
+                ));
+            }
+            if cap > 0 && query_has_desc_order(&cfg.query) {
+                return Err(Error::InvalidConfigValue(
+                    "V3 source query must use ascending ORDER BY on the cursor column. \
+                     ORDER BY ... DESC causes silent data loss: after advancing the cursor \
+                     to the highest timestamp in a batch, all older rows in that batch are \
+                     below the new cursor and are never re-fetched. \
+                     Use 'ORDER BY time' (ascending) instead of 'ORDER BY time DESC'."
+                        .into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[must_use]
+    fn new(id: u32, config: InfluxDbSourceConfig, state: Option<ConnectorState>) -> Self {
         let retry_delay = parse_duration(config.retry_delay(), DEFAULT_RETRY_DELAY);
         let poll_interval = parse_duration(config.poll_interval(), DEFAULT_POLL_INTERVAL);
         let payload_format = PayloadFormat::from_config(config.payload_format());
@@ -110,7 +265,7 @@ impl InfluxDbSource {
             }
         };
 
-        InfluxDbSource {
+        Self {
             id,
             config,
             client: None,
@@ -253,6 +408,16 @@ fn restore_v3_state(id: u32, state: Option<ConnectorState>) -> (V3State, Option<
 
 // ── Source trait ──────────────────────────────────────────────────────────────
 
+macro_rules! poll_event {
+    ($source:expr, $($tt:tt)+) => {
+        if $source.config.verbose_logging() {
+            tracing::info!($($tt)+)
+        } else {
+            tracing::debug!($($tt)+)
+        }
+    };
+}
+
 #[async_trait]
 impl Source for InfluxDbSource {
     async fn open(&mut self) -> Result<(), Error> {
@@ -266,149 +431,7 @@ impl Source for InfluxDbSource {
             self.id
         );
 
-        validate_cursor_field(self.config.cursor_field(), self.config.version_label())?;
-        if let Some(offset) = self.config.initial_offset() {
-            validate_cursor(offset)?;
-        }
-        if let Some(fmt) = self.config.payload_format() {
-            PayloadFormat::validate(fmt)?;
-        }
-
-        // #10 — non-empty required fields
-        match &self.config {
-            InfluxDbSourceConfig::V2(c) if c.org.trim().is_empty() => {
-                return Err(Error::InvalidConfigValue(
-                    "V2 source config requires a non-empty 'org'".into(),
-                ));
-            }
-            InfluxDbSourceConfig::V3(c) if c.db.trim().is_empty() => {
-                return Err(Error::InvalidConfigValue(
-                    "V3 source config requires a non-empty 'db'".into(),
-                ));
-            }
-            _ => {}
-        }
-
-        // #11 — $cursor placeholder must be present; without it apply_query_params
-        // never substitutes the cursor and the same rows are re-delivered every poll.
-        // V2 Flux uses // for line comments; V3 SQL uses --.
-        let has_cursor = match &self.config {
-            InfluxDbSourceConfig::V2(c) => query_has_cursor_placeholder_flux(&c.query),
-            InfluxDbSourceConfig::V3(c) => query_has_cursor_placeholder(&c.query),
-        };
-        if !has_cursor {
-            return Err(Error::InvalidConfigValue(
-                "query must contain the '$cursor' placeholder — without it the connector \
-                 cannot advance and will re-deliver the same rows on every poll."
-                    .into(),
-            ));
-        }
-
-        if let InfluxDbSourceConfig::V3(cfg) = &self.config
-            && let Some(cap) = cfg.stuck_batch_cap_factor
-            && cap > v3::MAX_STUCK_CAP_FACTOR
-        {
-            return Err(Error::InvalidConfigValue(format!(
-                "stuck_batch_cap_factor {cap} exceeds maximum of {}; \
-                 reduce it to avoid querying up to {cap}×batch_size rows per poll.",
-                v3::MAX_STUCK_CAP_FACTOR
-            )));
-        }
-
-        if let InfluxDbSourceConfig::V3(cfg) = &self.config
-            && cfg.stuck_batch_cap_factor == Some(1)
-        {
-            return Err(Error::InvalidConfigValue(
-                "stuck_batch_cap_factor 1 is invalid — cap equals base_batch so \
-                 the connector trips the circuit breaker on the first stuck poll \
-                 with no inflation at all; use 0 to disable stuck detection or >= 2."
-                    .into(),
-            ));
-        }
-
-        // V3 stuck-batch inflation writes last_timestamp_row_offset to state and
-        // passes it as `$offset` on the next poll so already-seen rows at the same
-        // timestamp are skipped. If the query template lacks `$offset`, apply_query_params
-        // silently no-ops and the same head rows are re-fetched and re-emitted on
-        // every poll — duplicate delivery with no error.
-        if let InfluxDbSourceConfig::V3(cfg) = &self.config {
-            let cap = cfg
-                .stuck_batch_cap_factor
-                .unwrap_or(v3::DEFAULT_STUCK_CAP_FACTOR);
-            if cap > 0 && !query_has_offset_placeholder(&cfg.query) {
-                return Err(Error::InvalidConfigValue(
-                    "V3 source query must contain the '$offset' placeholder when \
-                     stuck_batch_cap_factor > 0 (the default). Add 'OFFSET $offset' \
-                     to your query to prevent duplicate delivery during stuck-batch \
-                     inflation. For simple queries add it at the top level: \
-                     \"WHERE time > '$cursor' ORDER BY time LIMIT $limit OFFSET $offset\". \
-                     For queries with subqueries or CTEs, $offset must appear on the \
-                     innermost SELECT that filters by time."
-                        .into(),
-                ));
-            }
-            // DataFusion does not guarantee stable row ordering for tied timestamps
-            // unless ORDER BY is present. OFFSET-based dedup relies on consistent ordering:
-            // without it, different rows may be skipped on each poll, causing silent data
-            // loss or re-delivery.
-            if cap > 0 && !query_has_order_by(&cfg.query) {
-                return Err(Error::InvalidConfigValue(
-                    "V3 source query must contain an ORDER BY clause when \
-                     stuck_batch_cap_factor > 0 (the default). DataFusion does not \
-                     guarantee stable row ordering for tied timestamps without ORDER BY; \
-                     OFFSET-based dedup relies on consistent ordering. Add \
-                     'ORDER BY <cursor_field>' to your query, for example: \
-                     \"SELECT * FROM <measurement> WHERE time > '$cursor' ORDER BY time LIMIT $limit OFFSET $offset\"."
-                        .into(),
-                ));
-            }
-            if cap > 0 && query_has_desc_order(&cfg.query) {
-                return Err(Error::InvalidConfigValue(
-                    "V3 source query must use ascending ORDER BY on the cursor column. \
-                     ORDER BY ... DESC causes silent data loss: after advancing the cursor \
-                     to the highest timestamp in a batch, all older rows in that batch are \
-                     below the new cursor and are never re-fetched. \
-                     Use 'ORDER BY time' (ascending) instead of 'ORDER BY time DESC'."
-                        .into(),
-                ));
-            }
-        }
-
-        // Skip-N dedup for V2 requires rows to arrive sorted by time. If the Flux
-        // query uses `>=` semantics (inclusive cursor) without an explicit sort,
-        // InfluxDB may return rows in storage order, causing skip-N to silently
-        // skip the wrong rows and produce incorrect output. Hard-error so operators
-        // don't discover this only after data loss. Queries using strict `>` do not
-        // need skip-N and are not affected.
-        if let InfluxDbSourceConfig::V2(cfg) = &self.config
-            && query_has_inclusive_cursor(&cfg.query, "//")
-            && !query_has_sort_call(&cfg.query)
-        {
-            return Err(Error::InvalidConfigValue(format!(
-                "{CONNECTOR_NAME} ID: {}: V2 query uses '>=' (inclusive cursor) but does \
-                 not contain `|> sort(columns: [\"_time\"])`. Skip-N dedup is \
-                 order-dependent; without sorting, InfluxDB may return rows in storage \
-                 order and the wrong rows will be silently skipped. \
-                 Add `|> sort(columns: [\"_time\"])` before `|> limit(...)` in your query.",
-                self.id
-            )));
-        }
-
-        // #12 — V3 uses strict `> $cursor` semantics. If the query uses
-        // `>= '$cursor'`, rows at the cursor timestamp are re-fetched and
-        // re-delivered on the next poll (there is no skip-N dedup for V3).
-        if let InfluxDbSourceConfig::V3(cfg) = &self.config
-            && query_has_inclusive_cursor(&cfg.query, "--")
-        {
-            return Err(Error::InvalidConfigValue(
-                "V3 source query uses '>= $cursor' (inclusive). V3 uses strict \
-                 '> $cursor' semantics — an inclusive cursor causes rows at the \
-                 cursor timestamp to be re-delivered on the next poll. \
-                 Change '>=' to '>' in your query."
-                    .into(),
-            ));
-        }
-
+        self.validate_query()?;
         let timeout = parse_duration(self.config.timeout(), DEFAULT_TIMEOUT);
         let token = self.config.token_secret().expose_secret();
         let auth_header = SecretBox::new(Box::new(match &self.config {
@@ -421,7 +444,7 @@ impl Source for InfluxDbSource {
             })?;
         authorization.set_sensitive(true);
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, authorization);
+        let _: Option<_> = headers.insert(AUTHORIZATION, authorization);
         let raw_client = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(timeout)
@@ -467,20 +490,6 @@ impl Source for InfluxDbSource {
     }
 
     async fn poll(&self) -> Result<ProducedMessages, Error> {
-        let level = if self.config.verbose_logging() {
-            tracing::Level::INFO
-        } else {
-            tracing::Level::DEBUG
-        };
-        macro_rules! poll_event {
-            ($($tt:tt)+) => {
-                if level == tracing::Level::INFO {
-                    tracing::info!($($tt)+)
-                } else {
-                    tracing::debug!($($tt)+)
-                }
-            };
-        }
         if self.circuit_breaker.is_open().await {
             warn!(
                 "{CONNECTOR_NAME} ID: {} — circuit breaker is OPEN. Skipping poll.",
@@ -498,6 +507,43 @@ impl Source for InfluxDbSource {
         }
         tokio::time::sleep(self.poll_interval).await;
 
+        self.query_batch().await
+    }
+
+    async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
+        let pending = self.pending_state.lock().await.take();
+        if result == SourceBatchResult::Ack
+            && let Some(pending) = pending
+        {
+            match (&self.version_state, pending) {
+                (VersionState::V2(state), PersistedState::V2(candidate)) => {
+                    *state.lock().await = candidate;
+                }
+                (VersionState::V3(state), PersistedState::V3(candidate)) => {
+                    *state.lock().await = candidate;
+                }
+                _ => return Err(Error::InvalidState),
+            }
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), Error> {
+        self.client = None;
+        let processed = match &self.version_state {
+            VersionState::V2(mu) => mu.lock().await.processed_rows,
+            VersionState::V3(mu) => mu.lock().await.processed_rows,
+        };
+        info!(
+            "{CONNECTOR_NAME} ID: {} closed. Total rows processed: {processed}",
+            self.id
+        );
+        Ok(())
+    }
+}
+
+impl InfluxDbSource {
+    async fn query_batch(&self) -> Result<ProducedMessages, Error> {
         let client = self.get_client()?;
         let auth = self
             .auth_header
@@ -535,6 +581,7 @@ impl Source for InfluxDbSource {
                             result.skipped,
                         );
                         poll_event!(
+                            self,
                             skipped = result.skipped,
                             "{CONNECTOR_NAME} ID: {} produced {} messages (V2). \
                              Total: {}. Cursor: {:?}",
@@ -544,48 +591,7 @@ impl Source for InfluxDbSource {
                             state_snap.last_timestamp.as_deref()
                         );
                         let candidate = PersistedState::V2(state_snap);
-                        let persisted =
-                            ConnectorState::serialize(&candidate, CONNECTOR_NAME, self.id);
-                        *self.pending_state.lock().await = Some(candidate);
-                        match &persisted {
-                            Some(_) => {
-                                // Relaxed: the SDK drives poll() from a single select! loop —
-                                // no concurrent poll() calls exist, so no cross-thread ordering
-                                // guarantee is needed here.
-                                self.state_serialize_failures.store(0, Ordering::Relaxed);
-                            }
-                            None => {
-                                let failures = self
-                                    .state_serialize_failures
-                                    .fetch_add(1, Ordering::Relaxed)
-                                    + 1;
-                                if failures >= MAX_STATE_SERIALIZE_FAILURES {
-                                    // Trip the CB to surface the persistence fault, but
-                                    // still deliver messages to maintain at-least-once.
-                                    // state:None means disk cursor lags; a process restart
-                                    // will re-deliver from the last successfully persisted cursor.
-                                    self.circuit_breaker.record_failure().await;
-                                    return Ok(ProducedMessages {
-                                        schema,
-                                        messages,
-                                        state: None,
-                                    });
-                                }
-                                warn!(
-                                    "{CONNECTOR_NAME} ID: {} — state serialization failed \
-                                     ({failures}/{MAX_STATE_SERIALIZE_FAILURES}); \
-                                     cursor will not be persisted. Messages were emitted; \
-                                     restart may cause re-delivery.",
-                                    self.id
-                                );
-                            }
-                        }
-
-                        Ok(ProducedMessages {
-                            schema,
-                            messages,
-                            state: persisted,
-                        })
+                        Ok(self.prepare_batch(candidate, schema, messages).await)
                     }
                     Err(e) => self.handle_poll_error(e).await,
                 }
@@ -622,6 +628,7 @@ impl Source for InfluxDbSource {
                         let schema = result.schema;
                         let msg_count = messages.len();
                         poll_event!(
+                            self,
                             "{CONNECTOR_NAME} ID: {} produced {} messages (V3). \
                              Total: {}. Cursor: {:?}",
                             self.id,
@@ -630,44 +637,7 @@ impl Source for InfluxDbSource {
                             new.last_timestamp.as_deref()
                         );
                         let candidate = PersistedState::V3(new);
-                        let persisted =
-                            ConnectorState::serialize(&candidate, CONNECTOR_NAME, self.id);
-                        *self.pending_state.lock().await = Some(candidate);
-                        match &persisted {
-                            Some(_) => {
-                                // Relaxed: the SDK drives poll() from a single select! loop —
-                                // no concurrent poll() calls exist, so no cross-thread ordering
-                                // guarantee is needed here.
-                                self.state_serialize_failures.store(0, Ordering::Relaxed);
-                            }
-                            None => {
-                                let failures = self
-                                    .state_serialize_failures
-                                    .fetch_add(1, Ordering::Relaxed)
-                                    + 1;
-                                if failures >= MAX_STATE_SERIALIZE_FAILURES {
-                                    self.circuit_breaker.record_failure().await;
-                                    return Ok(ProducedMessages {
-                                        schema,
-                                        messages,
-                                        state: None,
-                                    });
-                                }
-                                warn!(
-                                    "{CONNECTOR_NAME} ID: {} — state serialization failed \
-                                     ({failures}/{MAX_STATE_SERIALIZE_FAILURES}); \
-                                     cursor will not be persisted. Messages were emitted; \
-                                     restart may cause re-delivery.",
-                                    self.id
-                                );
-                            }
-                        }
-
-                        Ok(ProducedMessages {
-                            schema,
-                            messages,
-                            state: persisted,
-                        })
+                        Ok(self.prepare_batch(candidate, schema, messages).await)
                     }
                     Err(e) => self.handle_poll_error(e).await,
                 }
@@ -675,39 +645,52 @@ impl Source for InfluxDbSource {
         }
     }
 
-    async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
-        let pending = self.pending_state.lock().await.take();
-        if result == SourceBatchResult::Ack
-            && let Some(pending) = pending
-        {
-            match (&self.version_state, pending) {
-                (VersionState::V2(state), PersistedState::V2(candidate)) => {
-                    *state.lock().await = candidate;
-                }
-                (VersionState::V3(state), PersistedState::V3(candidate)) => {
-                    *state.lock().await = candidate;
-                }
-                _ => return Err(Error::InvalidState),
+    async fn prepare_batch(
+        &self,
+        candidate: PersistedState,
+        schema: Schema,
+        messages: Vec<ProducedMessage>,
+    ) -> ProducedMessages {
+        let persisted = ConnectorState::serialize(&candidate, CONNECTOR_NAME, self.id);
+        *self.pending_state.lock().await = Some(candidate);
+        if persisted.is_some() {
+            // Relaxed: the SDK drives poll() from a single select! loop —
+            // no concurrent poll() calls exist, so no cross-thread ordering
+            // guarantee is needed here.
+            self.state_serialize_failures.store(0, Ordering::Relaxed);
+        } else {
+            let failures = self
+                .state_serialize_failures
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if failures >= MAX_STATE_SERIALIZE_FAILURES {
+                // Trip the CB to surface the persistence fault, but
+                // still deliver messages to maintain at-least-once.
+                // state:None means disk cursor lags; a process restart
+                // will re-deliver from the last successfully persisted cursor.
+                self.circuit_breaker.record_failure().await;
+                return ProducedMessages {
+                    schema,
+                    messages,
+                    state: None,
+                };
             }
+            warn!(
+                "{CONNECTOR_NAME} ID: {} — state serialization failed \
+                                 ({failures}/{MAX_STATE_SERIALIZE_FAILURES}); \
+                                 cursor will not be persisted. Messages were emitted; \
+                                 restart may cause re-delivery.",
+                self.id
+            );
         }
-        Ok(())
+
+        ProducedMessages {
+            schema,
+            messages,
+            state: persisted,
+        }
     }
 
-    async fn close(&mut self) -> Result<(), Error> {
-        self.client = None;
-        let processed = match &self.version_state {
-            VersionState::V2(mu) => mu.lock().await.processed_rows,
-            VersionState::V3(mu) => mu.lock().await.processed_rows,
-        };
-        info!(
-            "{CONNECTOR_NAME} ID: {} closed. Total rows processed: {processed}",
-            self.id
-        );
-        Ok(())
-    }
-}
-
-impl InfluxDbSource {
     async fn handle_poll_error(&self, e: Error) -> Result<ProducedMessages, Error> {
         // Record failure for all errors including PermanentHttpError. A permanently
         // broken query (e.g. 400 Bad Request) would loop forever at poll_interval
@@ -722,7 +705,7 @@ impl InfluxDbSource {
 
 /// Return `true` if `query` contains an `ORDER BY` clause (case-insensitive).
 ///
-/// DataFusion (used by InfluxDB 3 Core) does not guarantee stable row ordering
+/// `DataFusion` (used by `InfluxDB` 3 Core) does not guarantee stable row ordering
 /// for tied timestamps unless `ORDER BY` is present. V3 OFFSET-based dedup relies
 /// on consistent ordering - without `ORDER BY`, different rows may be skipped on
 /// each poll, causing silent data loss or re-delivery.
@@ -732,10 +715,7 @@ impl InfluxDbSource {
 fn query_has_order_by(query: &str) -> bool {
     let q = strip_block_comments(query);
     q.lines().any(|line| {
-        let code = match line.find("--") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = line.split_once("--").map_or(line, |(code, _)| code);
         code.to_ascii_uppercase().contains("ORDER BY")
     })
 }
@@ -748,19 +728,14 @@ fn query_has_order_by(query: &str) -> bool {
 fn query_has_desc_order(query: &str) -> bool {
     let q = strip_block_comments(query);
     q.lines().any(|line| {
-        let code = match line.find("--") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = line.split_once("--").map_or(line, |(code, _)| code);
         let upper = code.to_ascii_uppercase();
-        if let Some(ob_pos) = upper.find("ORDER BY") {
+        upper.find("ORDER BY").is_some_and(|ob_pos| {
             let after = &upper[ob_pos + "ORDER BY".len()..];
             after
                 .split(|c: char| !c.is_ascii_alphabetic())
                 .any(|token| token == "DESC")
-        } else {
-            false
-        }
+        })
     })
 }
 
@@ -771,10 +746,7 @@ fn query_has_desc_order(query: &str) -> bool {
 fn query_has_sort_call(query: &str) -> bool {
     let q = strip_block_comments(query);
     q.lines().any(|line| {
-        let code = match line.find("//") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = line.split_once("//").map_or(line, |(code, _)| code);
         // Find all occurrences of "sort(" and verify none are preceded by a
         // word character (letter, digit, underscore) — that would mean the
         // "sort" is part of a longer identifier like "mysort" or "do_sort".
@@ -804,10 +776,7 @@ fn query_has_sort_call(query: &str) -> bool {
 fn query_has_inclusive_cursor(query: &str, comment_char: &str) -> bool {
     let q = strip_block_comments(query);
     q.lines().any(|line| {
-        let code = match line.find(comment_char) {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = line.split_once(comment_char).map_or(line, |(code, _)| code);
         let mut rest = code;
         while let Some(pos) = rest.find(">=") {
             let after = rest[pos + 2..].trim_start_matches([' ', '\t']);
@@ -845,25 +814,26 @@ fn apply_v2_cursor_advance(
     rows_at_max_cursor: u64,
     skipped: u64,
 ) {
-    if let Some(ref new_cursor) = max_cursor {
-        let should_advance = match state.last_timestamp.as_deref() {
-            None => true,
-            Some(old) => match old.parse::<DateTime<Utc>>() {
-                Ok(dt) => is_timestamp_after(new_cursor, dt),
-                Err(e) => {
-                    // Persisted cursor is corrupt — the server-supplied new_cursor is
-                    // authoritative. Advance unconditionally so the connector un-stucks
-                    // itself rather than accumulating cursor_row_count indefinitely.
-                    error!(
-                        "V2 source: persisted cursor {old:?} failed RFC 3339 parse ({e}); \
+    if let Some(new_cursor) = max_cursor {
+        let should_advance =
+            state
+                .last_timestamp
+                .as_deref()
+                .is_none_or(|old| match old.parse::<DateTime<Utc>>() {
+                    Ok(dt) => is_timestamp_after(&new_cursor, dt),
+                    Err(e) => {
+                        // Persisted cursor is corrupt — the server-supplied new_cursor is
+                        // authoritative. Advance unconditionally so the connector un-stucks
+                        // itself rather than accumulating cursor_row_count indefinitely.
+                        error!(
+                            "V2 source: persisted cursor {old:?} failed RFC 3339 parse ({e}); \
                          advancing to server cursor {new_cursor:?} to recover."
-                    );
-                    true
-                }
-            },
-        };
+                        );
+                        true
+                    }
+                });
         if should_advance {
-            state.last_timestamp = Some(new_cursor.clone());
+            state.last_timestamp = Some(new_cursor);
             state.cursor_row_count = rows_at_max_cursor;
         } else {
             // Cursor stayed at same timestamp — accumulate new rows for the offset tiebreaker.
@@ -884,6 +854,7 @@ mod tests {
     use axum::{Json, Router};
     use common::{V2SourceConfig, V3SourceConfig};
     use secrecy::SecretString;
+    use std::fmt::Write;
 
     fn make_v2_config() -> InfluxDbSourceConfig {
         InfluxDbSourceConfig::V2(V2SourceConfig {
@@ -971,7 +942,7 @@ mod tests {
             let mut source = InfluxDbSource::new(1, config, None);
             let opened = source.open().await;
             server.abort();
-            let _ = server.await;
+            let _: Option<_> = server.await.ok();
             assert!(
                 opened.is_ok(),
                 "health check must use the configured version's authentication: {opened:?}"
@@ -979,62 +950,65 @@ mod tests {
         }
     }
 
+    fn tied_rows_router(is_v3: bool) -> Router {
+        const TIMESTAMP: &str = "2026-01-01T00:00:00Z";
+        let endpoint = if is_v3 {
+            "/api/v3/query_sql"
+        } else {
+            "/api/v2/query"
+        };
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                endpoint,
+                post(move |Json(body): Json<serde_json::Value>| async move {
+                    if is_v3 {
+                        let query = body["q"].as_str().unwrap();
+                        let tokens: Vec<_> = query.split_whitespace().collect();
+                        let limit = tokens
+                            [tokens.iter().position(|token| *token == "LIMIT").unwrap() + 1]
+                            .parse::<usize>()
+                            .unwrap();
+                        let offset = tokens
+                            [tokens.iter().position(|token| *token == "OFFSET").unwrap() + 1]
+                            .parse::<usize>()
+                            .unwrap();
+                        if query.contains(TIMESTAMP) {
+                            String::new()
+                        } else {
+                            (0..2)
+                                .skip(offset)
+                                .take(limit)
+                                .map(|row| {
+                                    serde_json::json!({"time": TIMESTAMP, "value": row}).to_string()
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        }
+                    } else {
+                        let query = body["query"].as_str().unwrap();
+                        let limit = query
+                            .rsplit_once("limit(n: ")
+                            .unwrap()
+                            .1
+                            .trim_end_matches(')')
+                            .parse::<usize>()
+                            .unwrap();
+                        let mut csv = String::from("_time,_value\n");
+                        for row in (0..2).take(limit) {
+                            writeln!(csv, "{TIMESTAMP},{row}").unwrap();
+                        }
+                        csv
+                    }
+                }),
+            )
+    }
+
     #[tokio::test]
     async fn rejected_batches_preserve_cursor_and_tied_row_position() {
-        const TIMESTAMP: &str = "2026-01-01T00:00:00Z";
         for mut config in [make_v2_config(), make_v3_config()] {
             let is_v3 = matches!(config, InfluxDbSourceConfig::V3(_));
-            let endpoint = if is_v3 {
-                "/api/v3/query_sql"
-            } else {
-                "/api/v2/query"
-            };
-            let router = Router::new()
-                .route("/health", get(|| async { StatusCode::OK }))
-                .route(
-                    endpoint,
-                    post(move |Json(body): Json<serde_json::Value>| async move {
-                        if is_v3 {
-                            let query = body["q"].as_str().unwrap();
-                            let tokens: Vec<_> = query.split_whitespace().collect();
-                            let limit = tokens
-                                [tokens.iter().position(|token| *token == "LIMIT").unwrap() + 1]
-                                .parse::<usize>()
-                                .unwrap();
-                            let offset = tokens
-                                [tokens.iter().position(|token| *token == "OFFSET").unwrap() + 1]
-                                .parse::<usize>()
-                                .unwrap();
-                            if query.contains(TIMESTAMP) {
-                                String::new()
-                            } else {
-                                (0..2)
-                                    .skip(offset)
-                                    .take(limit)
-                                    .map(|row| {
-                                        serde_json::json!({"time": TIMESTAMP, "value": row})
-                                            .to_string()
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            }
-                        } else {
-                            let query = body["query"].as_str().unwrap();
-                            let limit = query
-                                .rsplit_once("limit(n: ")
-                                .unwrap()
-                                .1
-                                .trim_end_matches(')')
-                                .parse::<usize>()
-                                .unwrap();
-                            let mut csv = String::from("_time,_value\n");
-                            for row in (0..2).take(limit) {
-                                csv.push_str(&format!("{TIMESTAMP},{row}\n"));
-                            }
-                            csv
-                        }
-                    }),
-                );
+            let router = tied_rows_router(is_v3);
             let (url, server) = start_http_server(router).await;
             match &mut config {
                 InfluxDbSourceConfig::V2(config) => {
@@ -1078,7 +1052,7 @@ mod tests {
             let after_restart = restored.poll().await.unwrap();
             restored.close().await.unwrap();
             server.abort();
-            let _ = server.await;
+            let _: Option<_> = server.await.ok();
 
             assert_eq!(first.messages.len(), 1);
             assert_eq!(
@@ -1310,7 +1284,7 @@ mod tests {
     async fn open_v2_rejects_empty_org() {
         let config = InfluxDbSourceConfig::V2(V2SourceConfig {
             url: "http://localhost:18086".to_string(),
-            org: "".to_string(),
+            org: String::new(),
             token: SecretString::from("t"),
             query: "q WHERE time > '$cursor'".to_string(),
             poll_interval: None,
@@ -1342,7 +1316,7 @@ mod tests {
     async fn open_v3_rejects_empty_db() {
         let config = InfluxDbSourceConfig::V3(V3SourceConfig {
             url: "http://localhost:18181".to_string(),
-            db: "".to_string(),
+            db: String::new(),
             token: SecretString::from("t"),
             query: "SELECT * FROM t WHERE time > '$cursor' LIMIT $limit OFFSET $offset".to_string(),
             poll_interval: None,
@@ -1528,7 +1502,7 @@ mod tests {
                 c.poll_interval = Some("1ms".to_string());
                 InfluxDbSourceConfig::V2(c)
             }
-            other => other,
+            other @ InfluxDbSourceConfig::V3(_) => other,
         };
         let source = InfluxDbSource::new(1, config, None);
         source.circuit_breaker.record_failure().await;

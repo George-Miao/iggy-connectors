@@ -106,11 +106,11 @@ async fn mqtt311_qos0_messages_are_persisted_to_iggy(
 ) {
     // QoS 0 has no deferred broker acknowledgement. Persistence is verified
     // separately from the publisher's successful network send.
-    assert_message_is_persisted(
+    Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt311-qos0-integration"),
         b"mqtt311-qos0-integration",
-    )
+    ))
     .await;
 }
 
@@ -123,11 +123,11 @@ async fn mqtt311_qos1_messages_are_persisted_to_iggy(
     fixture: Mqtt311Qos1Fixture,
 ) {
     // This test checks persistence and the stable metadata used for routing.
-    let message = assert_message_is_persisted(
+    let message = Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt311-qos1-integration"),
         b"mqtt311-qos1-integration",
-    )
+    ))
     .await;
     let headers = message
         .user_headers_map()
@@ -167,11 +167,11 @@ async fn mqtt311_qos2_messages_are_persisted_to_iggy(
 ) {
     // QoS 2 persistence is necessary but does not by itself prove the complete
     // handshake. The publisher fixture also waits for PUBCOMP before returning.
-    assert_message_is_persisted(
+    Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt311-qos2-integration"),
         b"mqtt311-qos2-integration",
-    )
+    ))
     .await;
 }
 
@@ -183,11 +183,11 @@ async fn mqtt5_qos0_messages_are_persisted_to_iggy(
     harness: &TestHarness,
     fixture: Mqtt5Qos0Fixture,
 ) {
-    assert_message_is_persisted(
+    Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt5-qos0-integration"),
         b"mqtt5-qos0-integration",
-    )
+    ))
     .await;
 }
 
@@ -199,11 +199,11 @@ async fn mqtt5_qos1_messages_are_persisted_to_iggy(
     harness: &TestHarness,
     fixture: Mqtt5Qos1Fixture,
 ) {
-    assert_message_is_persisted(
+    Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt5-qos1-integration"),
         b"mqtt5-qos1-integration",
-    )
+    ))
     .await;
 }
 
@@ -260,7 +260,12 @@ async fn mqtt5_partial_source_batch_flushes_after_timeout(
     // The source must flush a partial batch when batch_timeout expires, even
     // though fewer than batch_size messages arrive.
     let payload = b"mqtt5-partial-batch-timeout";
-    assert_message_is_persisted(harness, fixture.publish(payload), payload).await;
+    Box::pin(assert_message_is_persisted(
+        harness,
+        fixture.publish(payload),
+        payload,
+    ))
+    .await;
 }
 
 #[iggy_harness(
@@ -281,7 +286,12 @@ async fn mqtt5_connector_restart_redelivers_pending_qos1_batch(
         .expect("MQTT publish should complete");
 
     restart_source(harness).await;
-    assert_message_is_persisted(harness, async { Ok(()) }, payload).await;
+    Box::pin(assert_message_is_persisted(
+        harness,
+        async { Ok(()) },
+        payload,
+    ))
+    .await;
 }
 
 #[iggy_harness(
@@ -318,7 +328,12 @@ async fn mqtt5_iggy_failure_redelivers_unacknowledged_qos1_message(
     // restarting it creates the MQTT session that receives the redelivery.
     restart_source(harness).await;
 
-    assert_message_is_persisted(harness, async { Ok(()) }, payload).await;
+    Box::pin(assert_message_is_persisted(
+        harness,
+        async { Ok(()) },
+        payload,
+    ))
+    .await;
 }
 
 #[iggy_harness(
@@ -435,11 +450,11 @@ async fn mqtt5_qos2_messages_are_persisted_to_iggy(
     harness: &TestHarness,
     fixture: Mqtt5Qos2Fixture,
 ) {
-    assert_message_is_persisted(
+    Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish(b"mqtt5-qos2-integration"),
         b"mqtt5-qos2-integration",
-    )
+    ))
     .await;
 }
 
@@ -461,11 +476,11 @@ async fn mqtt5_publish_properties_are_not_persisted_as_iggy_headers(
         subscription_identifiers: Vec::new(),
         content_type: Some("application/json".to_string()),
     };
-    let message = assert_message_is_persisted(
+    let message = Box::pin(assert_message_is_persisted(
         harness,
         fixture.publish_with_properties(b"mqtt5-properties-integration", properties),
         b"mqtt5-properties-integration",
-    )
+    ))
     .await;
     let headers = message
         .user_headers_map()

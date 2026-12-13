@@ -33,7 +33,7 @@ const COLLECTOR_READY_MESSAGE: &str = "Everything is ready";
 
 // The file exporter writes every export the receiver accepts to stdout as one OTLP/JSON
 // line. The collector logs to stderr, so stdout holds exports and nothing else.
-const COLLECTOR_CONFIG: &str = r#"
+const COLLECTOR_CONFIG: &str = r"
 receivers:
   otlp:
     protocols:
@@ -48,7 +48,7 @@ service:
     logs:
       receivers: [otlp]
       exporters: [file]
-"#;
+";
 
 const POLL_ATTEMPTS: usize = 200;
 const POLL_INTERVAL_MS: u64 = 100;

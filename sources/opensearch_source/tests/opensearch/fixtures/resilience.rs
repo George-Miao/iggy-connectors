@@ -31,11 +31,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 pub const RESILIENCE_INDEX: &str = "resilience_test";
 
-fn index_path_pattern() -> &'static str {
+const fn index_path_pattern() -> &'static str {
     r"/resilience_test$"
 }
 
-fn search_path_pattern() -> &'static str {
+const fn search_path_pattern() -> &'static str {
     r"/resilience_test/_search"
 }
 

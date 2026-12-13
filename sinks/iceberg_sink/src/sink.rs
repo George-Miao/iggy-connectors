@@ -79,7 +79,7 @@ impl Sink for IcebergSink {
             self.router = Some(Box::new(DynamicRouter::new(
                 appender,
                 self.config.dynamic_route_field.clone(),
-            )))
+            )));
         } else {
             self.router = Some(Box::new(
                 StaticRouter::new(appender, &self.config.tables).await?,
@@ -108,17 +108,14 @@ impl Sink for IcebergSink {
             topic: &topic_metadata.topic,
             partition_id: messages_metadata.partition_id,
         };
-        match &self.router {
-            Some(router) => {
-                router
-                    .route_data(&origin, messages_metadata.schema, messages)
-                    .await?
-            }
-            None => {
-                error!("Iceberg connector has no router configured");
-                return Err(Error::InvalidConfig);
-            }
-        };
+        if let Some(router) = &self.router {
+            router
+                .route_data(&origin, messages_metadata.schema, messages)
+                .await?;
+        } else {
+            error!("Iceberg connector has no router configured");
+            return Err(Error::InvalidConfig);
+        }
 
         debug!("Finished successfully");
 

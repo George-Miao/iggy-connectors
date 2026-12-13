@@ -27,7 +27,7 @@ use integration::iggy_harness;
 
 /// A `proto_convert` transform with no descriptor falls back to proto text, so
 /// every message reaches the sink as `Payload::Proto` holding the JSON it was
-/// given. The default JSONEachRow builder reads that as the document it holds.
+/// given. The default `JSONEachRow` builder reads that as the document it holds.
 /// A builder that only accepts `Payload::Json` skips every row, sends nothing,
 /// and returns success, so the offset is committed and the rows are gone; this
 /// test times out on that with zero rows and zero errors counted.

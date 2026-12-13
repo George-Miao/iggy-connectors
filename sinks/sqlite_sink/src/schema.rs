@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 
 #[derive(Debug)]
-pub(super) struct TableSchema {
+pub struct TableSchema {
     table_name: TableName,
     columns: Vec<Column>,
     insert_sql: String,
@@ -99,7 +99,7 @@ impl TableSchema {
         }
 
         self.validate_columns(connection, error_kind)?;
-        connection.prepare(self.insert_sql()).map_err(|error| {
+        let _: rusqlite::Statement = connection.prepare(self.insert_sql()).map_err(|error| {
             let message = format!("Failed to prepare SQLite insert into '{table_name}': {error}");
             if matches!(error, rusqlite::Error::SqlInputError { .. })
                 || error.sqlite_error_code() == Some(ErrorCode::Unknown)
@@ -113,7 +113,7 @@ impl TableSchema {
         Ok(())
     }
 
-    pub(super) fn parameter_count(&self) -> usize {
+    pub(super) const fn parameter_count(&self) -> usize {
         self.columns.len()
     }
 
@@ -136,7 +136,7 @@ impl TableSchema {
     }
 }
 
-pub(super) fn read_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
+pub fn read_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection
         .prepare_cached("PRAGMA main.schema_version")?
         .query_row([], |row| row.get(0))
@@ -184,7 +184,7 @@ impl TableSchema {
             .join(", ");
 
         let sql = format!("CREATE TABLE IF NOT EXISTS main.{quoted_table} ({definitions})");
-        connection
+        let _: usize = connection
             .execute(&sql, [])
             .map_err(init_error(format_args!(
                 "Failed to create SQLite table '{table_name}'"
@@ -280,7 +280,7 @@ impl Column {
         Self::OriginTimestamp,
     ];
 
-    fn enabled(&self, config: &SqliteSinkConfig) -> bool {
+    const fn enabled(&self, config: &SqliteSinkConfig) -> bool {
         match self {
             Self::Id | Self::Payload(_) => true,
             Self::Offset | Self::Timestamp | Self::Stream | Self::Topic | Self::PartitionId => {
@@ -338,7 +338,7 @@ impl Column {
 }
 
 impl ColumnType {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Integer => "INTEGER",
             Self::Text => "TEXT",
@@ -438,7 +438,7 @@ fn read_table_columns(
         };
 
         let name: String = row.get("name")?;
-        columns.insert(
+        let _: Option<_> = columns.insert(
             name.to_ascii_lowercase(),
             TableColumn {
                 declared_type: row.get("type")?,
@@ -457,6 +457,10 @@ fn is_null_constant(sql: &str) -> bool {
     };
 
     // SQLite treats a BOM at the start of a token as whitespace.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "All other SQL tokens are significant, including operators and punctuation"
+    )]
     let mut tokens = tokens.into_iter().filter(|token| match token {
         Token::Whitespace(_) => false,
         Token::Word(word) if word.quote_style.is_none() => {
@@ -510,7 +514,7 @@ fn sqlite_payload(format: PayloadFormat, payload: Payload, id: u128) -> Result<V
         }
         (PayloadFormat::Json, payload) => {
             let text = utf8_text(payload, id)?;
-            serde_json::from_str::<&serde_json::value::RawValue>(&text).map_err(|error| {
+            let _: &serde_json::value::RawValue = serde_json::from_str(&text).map_err(|error| {
                 Error::InvalidRecordValue(format!("Invalid JSON payload for message {id}: {error}"))
             })?;
             Ok(Value::Text(text))
@@ -523,9 +527,13 @@ fn utf8_text(payload: Payload, id: u128) -> Result<String, Error> {
         // A `String` is already valid UTF-8.
         Payload::Text(text) | Payload::Proto(text) => Ok(text),
         Payload::Json(value) => simd_json::to_string(&value).map_err(|_| Error::InvalidJsonPayload),
-        payload => String::from_utf8(payload.try_into_vec()?).map_err(|error| {
-            Error::InvalidRecordValue(format!("Invalid UTF-8 payload for message {id}: {error}"))
-        }),
+        payload @ (Payload::Raw(_) | Payload::Avro(_) | Payload::FlatBuffer(_)) => {
+            String::from_utf8(payload.try_into_vec()?).map_err(|error| {
+                Error::InvalidRecordValue(format!(
+                    "Invalid UTF-8 payload for message {id}: {error}"
+                ))
+            })
+        }
     }
 }
 

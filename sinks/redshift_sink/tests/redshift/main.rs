@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Redshift delivery through a PostgreSQL-backed test server.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod redshift_sink;
 

@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies Delta commits and missing storage targets through the runtime.
+
+#![expect(
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod delta_sink;
 mod fixtures;
 

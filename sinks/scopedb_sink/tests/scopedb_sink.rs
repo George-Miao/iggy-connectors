@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks row encoding, retries and partial writes against a scripted backend.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Test helpers stop on setup errors and inspect backend state under the lock for each scenario"
+)]
+
 use std::str::FromStr;
 
 use std::sync::Arc;
@@ -46,7 +56,7 @@ async fn given_partial_writes_when_recovering_should_only_resubmit_valid_rejecte
     let mut sink = ScopeDBSink::new(1, backend.config());
     sink.open().await.expect("open sink");
     let messages = (0..6)
-        .map(|index| json_message(1000 + index, json!({"id":index})))
+        .map(|index| json_message(1000 + index, &json!({"id":index})))
         .collect();
     sink.consume(&topic(), metadata(Schema::Json), messages)
         .await
@@ -87,8 +97,8 @@ async fn given_unknown_outcomes_when_retries_disabled_should_not_replay_rows() {
                 &topic(),
                 metadata(Schema::Json),
                 vec![
-                    json_message(10, json!({"id":1})),
-                    json_message(11, json!({"id":2})),
+                    json_message(10, &json!({"id":1})),
+                    json_message(11, &json!({"id":2})),
                 ],
             )
             .await;
@@ -110,7 +120,7 @@ async fn given_rate_limits_when_writing_should_bound_retries() {
     sink.consume(
         &topic(),
         metadata(Schema::Json),
-        vec![json_message(1, json!({"id":1}))],
+        vec![json_message(1, &json!({"id":1}))],
     )
     .await
     .expect("retry rejection");
@@ -141,7 +151,7 @@ async fn given_exhausted_rejections_when_writing_should_stop_at_three_attempts()
         sink.consume(
             &topic(),
             metadata(Schema::Json),
-            vec![json_message(1, json!({"id":1}))]
+            vec![json_message(1, &json!({"id":1}))]
         )
         .await,
         Err(Error::PermanentHttpError(_))
@@ -150,7 +160,7 @@ async fn given_exhausted_rejections_when_writing_should_stop_at_three_attempts()
     assert_eq!(sink.stats().unconfirmed, 0);
     let state = backend.state.lock().expect("backend lock");
     assert_eq!(state.appends.len(), 3);
-    assert!(state.stored.is_empty());
+    assert_eq!(state.stored.len(), 0);
 }
 
 #[tokio::test]
@@ -175,8 +185,8 @@ async fn given_permanent_or_incomplete_errors_when_writing_should_not_replay_row
                 &topic(),
                 metadata(Schema::Json),
                 vec![
-                    json_message(10, json!({"id":1})),
-                    json_message(11, json!({"id":2})),
+                    json_message(10, &json!({"id":1})),
+                    json_message(11, &json!({"id":2})),
                 ],
             )
             .await;
@@ -206,8 +216,8 @@ async fn given_repeated_row_errors_when_recovering_should_fail_without_another_r
             &topic(),
             metadata(Schema::Json),
             vec![
-                json_message(10, json!({"id":1})),
-                json_message(11, json!({"id":2}))
+                json_message(10, &json!({"id":1})),
+                json_message(11, &json!({"id":2}))
             ]
         )
         .await
@@ -227,9 +237,9 @@ async fn given_request_limits_when_writing_should_split_and_preserve_the_valid_t
     let mut sink = ScopeDBSink::new(6, config);
     sink.open().await.expect("open sink");
     let mut messages: Vec<_> = (0..4)
-        .map(|offset| json_message(offset, json!({"text":"abcdefghijklmnop"})))
+        .map(|offset| json_message(offset, &json!({"text":"abcdefghijklmnop"})))
         .collect();
-    messages.insert(2, json_message(999, json!({"text":"x".repeat(80)})));
+    messages.insert(2, json_message(999, &json!({"text":"x".repeat(80)})));
     sink.consume(&topic(), metadata(Schema::Json), messages)
         .await
         .expect("write valid tail");
@@ -275,7 +285,7 @@ async fn given_message_metadata_when_writing_should_preserve_offsets_ids_and_hea
     );
     let mut input = json_message(
         42,
-        json!({"id":1,"iggy_offset":999,"ignored":"not a column"}),
+        &json!({"id":1,"iggy_offset":999,"ignored":"not a column"}),
     );
     input.headers = Some(headers);
     sink.consume(&topic(), metadata(Schema::Json), vec![input])
@@ -377,7 +387,7 @@ async fn given_invalid_numbers_when_writing_should_reject_before_network_io() {
             sink.consume(
                 &topic(),
                 metadata(Schema::Json),
-                vec![json_message(1, value)]
+                vec![json_message(1, &value)]
             )
             .await
             .is_err()
@@ -438,7 +448,7 @@ async fn given_timeout_when_unknown_retries_enabled_should_not_replay_rows() {
         sink.consume(
             &topic(),
             metadata(Schema::Json),
-            vec![json_message(1, json!({"id":1}))]
+            vec![json_message(1, &json!({"id":1}))]
         )
         .await,
         Err(Error::WriteFailure(_))
@@ -460,8 +470,8 @@ async fn given_unknown_outcome_when_later_rejection_occurs_should_preserve_unkno
             &topic(),
             metadata(Schema::Json),
             vec![
-                json_message(10, json!({"id":1})),
-                json_message(11, json!({"id":2})),
+                json_message(10, &json!({"id":1})),
+                json_message(11, &json!({"id":2})),
             ],
         )
         .await;
@@ -490,8 +500,8 @@ async fn given_unknown_replay_when_later_row_errors_occur_should_not_filter_and_
             &topic(),
             metadata(Schema::Json),
             vec![
-                json_message(10, json!({"id":1})),
-                json_message(11, json!({"id":2})),
+                json_message(10, &json!({"id":1})),
+                json_message(11, &json!({"id":2})),
             ],
         )
         .await;
@@ -516,7 +526,7 @@ async fn given_failed_batch_without_row_indexes_when_writing_should_preserve_suc
             &topic(),
             metadata(Schema::Json),
             (0..6)
-                .map(|id| json_message(id, json!({"id":id})))
+                .map(|id| json_message(id, &json!({"id":id})))
                 .collect(),
         )
         .await;
@@ -554,8 +564,8 @@ async fn given_cancelled_http_wait_when_closing_should_not_retry_or_send_the_suf
                 &topic(),
                 metadata(Schema::Json),
                 vec![
-                    json_message(1, json!({"id":1})),
-                    json_message(2, json!({"id":2})),
+                    json_message(1, &json!({"id":1})),
+                    json_message(2, &json!({"id":2})),
                 ],
             )
             .await
@@ -571,7 +581,7 @@ async fn given_cancelled_http_wait_when_closing_should_not_retry_or_send_the_suf
     sink.consume(
         &topic(),
         metadata(Schema::Json),
-        vec![json_message(9, json!({"id":9}))],
+        vec![json_message(9, &json!({"id":9}))],
     )
     .await
     .expect("new consume succeeds");

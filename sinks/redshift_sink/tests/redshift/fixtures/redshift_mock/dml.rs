@@ -32,8 +32,8 @@ use super::{
 };
 
 /// Shared by INSERT and MERGE
-pub async fn execute_dml<'a>(client: &Client, ctx: ExecCtx<'a>) -> PgWireResult<Response> {
-    let portal = ctx.portal().ok_or(user_err("Missing portal"))?;
+pub async fn execute_dml(client: &Client, ctx: ExecCtx<'_>) -> PgWireResult<Response> {
+    let portal = ctx.portal().ok_or_else(|| user_err("Missing portal"))?;
 
     let raw_sql = &portal.statement.statement.raw_sql;
 
@@ -85,15 +85,16 @@ pub async fn execute_dml<'a>(client: &Client, ctx: ExecCtx<'a>) -> PgWireResult<
             .map_err(backend_err)?;
 
         Ok(Response::Execution(
-            pgwire::api::results::Tag::new("INSERT").with_rows(affected as usize),
+            pgwire::api::results::Tag::new("INSERT")
+                .with_rows(usize::try_from(affected).expect("fixture row count fits in memory")),
         ))
     }
 }
 
-pub async fn execute_copy<'a>(
+pub async fn execute_copy(
     client: &Client,
     s3_client: &S3Client,
-    ctx: ExecCtx<'a>,
+    ctx: ExecCtx<'_>,
 ) -> PgWireResult<u64> {
     let portal = ctx.portal().ok_or_else(|| user_err("Missing portal"))?;
 
@@ -143,26 +144,18 @@ async fn execute_parquet_copy(
 
     let existing_cols = fetch_table_columns(client, &table_name.to_string())
         .await
-        .map_err(|e| user_err(e.to_string()))?
-        .ok_or_else(|| user_err(format!("A required table is missing: {}", table_name)))?;
+        .map_err(user_err)?
+        .ok_or_else(|| user_err(format!("A required table is missing: {table_name}")))?;
 
     let existing_names: HashSet<&str> = existing_cols.iter().map(|v| v.name.as_str()).collect();
     if !cols
         .iter()
         .all(|v| existing_names.contains(v.value.as_str()))
     {
-        return Err(user_err(format!(
-            "Column mismatch for table: {}",
-            table_name
-        )));
+        return Err(user_err(format!("Column mismatch for table: {table_name}")));
     }
 
-    let bytes = Bytes::from(
-        s3_client
-            .get_object(&prefix)
-            .await
-            .map_err(|e| user_err(e.to_string()))?,
-    );
+    let bytes = Bytes::from(s3_client.get_object(&prefix).await.map_err(user_err)?);
     tracing::info!("File '{}' read", prefix);
 
     let inferred = infer_parquet_schema(bytes.clone()).map_err(user_err)?;
@@ -173,7 +166,7 @@ async fn execute_parquet_copy(
         .filter(|c| requested_cols.contains(c.name.as_str()))
         .collect();
 
-    let n = load_one_object(client, &format!("{}", table_name), &in_cols, bytes)
+    let n = load_one_object(client, &format!("{table_name}"), &in_cols, bytes)
         .await
         .map_err(|e| {
             tracing::error!("[copy] error loading s3://{bucket_name}/{prefix}: {e:#}");
@@ -185,22 +178,22 @@ async fn execute_parquet_copy(
 }
 
 pub fn extract_s3_path(copy_sql: &str) -> PgWireResult<String> {
-    let start = copy_sql.find("s3://").ok_or(user_err(format!(
-        "Invalid query - Missing s3:// prefix: {copy_sql}"
-    )))?;
+    let start = copy_sql
+        .find("s3://")
+        .ok_or_else(|| user_err(format!("Invalid query - Missing s3:// prefix: {copy_sql}")))?;
 
     let rest = &copy_sql[start..];
-    let end = rest.find('\'').ok_or(user_err(format!(
-        "Invalid query - Missing s3 link end: {rest}"
-    )))?;
+    let end = rest
+        .find('\'')
+        .ok_or_else(|| user_err(format!("Invalid query - Missing s3 link end: {rest}")))?;
 
     Ok(rest[..end].to_string())
 }
 
 pub fn split_s3_uri(uri: &str) -> PgWireResult<(String, String)> {
-    let rest = uri.strip_prefix("s3://").ok_or(user_err(format!(
-        "Invalid query - Missing s3:// prefix: {uri}"
-    )))?;
+    let rest = uri
+        .strip_prefix("s3://")
+        .ok_or_else(|| user_err(format!("Invalid query - Missing s3:// prefix: {uri}")))?;
 
     match rest.split_once('/') {
         Some((b, p)) => Ok((b.to_string(), p.to_string())),

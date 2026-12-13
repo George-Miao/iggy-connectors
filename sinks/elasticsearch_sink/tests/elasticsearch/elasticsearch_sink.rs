@@ -340,7 +340,7 @@ async fn rejected_document_reports_runtime_error(
     );
 }
 
-fn message_with_header(id: u128, key: &str, value: &str) -> IggyMessage {
+fn message_with_header(id: u64, key: &str, value: &str) -> IggyMessage {
     let headers = BTreeMap::from([(
         HeaderKey::try_from(key).expect("valid header key"),
         HeaderValue::try_from(value).expect("valid header value"),
@@ -348,11 +348,11 @@ fn message_with_header(id: u128, key: &str, value: &str) -> IggyMessage {
     message_with_headers(id, headers)
 }
 
-fn message_with_headers(id: u128, headers: BTreeMap<HeaderKey, HeaderValue>) -> IggyMessage {
+fn message_with_headers(id: u64, headers: BTreeMap<HeaderKey, HeaderValue>) -> IggyMessage {
     IggyMessage::builder()
-        .id(id)
+        .id(u128::from(id))
         .payload(Bytes::from(
-            serde_json::to_vec(&serde_json::json!({"id": id as u64})).expect("serialize payload"),
+            serde_json::to_vec(&serde_json::json!({"id": id})).expect("serialize payload"),
         ))
         .user_headers(headers)
         .build()

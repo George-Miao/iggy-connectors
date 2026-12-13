@@ -98,7 +98,7 @@ impl IggyClients {
 /// Builds the authenticated connection string for `config`, resolving a
 /// `file:`-prefixed token first. Every client of the configured Iggy server
 /// goes through this, so all of them authenticate identically.
-pub(crate) fn connection_string(config: &IggyConfig) -> Result<String, RuntimeError> {
+pub fn connection_string(config: &IggyConfig) -> Result<String, RuntimeError> {
     let token = if config.token.is_empty() {
         None
     } else {
@@ -111,9 +111,9 @@ fn connection_string_with_token(
     config: &IggyConfig,
     token: Option<&str>,
 ) -> Result<String, RuntimeError> {
-    let address = config.address.to_owned();
-    let username = config.username.to_owned();
-    let password = config.password.to_owned();
+    let address = config.address.clone();
+    let username = config.username.clone();
+    let password = config.password.clone();
 
     let connection_string = if let Some(token) = token {
         let redacted_token = token.chars().take(3).collect::<String>();
@@ -150,8 +150,7 @@ fn connection_string_with_token(
             .domain
             .clone()
             .filter(|domain| !domain.is_empty())
-            .map(|domain| format!("&tls_domain={domain}"))
-            .unwrap_or_default();
+            .map_or_default(|domain| format!("&tls_domain={domain}"));
         Ok(append_query_parameters(
             &connection_string,
             &config.address,

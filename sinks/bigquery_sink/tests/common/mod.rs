@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! In-process fake of the two BigQuery surfaces the sink uses:
+//! In-process fake of the two `BigQuery` surfaces the sink uses:
 //!
 //! - REST `tables.get`, served by axum, returning a configurable schema or
 //!   HTTP error.
@@ -138,7 +138,7 @@ impl FakeBigQuery {
                 .unwrap();
         });
 
-        FakeBigQuery {
+        Self {
             rest_url: format!("http://{rest_addr}"),
             grpc_addr: grpc_addr.to_string(),
             state,
@@ -198,7 +198,7 @@ impl FakeBigQuery {
 
 impl TableResponse {
     fn schema(fields: &str) -> Self {
-        TableResponse {
+        Self {
             status: 200,
             body: format!(r#"{{"schema":{{"fields":[{fields}]}}}}"#),
         }
@@ -217,6 +217,7 @@ async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, String)
             body: only.body.clone(),
         }
     };
+    drop(table);
     (
         StatusCode::from_u16(response.status).unwrap(),
         response.body,
@@ -313,7 +314,7 @@ impl StreamingService<AppendRowsRequest> for AppendRowsHandler {
                 if let AppendScript::CallError(code) = script {
                     return Err(Status::new(code, "scripted AppendRows failure"));
                 }
-                if let AppendScript::Hang = &script {
+                if matches!(&script, AppendScript::Hang) {
                     future::pending::<()>().await;
                 }
                 let batch = decode_arrow(&append);

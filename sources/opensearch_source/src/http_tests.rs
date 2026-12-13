@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Tests inspect recorded requests while holding the mock server guard"
+)]
+
 use crate::{HitKey, MAX_WATERMARK_HITS, State};
 use crate::{OpenSearchSource, OpenSearchSourceConfig};
 use axum::Router;
@@ -79,6 +86,10 @@ fn base_config(url: &str) -> OpenSearchSourceConfig {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Fixtures accept temporary JSON values"
+)]
 fn search_hit(doc_id: &str, timestamp: &str, extra: Value) -> Value {
     let mut source = json!({
         "id": 1,
@@ -97,6 +108,10 @@ fn search_hit(doc_id: &str, timestamp: &str, extra: Value) -> Value {
     })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Fixtures accept temporary JSON values"
+)]
 fn search_response(hits: Vec<Value>) -> Value {
     json!({
         "hits": {
@@ -539,7 +554,7 @@ async fn start_body_stalling_server(
                         body.len()
                     )
                 };
-                let _ = stream.write_all(response.as_bytes()).await;
+                let _: Option<()> = stream.write_all(response.as_bytes()).await.ok();
                 tokio::time::sleep(STALL).await;
             });
         }
@@ -1013,7 +1028,7 @@ async fn given_circuit_breaker_open_when_poll_should_return_empty_without_error(
     let mut source = OpenSearchSource::new(1, config, None);
     source.open().await.unwrap();
 
-    let _ = source.poll().await.expect_err("first poll should fail");
+    let _: Error = source.poll().await.expect_err("first poll should fail");
 
     let produced = source
         .poll()
@@ -1151,7 +1166,7 @@ async fn given_missing_timestamps_when_polling_again_should_resume_after_last_tu
     let first = source.poll().await.expect("first poll");
     assert_eq!(first.messages.len(), 2);
     ack(&source).await;
-    assert!(source.state.lock().await.watermark_hits.is_empty());
+    assert_eq!(source.state.lock().await.watermark_hits, [] as [HitKey; 0]);
     source.poll().await.expect("second poll");
 
     assert_eq!(
@@ -1251,6 +1266,10 @@ async fn given_too_many_hits_at_one_timestamp_when_polling_should_fail_without_m
     assert_eq!(source.test_last_sort().await, cursor_before);
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Fixtures accept temporary JSON values"
+)]
 fn keyword_mapping_router(
     field: &str,
     mapping: Value,

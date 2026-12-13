@@ -21,6 +21,7 @@ use simd_json::prelude::{TypedScalarValue, ValueAsScalar};
 use uuid;
 
 /// Helper function to create a test message with the given JSON payload
+#[must_use]
 pub fn create_test_message(json: &str) -> DecodedMessage {
     let mut payload = json.to_string().into_bytes();
     let value = crate::json::to_owned_value(&mut payload).unwrap();
@@ -36,6 +37,7 @@ pub fn create_test_message(json: &str) -> DecodedMessage {
 }
 
 /// Helper function to create a non-JSON message with raw bytes
+#[must_use]
 pub fn create_raw_test_message(bytes: Vec<u8>) -> DecodedMessage {
     DecodedMessage {
         id: None,
@@ -49,6 +51,7 @@ pub fn create_raw_test_message(bytes: Vec<u8>) -> DecodedMessage {
 }
 
 /// Helper function to create a topic metadata for testing
+#[must_use]
 pub fn create_test_topic_metadata() -> TopicMetadata {
     TopicMetadata {
         stream: "test-stream".to_string(),
@@ -57,6 +60,7 @@ pub fn create_test_topic_metadata() -> TopicMetadata {
 }
 
 /// Helper function to extract the JSON object from a message
+#[must_use]
 pub fn extract_json_object(msg: &DecodedMessage) -> Option<&simd_json::owned::Object> {
     if let Payload::Json(OwnedValue::Object(map)) = &msg.payload {
         Some(map)
@@ -67,26 +71,21 @@ pub fn extract_json_object(msg: &DecodedMessage) -> Option<&simd_json::owned::Ob
 
 /// Helper function to assert that a JSON value is a number
 pub fn assert_is_number(value: &OwnedValue, field_name: &str) {
-    if !value.is_number() {
-        panic!("{field_name} should be a number");
-    }
+    assert!(value.is_number(), "{field_name} should be a number");
 }
 
 /// Helper function to assert that a JSON value is a string
 pub fn assert_is_string(value: &OwnedValue, field_name: &str) {
-    if !value.is_str() {
-        panic!("{field_name} should be a string");
-    }
+    assert!(value.is_str(), "{field_name} should be a string");
 }
 
 /// Helper function to assert that a JSON value is a string and validates as a UUID
 pub fn assert_is_uuid(value: &OwnedValue, field_name: &str) {
-    if !value.is_str() {
-        panic!("{field_name} should be a string");
-    }
+    assert_is_string(value, field_name);
 
     let string_value = value.as_str().unwrap();
-    if uuid::Uuid::parse_str(string_value).is_err() {
-        panic!("{field_name} is not a valid UUID");
-    }
+    assert!(
+        uuid::Uuid::parse_str(string_value).is_ok(),
+        "{field_name} is not a valid UUID"
+    );
 }

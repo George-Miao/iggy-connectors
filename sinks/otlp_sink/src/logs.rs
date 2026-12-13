@@ -24,7 +24,7 @@ const TRACE_ID_BYTES: usize = 16;
 const SPAN_ID_BYTES: usize = 8;
 
 /// The log records in every resource entry of `request`.
-pub(crate) fn log_record_count(request: &ExportLogsServiceRequest) -> u64 {
+pub fn log_record_count(request: &ExportLogsServiceRequest) -> u64 {
     request
         .resource_logs
         .iter()
@@ -37,7 +37,7 @@ pub(crate) fn log_record_count(request: &ExportLogsServiceRequest) -> u64 {
 ///
 /// The decode accepts an ID of any length, because the field is plain `bytes` to protobuf. The
 /// Collector checks the length, and rejects the whole request for one ID that fails.
-pub(crate) fn check_id_lengths(request: &ExportLogsServiceRequest) -> Result<(), Error> {
+pub fn check_id_lengths(request: &ExportLogsServiceRequest) -> Result<(), Error> {
     let log_records = request
         .resource_logs
         .iter()
@@ -51,7 +51,7 @@ pub(crate) fn check_id_lengths(request: &ExportLogsServiceRequest) -> Result<(),
 }
 
 /// Log records the receiver accepted the request but dropped, with its reason.
-pub(crate) fn rejected_log_records(response: &ExportLogsServiceResponse) -> Option<(i64, &str)> {
+pub fn rejected_log_records(response: &ExportLogsServiceResponse) -> Option<(i64, &str)> {
     response
         .partial_success
         .as_ref()

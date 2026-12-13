@@ -246,7 +246,7 @@ async fn clickhouse_sink_stores_messages_with_row_binary(
         let count = row["count"]
             .as_str()
             .and_then(|s| s.parse::<u32>().ok())
-            .or_else(|| row["count"].as_u64().map(|v| v as u32))
+            .or_else(|| row["count"].as_u64().and_then(|v| u32::try_from(v).ok()))
             .unwrap_or_else(|| panic!("Missing 'count' at row {i}"));
         assert_eq!(count, expected.count, "count mismatch at row {i}");
     }
@@ -276,7 +276,12 @@ async fn clickhouse_sink_stores_string_passthrough_csv(
         .map(|(i, msg)| {
             let csv = format!(
                 "{},{},{},{},{},{}\n",
-                msg.id, msg.name, msg.count, msg.amount, msg.active as u8, msg.timestamp,
+                msg.id,
+                msg.name,
+                msg.count,
+                msg.amount,
+                u8::from(msg.active),
+                msg.timestamp,
             );
             IggyMessage::builder()
                 .id((i + 1) as u128)

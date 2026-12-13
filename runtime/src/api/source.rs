@@ -66,7 +66,7 @@ async fn get_sources(
         .get_all()
         .await
         .into_iter()
-        .map(|source| source.into())
+        .map(std::convert::Into::into)
         .collect::<Vec<_>>();
     Ok(Json(sources))
 }
@@ -75,22 +75,26 @@ async fn get_source(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<Json<SourceDetailsResponse>, ApiError> {
-    let Some(source) = context.sources.get(&key).await else {
+    let Some(source) = context.sources.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SourceNotFound(key.into())));
     };
     let source = source.lock().await;
     Ok(Json(SourceDetailsResponse {
         info: source.info.clone().into(),
-        streams: source.config.streams.to_vec(),
+        streams: source.config.streams.clone(),
     }))
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the guard through the complete state transition and its reporting"
+)]
 async fn get_source_plugin_config(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
     Query(query): Query<GetSourceConfig>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Some(source) = context.sources.get(&key).await else {
+    let Some(source) = context.sources.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SourceNotFound(key.into())));
     };
     let source = source.lock().await;
@@ -100,10 +104,10 @@ async fn get_source_plugin_config(
 
     let format = query
         .format
-        .unwrap_or(source.info.plugin_config_format.unwrap_or_default());
+        .unwrap_or_else(|| source.info.plugin_config_format.unwrap_or_default());
     let (content_type, config) = map_connector_config(config, format)?;
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, content_type);
+    let _: Option<_> = headers.insert(header::CONTENT_TYPE, content_type);
     Ok((headers, config).into_response())
 }
 
@@ -112,11 +116,15 @@ struct GetSourceConfig {
     format: Option<ConfigFormat>,
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the guard through the complete state transition and its reporting"
+)]
 async fn get_source_transforms(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<Json<Vec<TransformResponse>>, ApiError> {
-    let Some(source) = context.sources.get(&key).await else {
+    let Some(source) = context.sources.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SourceNotFound(key.into())));
     };
     let source = source.lock().await;

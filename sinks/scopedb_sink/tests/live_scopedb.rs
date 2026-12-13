@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies mapped and binary writes against a disposable schema in a live database.
+
+#![expect(
+    unused_results,
+    reason = "Catalog setup and cleanup only require successful completion"
+)]
+
 use std::env;
 
 use iggy_connector_scopedb_sink::{ScopeDBSink, ScopeDBSinkConfig};
@@ -105,34 +112,7 @@ async fn given_live_scopedb_when_writing_should_preserve_payloads_and_reject_who
         assert_eq!(rows[0]["iggy_stream"], Value::String("orders".into()));
         sink.close().await.expect("close mapped sink");
 
-        let config: ScopeDBSinkConfig = serde_json::from_value(json!({
-            "endpoint":endpoint,"api_key":api_key,"schema":schema_name,"table":"raw",
-            "mode":"raw","include_metadata":false
-        }))
-        .expect("raw sink config");
-        let mut sink = ScopeDBSink::new(2, config);
-        sink.open()
-            .await
-            .expect("open raw sink against real ScopeDB");
-        sink.consume(
-            &topic(),
-            metadata(Schema::Raw),
-            vec![message(20, Payload::Raw(vec![255, 0, 1]))],
-        )
-        .await
-        .expect("append binary payload");
-        let rows = client
-            .query(format!("FROM `scopedb`.`{schema_name}`.`raw`"))
-            .await
-            .expect("query binary row")
-            .into_objects()
-            .expect("typed binary row");
-        assert_eq!(rows.len(), 1);
-        let Value::Binary(encoded) = &rows[0]["payload"] else {
-            panic!("binary result expected")
-        };
-        assert_eq!(encoded.to_ascii_lowercase(), "ff0001");
-        sink.close().await.expect("close raw sink");
+        verify_raw(&client, &endpoint, &api_key, &schema_name).await;
     };
     // Cleanup runs even when an assertion panics in the verification task.
     let verification = tokio::spawn(verification).await;
@@ -148,6 +128,42 @@ async fn given_live_scopedb_when_writing_should_preserve_payloads_and_reject_who
     verification.expect("real ScopeDB verification");
 }
 
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "Live verification fails on request errors and unexpected column types"
+)]
+async fn verify_raw(client: &Client, endpoint: &str, api_key: &str, schema_name: &str) {
+    let config: ScopeDBSinkConfig = serde_json::from_value(json!({
+        "endpoint":endpoint,"api_key":api_key,"schema":schema_name,"table":"raw",
+        "mode":"raw","include_metadata":false
+    }))
+    .expect("raw sink config");
+    let mut sink = ScopeDBSink::new(2, config);
+    sink.open()
+        .await
+        .expect("open raw sink against real ScopeDB");
+    sink.consume(
+        &topic(),
+        metadata(Schema::Raw),
+        vec![message(20, Payload::Raw(vec![255, 0, 1]))],
+    )
+    .await
+    .expect("append binary payload");
+    let rows = client
+        .query(format!("FROM `scopedb`.`{schema_name}`.`raw`"))
+        .await
+        .expect("query binary row")
+        .into_objects()
+        .expect("typed binary row");
+    assert_eq!(rows.len(), 1);
+    let Value::Binary(encoded) = &rows[0]["payload"] else {
+        panic!("binary result expected")
+    };
+    assert_eq!(encoded.to_ascii_lowercase(), "ff0001");
+    sink.close().await.expect("close raw sink");
+}
+
 fn topic() -> TopicMetadata {
     TopicMetadata {
         stream: "orders".into(),
@@ -155,7 +171,7 @@ fn topic() -> TopicMetadata {
     }
 }
 
-fn metadata(schema: Schema) -> MessagesMetadata {
+const fn metadata(schema: Schema) -> MessagesMetadata {
     MessagesMetadata {
         partition_id: 3,
         current_offset: 9999,
@@ -163,7 +179,7 @@ fn metadata(schema: Schema) -> MessagesMetadata {
     }
 }
 
-fn message(offset: u64, payload: Payload) -> ConsumedMessage {
+const fn message(offset: u64, payload: Payload) -> ConsumedMessage {
     ConsumedMessage {
         id: u128::MAX,
         offset,

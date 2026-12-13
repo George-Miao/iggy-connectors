@@ -21,9 +21,7 @@ use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use tracing::info;
 
-pub(crate) fn build_storage_options(
-    config: &DeltaSinkConfig,
-) -> Result<HashMap<String, String>, Error> {
+pub fn build_storage_options(config: &DeltaSinkConfig) -> Result<HashMap<String, String>, Error> {
     let mut opts = HashMap::new();
 
     match config.storage_backend_type {
@@ -34,11 +32,11 @@ pub(crate) fn build_storage_options(
             ) {
                 (Some(access_key), Some(secret_key)) => {
                     info!("S3 backend: using static access key/secret key credentials");
-                    opts.insert(
+                    let _: Option<_> = opts.insert(
                         "AWS_ACCESS_KEY_ID".into(),
                         access_key.expose_secret().to_owned(),
                     );
-                    opts.insert(
+                    let _: Option<_> = opts.insert(
                         "AWS_SECRET_ACCESS_KEY".into(),
                         secret_key.expose_secret().to_owned(),
                     );
@@ -64,14 +62,14 @@ pub(crate) fn build_storage_options(
                 Error::InvalidConfigValue("S3 backend requires 'aws_s3_region'".into())
             })?;
 
-            opts.insert("AWS_REGION".into(), region.clone());
+            let _: Option<_> = opts.insert("AWS_REGION".into(), region.clone());
 
             if let Some(endpoint_url) = config.aws_s3_endpoint_url.as_ref() {
-                opts.insert("AWS_ENDPOINT_URL".into(), endpoint_url.clone());
+                let _: Option<_> = opts.insert("AWS_ENDPOINT_URL".into(), endpoint_url.clone());
             }
             if let Some(allow_http) = config.aws_s3_allow_http {
-                opts.insert("AWS_ALLOW_HTTP".into(), allow_http.to_string());
-                opts.insert("AWS_S3_ALLOW_HTTP".into(), allow_http.to_string());
+                let _: Option<_> = opts.insert("AWS_ALLOW_HTTP".into(), allow_http.to_string());
+                let _: Option<_> = opts.insert("AWS_S3_ALLOW_HTTP".into(), allow_http.to_string());
             }
         }
         Some(StorageBackendType::Azure) => {
@@ -84,21 +82,22 @@ pub(crate) fn build_storage_options(
                 Error::InvalidConfigValue("Azure backend requires 'azure_container_name'".into())
             })?;
 
-            opts.insert("AZURE_STORAGE_ACCOUNT_NAME".into(), account_name.clone());
-            opts.insert("AZURE_CONTAINER_NAME".into(), container_name.clone());
+            let _: Option<_> =
+                opts.insert("AZURE_STORAGE_ACCOUNT_NAME".into(), account_name.clone());
+            let _: Option<_> = opts.insert("AZURE_CONTAINER_NAME".into(), container_name.clone());
 
             match (
                 config.azure_storage_account_key.as_ref(),
                 config.azure_storage_sas_token.as_ref(),
             ) {
                 (Some(key), None) => {
-                    opts.insert(
+                    let _: Option<_> = opts.insert(
                         "AZURE_STORAGE_ACCOUNT_KEY".into(),
                         key.expose_secret().to_owned(),
                     );
                 }
                 (None, Some(sas)) => {
-                    opts.insert(
+                    let _: Option<_> = opts.insert(
                         "AZURE_STORAGE_SAS_TOKEN".into(),
                         sas.expose_secret().to_owned(),
                     );
@@ -116,7 +115,7 @@ pub(crate) fn build_storage_options(
                 Error::InvalidConfigValue("GCS backend requires 'gcs_service_account_key'".into())
             })?;
 
-            opts.insert(
+            let _: Option<_> = opts.insert(
                 "GOOGLE_SERVICE_ACCOUNT_KEY".into(),
                 service_account_key.expose_secret().to_owned(),
             );

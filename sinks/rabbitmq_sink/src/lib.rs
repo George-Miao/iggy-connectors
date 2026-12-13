@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Publishes Iggy messages to `RabbitMQ` exchanges with publisher confirms.
+
 use async_trait::async_trait;
 use iggy::prelude::HeaderKind;
 use iggy_connector_sdk::retry::retry_backoff;
@@ -44,6 +46,7 @@ struct RabbitMqState {
     channel: Channel,
 }
 
+/// Serializes batches on a shared channel so confirmations stay with their publisher.
 #[derive(Debug)]
 pub struct RabbitMQSink {
     id: u32,
@@ -57,7 +60,6 @@ pub struct RabbitMQSink {
     delivery_mode: u8,
     timeout: Duration,
     state: Mutex<Option<RabbitMqState>>,
-    reconnect_lock: Mutex<()>,
     publish_lock: Mutex<()>,
     max_retries: u32,
     retry_delay: Duration,
@@ -71,6 +73,7 @@ pub struct RabbitMQSink {
     header_name_warned: AtomicBool,
 }
 
+/// Connection, exchange and delivery settings for the AMQP publisher.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RabbitMQSinkConfig {
     #[serde(
@@ -102,6 +105,10 @@ pub struct RabbitMQSinkConfig {
     timeout_secs: Option<u64>,
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
 fn default_exchange_type() -> Option<String> {
     Some("topic".into())
 }
@@ -110,11 +117,19 @@ fn default_amqp_url() -> SecretString {
     SecretString::from("amqp://guest:guest@localhost:5672")
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
 fn default_delivery_mode() -> Option<String> {
     Some("persistent".into())
 }
 
-fn default_timeout_secs() -> Option<u64> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
+const fn default_timeout_secs() -> Option<u64> {
     Some(30)
 }
 
@@ -125,32 +140,48 @@ fn append_connection_timeout(amqp_url: &SecretString, timeout_secs: u64) -> Secr
     SecretString::from(format!("{url}{separator}connection_timeout={timeout_ms}"))
 }
 
-fn default_true() -> Option<bool> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
+const fn default_true() -> Option<bool> {
     Some(true)
 }
 
-fn default_max_retries() -> Option<u32> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
+const fn default_max_retries() -> Option<u32> {
     Some(3)
 }
-fn default_retry_delay_secs() -> Option<u64> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
+const fn default_retry_delay_secs() -> Option<u64> {
     Some(1)
 }
-fn default_max_retry_delay_secs() -> Option<u64> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional configuration field"
+)]
+const fn default_max_retry_delay_secs() -> Option<u64> {
     Some(5)
 }
 
 impl RabbitMQSink {
+    /// Builds a disconnected publisher from the runtime configuration.
     pub fn new(id: u32, config: RabbitMQSinkConfig) -> Self {
         let delivery_mode = match config.delivery_mode.as_deref() {
             Some("non_persistent") => 1,
-            Some("persistent") => 2,
+            Some("persistent") | None => 2,
             Some(other) => {
                 warn!(
                     "Unknown delivery_mode: {other}, defaulting to persistent for connector ID: {id}"
                 );
                 2
             }
-            None => 2,
         };
         let timeout_secs = match config.timeout_secs {
             Some(0) | None => {
@@ -162,7 +193,7 @@ impl RabbitMQSink {
             Some(secs) => secs,
         };
         let amqp_url = append_connection_timeout(&config.amqp_url, timeout_secs);
-        RabbitMQSink {
+        Self {
             id,
             amqp_url,
             exchange: config.exchange.unwrap_or_else(|| "iggy_events".into()),
@@ -174,7 +205,6 @@ impl RabbitMQSink {
             delivery_mode,
             timeout: Duration::from_secs(timeout_secs),
             state: Mutex::new(None),
-            reconnect_lock: Mutex::new(()),
             publish_lock: Mutex::new(()),
             max_retries: config.max_retries.unwrap_or(3),
             retry_delay: Duration::from_secs(config.retry_delay_secs.unwrap_or(1)),
@@ -210,41 +240,15 @@ impl RabbitMQSink {
         // two publishers in flight it can land on the other task's confirm, letting this batch
         // count a returned message as delivered.
         let _publish_guard = self.publish_lock.lock().await;
+        // Only a fully confirmed batch can return the channel for reuse.
+        let mut previous = self.state.lock().await.take();
         let mut attempts = 0u32;
         let mut confirmed: usize = 0;
 
         loop {
-            let channel = match self
-                .state
-                .lock()
-                .await
-                .as_ref()
-                .map(|state| state.channel.clone())
-            {
-                Some(channel) => channel,
-                None => {
-                    let error = Error::Connection("RabbitMQ not connected".into());
-                    attempts += 1;
-                    if attempts >= self.max_retries {
-                        self.publish_errors
-                            .fetch_add((messages.len() - confirmed) as u64, Ordering::Relaxed);
-                        return Err(error);
-                    }
-                    if let Err(reconnect_error) = self.reconnect().await {
-                        self.publish_errors
-                            .fetch_add((messages.len() - confirmed) as u64, Ordering::Relaxed);
-                        return Err(Error::Connection(format!(
-                            "failed to reconnect: {reconnect_error}"
-                        )));
-                    }
-                    let delay = retry_backoff(self.retry_delay, attempts, self.max_retry_delay);
-                    warn!(
-                        "RabbitMQ not connected for connector ID: {} (attempt {attempts}/{}). Retrying in {:?}.",
-                        self.id, self.max_retries, delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
+            let state = match previous.take() {
+                Some(state) => state,
+                None => self.reconnect(messages.len() - confirmed).await?,
             };
 
             let mut last_error: Option<Error> = None;
@@ -255,23 +259,14 @@ impl RabbitMQSink {
                 let body = match message.payload.try_to_bytes() {
                     Ok(body) => body,
                     Err(error) => {
-                        // Earlier publishes in this attempt are still in flight; drop the
-                        // channel so their orphaned confirms never leak onto a reused one.
-                        self.clear_state().await;
-                        self.publish_errors
-                            .fetch_add((messages.len() - confirmed) as u64, Ordering::Relaxed);
+                        self.record_publish_errors(messages.len() - confirmed);
                         return Err(error);
                     }
                 };
-                let mut props = BasicProperties::default().with_delivery_mode(self.delivery_mode);
-                let headers = self.build_headers(topic_metadata, messages_metadata, message);
-                if !headers.inner().is_empty() {
-                    props = props.with_headers(headers);
-                }
-
+                let props = self.properties(topic_metadata, messages_metadata, message);
                 let confirm = match timeout(
                     self.timeout,
-                    channel.basic_publish(
+                    state.channel.basic_publish(
                         self.exchange.as_str().into(),
                         self.routing_key.as_str().into(),
                         lapin::options::BasicPublishOptions {
@@ -288,13 +283,11 @@ impl RabbitMQSink {
                     Ok(Err(e)) => {
                         last_error = Some(Error::CannotStoreData(e.to_string()));
                         last_retryable = is_lapin_error_retryable(&e);
-                        self.clear_state().await;
                         break;
                     }
                     Err(_) => {
                         last_error = Some(Error::CannotStoreData("publish timed out".into()));
                         last_retryable = true;
-                        self.clear_state().await;
                         break;
                     }
                 };
@@ -308,72 +301,24 @@ impl RabbitMQSink {
             // with unresolved confirms is never reused (a later batch could otherwise
             // swallow the return and count the unroutable message as delivered).
             for confirm in in_flight {
-                match timeout(self.timeout, confirm).await {
-                    Ok(Ok(Confirmation::Ack(None))) => confirmed += 1,
-                    Ok(Ok(Confirmation::Ack(Some(_)))) => {
-                        last_error = Some(Error::InvalidRecordValue(
-                            "message returned as unroutable by RabbitMQ".into(),
-                        ));
-                        last_retryable = false;
-                        self.clear_state().await;
-                        break;
-                    }
-                    Ok(Ok(Confirmation::Nack(_))) => {
-                        last_error =
-                            Some(Error::CannotStoreData("message nack'd by RabbitMQ".into()));
-                        last_retryable = true;
-                        self.clear_state().await;
-                        break;
-                    }
-                    Ok(Ok(Confirmation::NotRequested)) => {
-                        last_error = Some(Error::CannotStoreData(
-                            "publisher confirms not enabled".into(),
-                        ));
-                        last_retryable = false;
-                        self.clear_state().await;
-                        break;
-                    }
-                    Ok(Err(e)) => {
-                        last_error = Some(Error::CannotStoreData(format!("publish rejected: {e}")));
-                        last_retryable = is_lapin_error_retryable(&e);
-                        self.clear_state().await;
-                        break;
-                    }
-                    Err(_) => {
-                        last_error = Some(Error::CannotStoreData(
-                            "publisher confirmation timed out".into(),
-                        ));
-                        last_retryable = true;
-                        self.clear_state().await;
-                        break;
-                    }
+                if let Err((error, retryable)) = self.await_confirmation(confirm).await {
+                    last_error = Some(error);
+                    last_retryable = retryable;
+                    break;
                 }
+                confirmed += 1;
             }
 
-            if last_error.is_none() {
+            let Some(error) = last_error else {
+                *self.state.lock().await = Some(state);
                 return Ok(confirmed as u64);
-            }
-
-            let error = last_error.unwrap();
+            };
+            drop(state);
             attempts += 1;
 
             if !last_retryable || attempts >= self.max_retries {
-                self.publish_errors
-                    .fetch_add((messages.len() - confirmed) as u64, Ordering::Relaxed);
-                return Err(Error::CannotStoreData(format!(
-                    "batch publish failed after {attempts} attempts: {error}"
-                )));
-            }
-
-            match self.reconnect().await {
-                Ok(_) => {}
-                Err(reconnect_error) => {
-                    self.publish_errors
-                        .fetch_add((messages.len() - confirmed) as u64, Ordering::Relaxed);
-                    return Err(Error::Connection(format!(
-                        "failed to reconnect: {reconnect_error}"
-                    )));
-                }
+                self.record_publish_errors(messages.len() - confirmed);
+                return Err(error);
             }
 
             let delay = retry_backoff(self.retry_delay, attempts, self.max_retry_delay);
@@ -385,8 +330,45 @@ impl RabbitMQSink {
         }
     }
 
-    async fn clear_state(&self) {
-        *self.state.lock().await = None;
+    fn properties(
+        &self,
+        topic_metadata: &TopicMetadata,
+        messages_metadata: &MessagesMetadata,
+        message: &ConsumedMessage,
+    ) -> BasicProperties {
+        let mut props = BasicProperties::default().with_delivery_mode(self.delivery_mode);
+        let headers = self.build_headers(topic_metadata, messages_metadata, message);
+        if !headers.inner().is_empty() {
+            props = props.with_headers(headers);
+        }
+
+        props
+    }
+
+    async fn await_confirmation(&self, confirm: PublisherConfirm) -> Result<(), (Error, bool)> {
+        match timeout(self.timeout, confirm).await {
+            Ok(Ok(Confirmation::Ack(None))) => Ok(()),
+            Ok(Ok(Confirmation::Ack(Some(_)))) => Err((
+                Error::InvalidRecordValue("message returned as unroutable by RabbitMQ".into()),
+                false,
+            )),
+            Ok(Ok(Confirmation::Nack(_))) => Err((
+                Error::CannotStoreData("message nack'd by RabbitMQ".into()),
+                true,
+            )),
+            Ok(Ok(Confirmation::NotRequested)) => Err((
+                Error::CannotStoreData("publisher confirms not enabled".into()),
+                false,
+            )),
+            Ok(Err(error)) => Err((
+                Error::CannotStoreData(format!("publish rejected: {error}")),
+                is_lapin_error_retryable(&error),
+            )),
+            Err(_) => Err((
+                Error::CannotStoreData("publisher confirmation timed out".into()),
+                true,
+            )),
+        }
     }
 
     fn build_headers(
@@ -406,36 +388,37 @@ impl RabbitMQSink {
                     self.skip_long_header_name(message.offset, name_len);
                     continue;
                 };
-                let amqp_value = match value.kind() {
-                    HeaderKind::String => AMQPValue::LongString(value.to_string_value().into()),
-                    _ => AMQPValue::ByteArray(ByteArray::from(value.as_bytes())),
+                let amqp_value = if value.kind() == HeaderKind::String {
+                    AMQPValue::LongString(value.to_string_value().into())
+                } else {
+                    AMQPValue::ByteArray(ByteArray::from(value.as_bytes()))
                 };
-                headers.insert(name, amqp_value);
+                let _: &mut _ = headers.insert(name, amqp_value);
             }
         }
         if self.include_metadata {
-            headers.insert(
+            let _: &mut _ = headers.insert(
                 "iggy_stream".into(),
                 AMQPValue::LongString(topic_metadata.stream.clone().into()),
             );
-            headers.insert(
+            let _: &mut _ = headers.insert(
                 "iggy_topic".into(),
                 AMQPValue::LongString(topic_metadata.topic.clone().into()),
             );
-            headers.insert(
+            let _: &mut _ = headers.insert(
                 "iggy_partition_id".into(),
                 AMQPValue::LongUInt(messages_metadata.partition_id),
             );
-            headers.insert(
+            let _: &mut _ = headers.insert(
                 "iggy_offset".into(),
-                AMQPValue::LongLongInt(message.offset as i64),
+                AMQPValue::LongLongInt(message.offset.cast_signed()),
             );
         }
         headers
     }
 
     fn skip_long_header_name(&self, offset: u64, name_len: usize) {
-        self.skipped_header_names.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.skipped_header_names.fetch_add(1, Ordering::Relaxed);
         if self.header_name_warned.swap(true, Ordering::Relaxed) {
             debug!(
                 "RabbitMQ sink ID: {} skips a user header at offset: {offset}, name length: {name_len} bytes",
@@ -449,15 +432,18 @@ impl RabbitMQSink {
         }
     }
 
-    async fn reconnect(&self) -> Result<(), Error> {
-        let _guard = self.reconnect_lock.lock().await;
-        if self.state.lock().await.is_some() {
-            return Ok(());
-        }
+    fn record_publish_errors(&self, remaining: usize) {
+        let _: u64 = self
+            .publish_errors
+            .fetch_add(remaining as u64, Ordering::Relaxed);
+    }
+
+    async fn reconnect(&self, remaining: usize) -> Result<RabbitMqState, Error> {
         warn!("Reconnecting RabbitMQ sink ID: {}", self.id);
-        let state = self.connect_with_timeout().await?;
-        *self.state.lock().await = Some(state);
-        Ok(())
+        self.connect_with_timeout().await.map_err(|error| {
+            self.record_publish_errors(remaining);
+            Error::Connection(format!("failed to reconnect: {error}"))
+        })
     }
 
     async fn connect_with_timeout(&self) -> Result<RabbitMqState, Error> {
@@ -511,7 +497,7 @@ impl RabbitMQSink {
 #[async_trait]
 impl Sink for RabbitMQSink {
     async fn open(&mut self) -> Result<(), Error> {
-        self.exchange_kind()?;
+        let _: ExchangeKind = self.exchange_kind()?;
         let state = self.connect_with_timeout().await?;
         *self.state.get_mut() = Some(state);
         info!(
@@ -531,7 +517,8 @@ impl Sink for RabbitMQSink {
         let published = self
             .publish_batch_with_retry(topic_metadata, &messages_metadata, &messages)
             .await?;
-        self.messages_published
+        let _: u64 = self
+            .messages_published
             .fetch_add(published, Ordering::Relaxed);
         if self.verbose {
             info!(
@@ -573,15 +560,16 @@ impl Sink for RabbitMQSink {
 }
 
 fn is_lapin_error_retryable(error: &lapin::Error) -> bool {
-    match error.kind() {
-        lapin::ErrorKind::InvalidChannelState(..)
-        | lapin::ErrorKind::InvalidConnectionState(_)
-        | lapin::ErrorKind::IOError(_)
-        | lapin::ErrorKind::MissingHeartbeatError => true,
-        // AMQP soft channel errors: 405 RESOURCE_LOCKED, 320 CONNECTION_FORCED.
-        lapin::ErrorKind::ProtocolError(amqp_error) => matches!(amqp_error.get_id(), 320 | 405),
-        _ => false,
+    if let lapin::ErrorKind::ProtocolError(amqp_error) = error.kind() {
+        return matches!(amqp_error.get_id(), 320 | 405);
     }
+    matches!(
+        error.kind(),
+        lapin::ErrorKind::InvalidChannelState(..)
+            | lapin::ErrorKind::InvalidConnectionState(_)
+            | lapin::ErrorKind::IOError(_)
+            | lapin::ErrorKind::MissingHeartbeatError
+    )
 }
 
 #[cfg(test)]
@@ -629,9 +617,9 @@ mod tests {
     fn given_offset_above_u32_max_when_build_headers_should_encode_full_value() {
         let sink = test_sink(test_config());
         let (topic, metadata) = header_test_metadata();
-        let headers = sink.build_headers(&topic, &metadata, &test_message(u32::MAX as u64 + 1));
+        let headers = sink.build_headers(&topic, &metadata, &test_message(u64::from(u32::MAX) + 1));
         match headers.inner().get(&ShortString::from("iggy_offset")) {
-            Some(AMQPValue::LongLongInt(value)) => assert_eq!(*value, u32::MAX as i64 + 1),
+            Some(AMQPValue::LongLongInt(value)) => assert_eq!(*value, i64::from(u32::MAX) + 1),
             other => panic!("expected LongLongInt, got {other:?}"),
         }
     }
@@ -639,11 +627,11 @@ mod tests {
     #[test]
     fn given_user_headers_when_build_headers_should_preserve_string_and_binary() {
         let mut user_headers = std::collections::BTreeMap::new();
-        user_headers.insert(
+        let _: Option<_> = user_headers.insert(
             HeaderKey::from_str("content-type").unwrap(),
             HeaderValue::from_str("application/json").unwrap(),
         );
-        user_headers.insert(
+        let _: Option<_> = user_headers.insert(
             HeaderKey::from_str("trace-id").unwrap(),
             HeaderValue::try_from(vec![0xDE, 0xAD, 0xBE, 0xEF]).unwrap(),
         );

@@ -25,7 +25,7 @@ use tracing::warn;
 /// A plugin's `iggy_source_close` or `iggy_sink_close` together with whatever
 /// keeps the library that exports it mapped, so the call stays valid once it
 /// is deferred off the calling thread.
-pub(crate) type PluginClose = Arc<dyn Fn(u32) -> i32 + Send + Sync>;
+pub type PluginClose = Arc<dyn Fn(u32) -> i32 + Send + Sync>;
 
 /// Closes a plugin instance that `iggy_source_open` or `iggy_sink_open`
 /// created and nothing else will ever reach.
@@ -45,7 +45,7 @@ pub(crate) type PluginClose = Arc<dyn Fn(u32) -> i32 + Send + Sync>;
 /// it hands the work to the blocking pool, and the closure carries the container,
 /// which is what keeps the library mapped until the call returns.
 #[must_use = "dropping an armed guard closes the plugin instance"]
-pub(crate) struct PluginInstanceGuard {
+pub struct PluginInstanceGuard {
     /// `Some` while this guard owns the instance, `None` once something else
     /// does. One representation rather than a close plus a flag that had to
     /// agree with it, and taking it is what lets both teardown paths run
@@ -108,18 +108,18 @@ impl PluginInstanceGuard {
         let Some(close) = self.close.take() else {
             return;
         };
-        let kind = self.kind.clone();
+        let kind = self.kind;
         let plugin_id = self.plugin_id;
         let key = std::mem::take(&mut self.key);
         if tokio::task::spawn_blocking(move || {
-            close_plugin_instance(close.as_ref(), kind, plugin_id, &key)
+            close_plugin_instance(close.as_ref(), kind, plugin_id, &key);
         })
         .await
         .is_err()
         {
-            let kind = self.kind.as_label();
+            let label = self.kind.as_label();
             warn!(
-                "Teardown of failed {kind} connector with ID: {plugin_id} did not run to completion."
+                "Teardown of failed {label} connector with ID: {plugin_id} did not run to completion."
             );
         }
     }
@@ -131,7 +131,7 @@ impl Drop for PluginInstanceGuard {
             return;
         };
 
-        let kind = self.kind.clone();
+        let kind = self.kind;
         let plugin_id = self.plugin_id;
         let key = std::mem::take(&mut self.key);
         // Both containers drive the plugin's own `close()` under `block_on`
@@ -139,9 +139,9 @@ impl Drop for PluginInstanceGuard {
         // pool where blocking is what the thread is for.
         match Handle::try_current() {
             Ok(handle) => {
-                handle.spawn_blocking(move || {
-                    close_plugin_instance(close.as_ref(), kind, plugin_id, &key)
-                });
+                drop(handle.spawn_blocking(move || {
+                    close_plugin_instance(close.as_ref(), kind, plugin_id, &key);
+                }));
             }
             // No runtime to hand it to, and no worker to protect either.
             Err(_) => close_plugin_instance(close.as_ref(), kind, plugin_id, &key),
@@ -150,6 +150,11 @@ impl Drop for PluginInstanceGuard {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::error::RuntimeError;

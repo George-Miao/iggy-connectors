@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Inserts batches into MongoDB with deterministic document IDs for retries.
+
 use async_trait::async_trait;
 use humantime::Duration as HumanDuration;
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
-use mongodb::{Client, Collection, bson, options::ClientOptions};
+use mongodb::{Client, Collection, bson, error::ErrorKind, options::ClientOptions};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -34,7 +36,11 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
 
 #[derive(Debug)]
-pub struct MongoDbSink {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Metadata fields and verbose logging can each be enabled independently"
+)]
+struct MongoDbSink {
     pub id: u32,
     client: Option<Client>,
     config: MongoDbSinkConfig,
@@ -51,7 +57,7 @@ pub struct MongoDbSink {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MongoDbSinkConfig {
+struct MongoDbSinkConfig {
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_uri: SecretString,
     pub database: String,
@@ -69,7 +75,7 @@ pub struct MongoDbSinkConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PayloadFormat {
+enum PayloadFormat {
     #[default]
     Binary,
     Json,
@@ -93,7 +99,7 @@ struct BatchInsertOutcome {
 }
 
 impl MongoDbSink {
-    pub fn new(id: u32, config: MongoDbSinkConfig) -> Self {
+    fn new(id: u32, config: MongoDbSinkConfig) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
         let payload_format = PayloadFormat::from_config(config.payload_format.as_deref());
         let batch_size = config.batch_size.unwrap_or(100).max(1) as usize;
@@ -102,10 +108,9 @@ impl MongoDbSink {
         let include_origin_timestamp = config.include_origin_timestamp.unwrap_or(true);
         let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
         let delay_str = config.retry_delay.as_deref().unwrap_or(DEFAULT_RETRY_DELAY);
-        let retry_delay = HumanDuration::from_str(delay_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(1));
-        MongoDbSink {
+        let retry_delay =
+            HumanDuration::from_str(delay_str).map_or_else(|_| Duration::from_secs(1), Into::into);
+        Self {
             id,
             client: None,
             config,
@@ -155,7 +160,7 @@ impl Sink for MongoDbSink {
 
         // MongoDB client doesn't require explicit close - it's reference counted
         // Just take the client to drop it
-        self.client.take();
+        drop(self.client.take());
 
         let messages_processed = self.messages_processed.load(Ordering::Relaxed);
         let insertion_errors = self.insertion_errors.load(Ordering::Relaxed);
@@ -168,7 +173,7 @@ impl Sink for MongoDbSink {
 }
 
 impl MongoDbSink {
-    /// Build a MongoDB client using ClientOptions so max_pool_size can be applied.
+    /// Build a MongoDB client using `ClientOptions` so `max_pool_size` can be applied.
     async fn connect(&mut self) -> Result<(), Error> {
         let redacted = redact_connection_uri(self.config.connection_uri.expose_secret());
 
@@ -194,7 +199,7 @@ impl MongoDbSink {
             .map_err(|e| Error::InitError(format!("Failed to create client: {e}")))?;
 
         // Ping the database to verify connectivity
-        client
+        let _: bson::Document = client
             .database(&self.config.database)
             .run_command(mongodb::bson::doc! {"ping": 1})
             .await
@@ -215,7 +220,12 @@ impl MongoDbSink {
             .await
             .map_err(|e| Error::InitError(format!("Failed to list collections: {e}")))?;
 
-        if !existing.contains(&self.config.collection) {
+        if existing.contains(&self.config.collection) {
+            debug!(
+                "Collection '{}' already exists, skipping creation",
+                self.config.collection
+            );
+        } else {
             db.create_collection(&self.config.collection)
                 .await
                 .map_err(|e| {
@@ -225,11 +235,6 @@ impl MongoDbSink {
                     ))
                 })?;
             info!("Created MongoDB collection '{}'", self.config.collection);
-        } else {
-            debug!(
-                "Collection '{}' already exists, skipping creation",
-                self.config.collection
-            );
         }
 
         Ok(())
@@ -255,7 +260,7 @@ impl MongoDbSink {
 
             successful_inserts += outcome.inserted_count;
             if let Some(batch_error) = outcome.error {
-                self.insertion_errors.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = self.insertion_errors.fetch_add(1, Ordering::Relaxed);
                 error!(
                     "Failed to insert batch of {} messages: {batch_error}",
                     batch.len()
@@ -264,7 +269,8 @@ impl MongoDbSink {
             }
         }
 
-        self.messages_processed
+        let _: u64 = self
+            .messages_processed
             .fetch_add(successful_inserts, Ordering::Relaxed);
 
         let coll = &self.config.collection;
@@ -280,11 +286,7 @@ impl MongoDbSink {
             );
         }
 
-        if let Some(e) = last_error {
-            Err(e)
-        } else {
-            Ok(())
-        }
+        last_error.map_or(Ok(()), Err)
     }
 
     async fn insert_batch(
@@ -304,43 +306,9 @@ impl MongoDbSink {
         let mut docs = Vec::with_capacity(messages.len());
 
         for message in messages {
-            let mut doc = mongodb::bson::Document::new();
-
-            let document_id =
-                build_composite_document_id(topic_metadata, messages_metadata, message.id);
-            doc.insert("_id", document_id);
-
-            if self.include_metadata {
-                let (offset_key, offset_value) = build_offset_metadata_value(message.offset);
-                doc.insert(offset_key, offset_value);
-                doc.insert(
-                    "iggy_timestamp",
-                    build_bson_datetime_value(message.timestamp),
-                );
-                doc.insert("iggy_stream", &topic_metadata.stream);
-                doc.insert("iggy_topic", &topic_metadata.topic);
-                doc.insert(
-                    "iggy_partition_id",
-                    build_partition_metadata_value(messages_metadata.partition_id),
-                );
-            }
-
-            if self.include_checksum {
-                doc.insert(
-                    "iggy_checksum",
-                    build_checksum_metadata_value(message.checksum),
-                );
-            }
-
-            if self.include_origin_timestamp {
-                doc.insert(
-                    "iggy_origin_timestamp",
-                    build_bson_datetime_value(message.origin_timestamp),
-                );
-            }
-
+            let mut doc = self.document_metadata(message, topic_metadata, messages_metadata);
             // Handle payload based on format
-            let payload_bytes = match message.payload.clone().try_into_vec() {
+            let payload_bytes = match message.payload.try_to_bytes() {
                 Ok(payload_bytes) => payload_bytes,
                 Err(error) => {
                     return BatchInsertOutcome {
@@ -354,7 +322,7 @@ impl MongoDbSink {
 
             match self.payload_format {
                 PayloadFormat::Binary => {
-                    doc.insert(
+                    let _: Option<_> = doc.insert(
                         "payload",
                         bson::Binary {
                             subtype: bson::spec::BinarySubtype::Generic,
@@ -388,7 +356,7 @@ impl MongoDbSink {
                             };
                         }
                     };
-                    doc.insert("payload", bson_value);
+                    let _: Option<_> = doc.insert("payload", bson_value);
                 }
                 PayloadFormat::String => {
                     let text_value = match String::from_utf8(payload_bytes) {
@@ -403,7 +371,7 @@ impl MongoDbSink {
                             };
                         }
                     };
-                    doc.insert("payload", text_value);
+                    let _: Option<_> = doc.insert("payload", text_value);
                 }
             }
 
@@ -411,6 +379,50 @@ impl MongoDbSink {
         }
 
         self.insert_batch_with_retry(collection, &docs).await
+    }
+
+    fn document_metadata(
+        &self,
+        message: &ConsumedMessage,
+        topic_metadata: &TopicMetadata,
+        messages_metadata: &MessagesMetadata,
+    ) -> bson::Document {
+        let mut doc = mongodb::bson::Document::new();
+
+        let document_id =
+            build_composite_document_id(topic_metadata, messages_metadata, message.id);
+        let _: Option<_> = doc.insert("_id", document_id);
+
+        if self.include_metadata {
+            let (offset_key, offset_value) = build_offset_metadata_value(message.offset);
+            let _: Option<_> = doc.insert(offset_key, offset_value);
+            let _: Option<_> = doc.insert(
+                "iggy_timestamp",
+                build_bson_datetime_value(message.timestamp),
+            );
+            let _: Option<_> = doc.insert("iggy_stream", &topic_metadata.stream);
+            let _: Option<_> = doc.insert("iggy_topic", &topic_metadata.topic);
+            let _: Option<_> = doc.insert(
+                "iggy_partition_id",
+                build_partition_metadata_value(messages_metadata.partition_id),
+            );
+        }
+
+        if self.include_checksum {
+            let _: Option<_> = doc.insert(
+                "iggy_checksum",
+                build_checksum_metadata_value(message.checksum),
+            );
+        }
+
+        if self.include_origin_timestamp {
+            let _: Option<_> = doc.insert(
+                "iggy_origin_timestamp",
+                build_bson_datetime_value(message.origin_timestamp),
+            );
+        }
+
+        doc
     }
 
     async fn insert_batch_with_retry(
@@ -485,19 +497,17 @@ fn build_composite_document_id(
 }
 
 fn build_partition_metadata_value(partition_id: u32) -> bson::Bson {
-    if let Ok(value) = i32::try_from(partition_id) {
-        bson::Bson::Int32(value)
-    } else {
-        bson::Bson::Int64(i64::from(partition_id))
-    }
+    i32::try_from(partition_id).map_or_else(
+        |_| bson::Bson::Int64(i64::from(partition_id)),
+        bson::Bson::Int32,
+    )
 }
 
 fn build_offset_metadata_value(offset: u64) -> (&'static str, bson::Bson) {
-    if let Ok(offset) = i64::try_from(offset) {
-        ("iggy_offset", bson::Bson::Int64(offset))
-    } else {
-        ("iggy_offset_str", bson::Bson::String(offset.to_string()))
-    }
+    i64::try_from(offset).map_or_else(
+        |_| ("iggy_offset_str", bson::Bson::String(offset.to_string())),
+        |number| ("iggy_offset", bson::Bson::Int64(number)),
+    )
 }
 
 fn build_bson_datetime_value(timestamp_micros: u64) -> bson::DateTime {
@@ -507,14 +517,13 @@ fn build_bson_datetime_value(timestamp_micros: u64) -> bson::DateTime {
 }
 
 fn build_checksum_metadata_value(checksum: u64) -> bson::Bson {
-    if let Ok(checksum) = i64::try_from(checksum) {
-        bson::Bson::Int64(checksum)
-    } else {
-        bson::Bson::String(checksum.to_string())
-    }
+    i64::try_from(checksum).map_or_else(
+        |_| bson::Bson::String(checksum.to_string()),
+        bson::Bson::Int64,
+    )
 }
 
-fn classify_payload_format_value(input: Option<&str>) -> (PayloadFormat, Option<&str>) {
+const fn classify_payload_format_value(input: Option<&str>) -> (PayloadFormat, Option<&str>) {
     match input {
         Some(value) if value.eq_ignore_ascii_case("json") => (PayloadFormat::Json, None),
         Some(value)
@@ -529,8 +538,6 @@ fn classify_payload_format_value(input: Option<&str>) -> (PayloadFormat, Option<
 }
 
 fn count_duplicate_write_errors(error: &mongodb::error::Error) -> Option<usize> {
-    use mongodb::error::ErrorKind;
-
     let ErrorKind::InsertMany(insert_many_error) = error.kind.as_ref() else {
         return None;
     };
@@ -539,7 +546,11 @@ fn count_duplicate_write_errors(error: &mongodb::error::Error) -> Option<usize> 
     }
 
     let write_errors = insert_many_error.write_errors.as_ref()?;
-    if write_errors.is_empty() || write_errors.iter().any(|error| error.code != 11000) {
+    if write_errors.is_empty()
+        || write_errors
+            .iter()
+            .any(|write_error| write_error.code != 11000)
+    {
         return None;
     }
 
@@ -547,8 +558,6 @@ fn count_duplicate_write_errors(error: &mongodb::error::Error) -> Option<usize> 
 }
 
 fn estimate_inserted_count_value(error: &mongodb::error::Error, total_docs: usize) -> u64 {
-    use mongodb::error::ErrorKind;
-
     if let ErrorKind::InsertMany(insert_many_error) = error.kind.as_ref()
         && let Some(write_errors) = &insert_many_error.write_errors
     {
@@ -559,35 +568,42 @@ fn estimate_inserted_count_value(error: &mongodb::error::Error, total_docs: usiz
 }
 
 fn is_transient_error(e: &mongodb::error::Error) -> bool {
-    use mongodb::error::ErrorKind;
-
     if e.contains_label(mongodb::error::RETRYABLE_WRITE_ERROR) {
         return true;
     }
 
-    match e.kind.as_ref() {
-        ErrorKind::Io(_) => true,
-        ErrorKind::ConnectionPoolCleared { .. } => true,
-        ErrorKind::ServerSelection { .. } => true,
-        ErrorKind::Authentication { .. } => false,
-        ErrorKind::BsonDeserialization(_) => false,
-        ErrorKind::BsonSerialization(_) => false,
-        ErrorKind::InsertMany(insert_many_error) => {
-            let has_non_retryable_write_error = insert_many_error
-                .write_errors
-                .as_ref()
-                .is_some_and(|wes| wes.iter().any(|we| matches!(we.code, 11000 | 13 | 121)));
-            !has_non_retryable_write_error
-        }
-        ErrorKind::Command(cmd_err) => !matches!(cmd_err.code, 11000 | 13 | 121),
-        _ => {
-            let msg = e.to_string().to_lowercase();
-            msg.contains("timeout")
-                || msg.contains("network")
-                || msg.contains("pool")
-                || msg.contains("server selection")
-        }
+    let kind = e.kind.as_ref();
+    if matches!(
+        kind,
+        ErrorKind::Io(_)
+            | ErrorKind::ConnectionPoolCleared { .. }
+            | ErrorKind::ServerSelection { .. }
+    ) {
+        return true;
     }
+    if matches!(
+        kind,
+        ErrorKind::Authentication { .. }
+            | ErrorKind::BsonDeserialization(_)
+            | ErrorKind::BsonSerialization(_)
+    ) {
+        return false;
+    }
+    if let ErrorKind::InsertMany(batch) = kind {
+        return !batch.write_errors.as_ref().is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|write| matches!(write.code, 11000 | 13 | 121))
+        });
+    }
+    if let ErrorKind::Command(command) = kind {
+        return !matches!(command.code, 11000 | 13 | 121);
+    }
+    let msg = e.to_string().to_lowercase();
+    msg.contains("timeout")
+        || msg.contains("network")
+        || msg.contains("pool")
+        || msg.contains("server selection")
 }
 
 fn redact_connection_uri(uri: &str) -> String {
@@ -746,7 +762,7 @@ mod tests {
 
         assert_eq!(
             build_bson_datetime_value(u64::MAX),
-            bson::DateTime::from_millis((u64::MAX / 1_000) as i64)
+            bson::DateTime::from_millis(i64::try_from(u64::MAX / 1_000).unwrap())
         );
     }
 
@@ -890,11 +906,11 @@ mod tests {
         );
     }
 
-    /// Test contract: messages_processed only counts successfully inserted messages.
+    /// Test contract: `messages_processed` only counts successfully inserted messages.
     ///
     /// Given: Multiple messages where some may fail
-    /// When: process_messages handles them
-    /// Then: messages_processed reflects only successful writes
+    /// When: `process_messages` handles them
+    /// Then: `messages_processed` reflects only successful writes
     #[test]
     fn given_new_sink_should_have_zero_messages_processed() {
         let sink = MongoDbSink::new(1, given_default_config());

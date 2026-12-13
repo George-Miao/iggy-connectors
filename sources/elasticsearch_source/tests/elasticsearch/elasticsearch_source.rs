@@ -89,11 +89,11 @@ async fn elasticsearch_source_produces_messages_to_iggy(
     );
 
     for (i, record) in received.iter().enumerate() {
-        let expected_id = (i + 1) as i64;
+        let expected_id = i64::try_from(i + 1).unwrap();
         let expected_name = format!("doc_{}", i + 1);
 
         assert_eq!(
-            record.get("id").and_then(|v| v.as_i64()),
+            record.get("id").and_then(serde_json::Value::as_i64),
             Some(expected_id),
             "ID mismatch at record {i}"
         );
@@ -259,13 +259,13 @@ async fn state_persists_across_connector_restart(
         .stop_dependents()
         .expect("Failed to stop connectors");
 
-    let second_batch_start_id = (TEST_MESSAGE_COUNT + 1) as i32;
+    let second_batch_start_id = i32::try_from(TEST_MESSAGE_COUNT + 1).unwrap();
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
             .insert_document(
-                second_batch_start_id + i as i32,
+                second_batch_start_id + i32::try_from(i).unwrap(),
                 &format!("doc_batch2_{i}"),
-                (TEST_MESSAGE_COUNT + i) as i32 * 10,
+                i32::try_from(TEST_MESSAGE_COUNT + i).unwrap() * 10,
             )
             .await
             .expect("Failed to insert document");
@@ -314,9 +314,12 @@ async fn state_persists_across_connector_restart(
     assert_eq!(received_after.len(), TEST_MESSAGE_COUNT);
 
     for record in &received_after {
-        let id = record.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let id = record
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
         assert!(
-            id > TEST_MESSAGE_COUNT as i64,
+            id > i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
             "After restart, got ID {id} from first batch"
         );
     }

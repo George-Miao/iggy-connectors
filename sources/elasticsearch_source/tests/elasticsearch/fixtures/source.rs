@@ -50,11 +50,6 @@ impl ElasticsearchOps for ElasticsearchSourceFixture {
 }
 
 impl ElasticsearchSourceFixture {
-    #[allow(dead_code)]
-    pub fn index_name(&self) -> &str {
-        &self.index
-    }
-
     pub async fn setup_index(&self) -> Result<(), TestBinaryError> {
         self.create_index(&self.index).await
     }
@@ -78,8 +73,12 @@ impl ElasticsearchSourceFixture {
 
     pub async fn insert_documents(&self, count: usize) -> Result<(), TestBinaryError> {
         for i in 1..=count {
-            self.insert_document(i as i32, &format!("doc_{i}"), (i * 10) as i32)
-                .await?;
+            self.insert_document(
+                i32::try_from(i).unwrap(),
+                &format!("doc_{i}"),
+                i32::try_from(i * 10).unwrap(),
+            )
+            .await?;
         }
         self.refresh_index().await?;
         Ok(())

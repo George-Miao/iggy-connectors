@@ -82,7 +82,7 @@ impl PostgresSource {
         Ok((
             decoder.messages,
             decoder.last_commit,
-            count >= batch_size as usize,
+            count >= batch_size.cast_unsigned() as usize,
         ))
     }
 }
@@ -154,7 +154,8 @@ impl Decoder<'_> {
                         }
                         None => table == relation.name(),
                     });
-                self.relations
+                let _: Option<_> = self
+                    .relations
                     .insert(relation.id(), included.then_some(relation));
             }
             Message::Insert(insert) => self.emit(
@@ -184,11 +185,11 @@ impl Decoder<'_> {
                 if matches!(ty.namespace(), "" | "pg_catalog")
                     && matches!(ty.name(), "json" | "jsonb")
                 {
-                    self.raw_json_types.insert(Oid(ty.id().get()));
+                    let _: bool = self.raw_json_types.insert(Oid(ty.id().get()));
                 }
             }
             Message::Origin(_) => {}
-            _ => {
+            Message::Begin(_) | Message::Logical(_) | _ => {
                 return Err(Error::InvalidRecordValue(
                     "Unexpected pgoutput protocol v1 message".into(),
                 ));
@@ -295,7 +296,7 @@ impl Serialize for Row<'_> {
             }
             let name = column.name();
             match field {
-                Value::UnchangedToast => continue,
+                Value::UnchangedToast => {}
                 Value::Null => fields.serialize_entry(name, &())?,
                 Value::Text(bytes) => {
                     let text = std::str::from_utf8(bytes).map_err(S::Error::custom)?;
@@ -329,7 +330,7 @@ impl Serialize for Row<'_> {
                         _ => fields.serialize_entry(name, text)?,
                     }
                 }
-                _ => {
+                Value::Binary(_) | _ => {
                     return Err(S::Error::custom(
                         "Unexpected binary pgoutput column in text mode",
                     ));

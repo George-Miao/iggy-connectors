@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Loads JSON or CSV batches into Apache Doris with deterministic labels.
+
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
@@ -93,19 +95,17 @@ const CSV_LINE_DELIMITER_HEADER: &str = "\\x02";
 const CSV_ENCLOSE_HEADER: &str = "\"";
 const CSV_ESCAPE_HEADER: &str = "\\";
 
-/// Stream Load output serialization. `Json` (default) is name-mapped and handles
-/// embedded separators/quotes/newlines natively; `Csv` is opt-in for throughput
-/// and is positional, so it requires the `columns` config to pin column order.
+/// JSON maps by name. CSV requires a configured column order.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Format {
+enum Format {
     #[default]
     Json,
     Csv,
 }
 
 #[derive(Debug)]
-pub struct DorisSink {
+struct DorisSink {
     id: u32,
     config: DorisSinkConfig,
     // Precomputed in `new()` and marked sensitive so reqwest keeps it out of any
@@ -143,7 +143,7 @@ struct Connected {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DorisSinkConfig {
+struct DorisSinkConfig {
     pub fe_url: String,
     pub database: String,
     pub table: String,
@@ -215,24 +215,52 @@ struct StreamLoadResponse {
 }
 
 impl DorisSink {
-    pub fn new(id: u32, config: DorisSinkConfig) -> Self {
+    fn new(id: u32, config: DorisSinkConfig) -> Self {
         let credential = Zeroizing::new(format!(
             "{}:{}",
             config.username,
             config.password.expose_secret()
         ));
         let encoded = Zeroizing::new(general_purpose::STANDARD.encode(credential.as_bytes()));
-        // `Basic <base64>` is always visible ASCII, so this conversion cannot fail.
         let auth_value = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+        #[expect(
+            clippy::expect_used,
+            reason = "The Basic scheme and base64 alphabet contain only visible ASCII"
+        )]
         let mut auth_header = header::HeaderValue::from_str(&auth_value)
             .expect("Basic auth header is always valid ASCII");
         auth_header.set_sensitive(true);
 
-        DorisSink {
+        Self {
             id,
             config,
             auth_header,
             connected: None,
+        }
+    }
+
+    fn warn_if_insecure(&self, base_url: &reqwest::Url) {
+        // Warn when credentials would travel in cleartext. The FE -> BE 307 hop
+        // itself is guarded by `validate_redirect` (scheme downgrade + host
+        // allowlist); this covers the case where the FE itself is plain http.
+        if base_url.scheme().eq_ignore_ascii_case("http") {
+            let host = base_url.host_str().unwrap_or("");
+            // `host_str()` brackets IPv6 literals (`[::1]`); strip them and parse
+            // as `IpAddr` to catch `127.0.0.1`, `::1`, and any loopback spelling.
+            let is_loopback = host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback {
+                warn!(
+                    "Doris sink ID {} is configured with http:// to non-loopback host '{}'; \
+                     credentials and message data will be transmitted in cleartext. \
+                     Use https:// in production.",
+                    self.id, host
+                );
+            }
         }
     }
 
@@ -252,6 +280,50 @@ impl DorisSink {
             .map_err(|e| Error::InitError(format!("Failed to build Doris HTTP client: {e}")))
     }
 
+    fn stream_load_request(
+        &self,
+        connected: &Connected,
+        url: reqwest::Url,
+        label: &str,
+        body: Bytes,
+    ) -> reqwest::RequestBuilder {
+        let mut request = connected
+            .client
+            .request(Method::PUT, url)
+            .header(header::AUTHORIZATION, self.auth_header.clone())
+            .header(header::EXPECT, "100-continue")
+            .header("label", label)
+            .body(body);
+
+        // Format-specific Stream Load headers. JSON is name-mapped and uses
+        // `strip_outer_array` (the body is a JSON array); CSV is positional
+        // with control-char framing + enclose/escape (no strip_outer_array).
+        request = match connected.format {
+            Format::Json => request
+                .header("format", "json")
+                .header("strip_outer_array", "true"),
+            Format::Csv => request
+                .header("format", "csv")
+                .header("column_separator", CSV_COLUMN_SEPARATOR_HEADER)
+                .header("line_delimiter", CSV_LINE_DELIMITER_HEADER)
+                .header("enclose", CSV_ENCLOSE_HEADER)
+                .header("escape", CSV_ESCAPE_HEADER),
+        };
+
+        // Headers were validated and built once in `open()`.
+        if let Some(value) = &connected.max_filter_ratio_header {
+            request = request.header("max_filter_ratio", value.clone());
+        }
+        if let Some(value) = &connected.columns_header {
+            request = request.header("columns", value.clone());
+        }
+        if let Some(value) = &connected.where_header {
+            request = request.header("where", value.clone());
+        }
+
+        request
+    }
+
     async fn send_stream_load(
         &self,
         connected: &Connected,
@@ -264,40 +336,7 @@ impl DorisSink {
         let mut redirects = 0u8;
 
         loop {
-            let mut request = connected
-                .client
-                .request(Method::PUT, url.clone())
-                .header(header::AUTHORIZATION, self.auth_header.clone())
-                .header(header::EXPECT, "100-continue")
-                .header("label", label)
-                .body(body.clone());
-
-            // Format-specific Stream Load headers. JSON is name-mapped and uses
-            // `strip_outer_array` (the body is a JSON array); CSV is positional
-            // with control-char framing + enclose/escape (no strip_outer_array).
-            request = match connected.format {
-                Format::Json => request
-                    .header("format", "json")
-                    .header("strip_outer_array", "true"),
-                Format::Csv => request
-                    .header("format", "csv")
-                    .header("column_separator", CSV_COLUMN_SEPARATOR_HEADER)
-                    .header("line_delimiter", CSV_LINE_DELIMITER_HEADER)
-                    .header("enclose", CSV_ENCLOSE_HEADER)
-                    .header("escape", CSV_ESCAPE_HEADER),
-            };
-
-            // Headers were validated and built once in `open()`.
-            if let Some(value) = &connected.max_filter_ratio_header {
-                request = request.header("max_filter_ratio", value.clone());
-            }
-            if let Some(value) = &connected.columns_header {
-                request = request.header("columns", value.clone());
-            }
-            if let Some(value) = &connected.where_header {
-                request = request.header("where", value.clone());
-            }
-
+            let request = self.stream_load_request(connected, url.clone(), label, body.clone());
             let response = request.send().await.map_err(|e| {
                 warn!("Doris sink ID {} HTTP request failed: {e}", self.id);
                 Error::HttpRequestFailed(e.to_string())
@@ -405,7 +444,7 @@ impl DorisSink {
     /// Load one batch with bounded in-request retry. `send_stream_load` performs
     /// a single full FE -> BE attempt; this wraps it (plus status
     /// classification) so a *transient* failure re-PUTs under the same `label`.
-    /// The runtime commits the consumer offset before consume() runs, so this is
+    /// The runtime commits the consumer offset before `consume()` runs, so this is
     /// the connector's only redelivery path on a transient outage; the shared
     /// label lets Doris dedupe a prior attempt that actually landed (e.g. a 2xx
     /// with a missing or unreadable body). A `PermanentHttpError` returns
@@ -491,8 +530,7 @@ impl Connected {
                 target.host_str().unwrap_or(""),
                 target
                     .port_or_known_default()
-                    .map(|p| p.to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|p| p.to_string()),
             )));
         }
 
@@ -559,16 +597,25 @@ fn split_host_port(entry: &str) -> (&str, Option<u16>) {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "All callers supply a valid duration literal as the default"
+)]
+fn default_duration(default: &str) -> Duration {
+    *HumanDuration::from_str(default).expect("default duration must be valid")
+}
+
 /// Parse a human-readable duration (e.g. "30s"), falling back to `default` with
 /// a warning when malformed. Zero is valid for retry backoff configuration.
 fn parse_duration(input: Option<&str>, default: &str) -> Duration {
     let raw = input.unwrap_or(default);
-    HumanDuration::from_str(raw)
-        .map(|d| *d)
-        .unwrap_or_else(|e| {
+    HumanDuration::from_str(raw).map_or_else(
+        |e| {
             warn!("Invalid duration '{raw}': {e}, using default '{default}'");
-            *HumanDuration::from_str(default).expect("default duration must be valid")
-        })
+            default_duration(default)
+        },
+        |d| *d,
+    )
 }
 
 /// Parse a reqwest request timeout. Unlike retry delays, a zero request timeout
@@ -581,7 +628,7 @@ fn parse_request_duration(input: Option<&str>, default: &str) -> Duration {
             "Duration '{raw}' is zero, which would time out every request immediately; \
              using default '{default}'"
         );
-        return *HumanDuration::from_str(default).expect("default duration must be valid");
+        return default_duration(default);
     }
     parsed
 }
@@ -624,7 +671,7 @@ fn effective_max_retries(configured: Option<u32>) -> u32 {
     configured.unwrap_or(DEFAULT_MAX_RETRIES).max(1)
 }
 
-fn should_warn_for_retry_count(max_retries: u32) -> bool {
+const fn should_warn_for_retry_count(max_retries: u32) -> bool {
     max_retries > MAX_RETRIES_WARNING_THRESHOLD
 }
 
@@ -708,22 +755,25 @@ fn encode_csv_field(value: &OwnedValue, out: &mut Vec<u8>) {
         OwnedValue::Static(StaticNode::Bool(flag)) => {
             out.extend_from_slice(if *flag { b"true" } else { b"false" });
         }
+        // Writing numbers to a Vec cannot return an I/O error.
         OwnedValue::Static(StaticNode::I64(number)) => {
-            let _ = write!(out, "{number}");
+            let _: Option<()> = write!(out, "{number}").ok();
         }
         OwnedValue::Static(StaticNode::U64(number)) => {
-            let _ = write!(out, "{number}");
+            let _: Option<()> = write!(out, "{number}").ok();
         }
         OwnedValue::Static(StaticNode::F64(number)) => {
-            let _ = write!(out, "{number}");
+            let _: Option<()> = write!(out, "{number}").ok();
         }
         OwnedValue::String(text) => encode_csv_enclosed(text.as_bytes(), out),
         // Nested array/object: stringify to compact JSON and enclose as text. The
         // target Doris column must accept it (STRING/JSON/VARIANT).
-        nested => match simd_json::to_string(nested) {
-            Ok(json) => encode_csv_enclosed(json.as_bytes(), out),
-            Err(_) => out.extend_from_slice(CSV_NULL_MARKER),
-        },
+        nested @ (OwnedValue::Object(_) | OwnedValue::Array(_)) => {
+            match simd_json::to_string(nested) {
+                Ok(json) => encode_csv_enclosed(json.as_bytes(), out),
+                Err(_) => out.extend_from_slice(CSV_NULL_MARKER),
+            }
+        }
     }
 }
 
@@ -780,8 +830,9 @@ fn sanitize_segment(value: &str, max_len: usize) -> String {
 fn identity_hash(prefix: &str, table: &str, stream: &str, topic: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     for part in [prefix, table, stream, topic] {
-        hasher.update(&(part.len() as u64).to_le_bytes());
-        hasher.update(part.as_bytes());
+        let _: &mut _ = hasher
+            .update(&(part.len() as u64).to_le_bytes())
+            .update(part.as_bytes());
     }
     let hash = hasher.finalize().to_hex();
     hash.as_str()[..LABEL_HASH_HEX_LEN].to_string()
@@ -799,6 +850,7 @@ fn identity_hash(prefix: &str, table: &str, stream: &str, topic: &str) -> String
 /// `#[doc(hidden)]`: `pub` only so the integration test harness can reproduce
 /// labels; not part of the connector's supported API.
 #[doc(hidden)]
+#[must_use]
 pub fn build_label(
     prefix: &str,
     table: &str,
@@ -883,7 +935,7 @@ fn validate_identifier(name: &str, field: &str, id: u32) -> Result<(), Error> {
 /// or `CANCELLED`. `PermanentHttpError` (4xx, "Fail", schema/redirect problems,
 /// non-empty unparsable body) is never retried — re-PUTing bad data just hammers
 /// the FE.
-fn is_transient_error(error: &Error) -> bool {
+const fn is_transient_error(error: &Error) -> bool {
     matches!(
         error,
         Error::CannotStoreData(_) | Error::HttpRequestFailed(_)
@@ -963,28 +1015,7 @@ impl Sink for DorisSink {
             );
         }
 
-        // Warn when credentials would travel in cleartext. The FE -> BE 307 hop
-        // itself is guarded by `validate_redirect` (scheme downgrade + host
-        // allowlist); this covers the case where the FE itself is plain http.
-        if base_url.scheme().eq_ignore_ascii_case("http") {
-            let host = base_url.host_str().unwrap_or("");
-            // `host_str()` brackets IPv6 literals (`[::1]`); strip them and parse
-            // as `IpAddr` to catch `127.0.0.1`, `::1`, and any loopback spelling.
-            let is_loopback = host == "localhost"
-                || host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            if !is_loopback {
-                warn!(
-                    "Doris sink ID {} is configured with http:// to non-loopback host '{}'; \
-                     credentials and message data will be transmitted in cleartext. \
-                     Use https:// in production.",
-                    self.id, host
-                );
-            }
-        }
+        self.warn_if_insecure(&base_url);
 
         // Validate + precompute the optional Stream Load headers once. A bad byte
         // in `columns`/`where` fails here at startup, not silently per batch.
@@ -1051,8 +1082,7 @@ impl Sink for DorisSink {
                     .config
                     .columns
                     .as_deref()
-                    .map(csv_column_names)
-                    .unwrap_or_default();
+                    .map_or_default(csv_column_names);
                 if columns.is_empty() {
                     return Err(Error::InvalidConfigValue(format!(
                         "Doris sink ID {}: format=\"csv\" requires a non-empty `columns` listing \
@@ -1156,7 +1186,7 @@ impl Sink for DorisSink {
                             "Doris sink ID {} failed to serialize batch: {error}",
                             self.id
                         );
-                        first_error.get_or_insert(error);
+                        let _: &mut _ = first_error.get_or_insert(error);
                         continue;
                     }
                 };
@@ -1200,7 +1230,7 @@ impl Sink for DorisSink {
                         "Doris sink ID {} batch failed (label={label}): {error}",
                         self.id
                     );
-                    first_error.get_or_insert(error);
+                    let _: &mut _ = first_error.get_or_insert(error);
                 }
             }
         }
@@ -1788,7 +1818,7 @@ mod tests {
 
     fn text_msg(offset: u64) -> ConsumedMessage {
         ConsumedMessage {
-            id: offset as u128,
+            id: u128::from(offset),
             offset,
             checksum: 0,
             timestamp: 0,
@@ -1802,7 +1832,7 @@ mod tests {
         let mut bytes = br#"{"k":1}"#.to_vec();
         let value = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
         ConsumedMessage {
-            id: offset as u128,
+            id: u128::from(offset),
             offset,
             checksum: 0,
             timestamp: 0,
@@ -1929,8 +1959,8 @@ mod tests {
     }
 
     /// A redirect loop must surface as a *permanent* error: retrying just
-    /// re-walks the loop. (Regression guard for the HttpRequestFailed ->
-    /// PermanentHttpError reclassification.)
+    /// re-walks the loop. (Regression guard for the `HttpRequestFailed` ->
+    /// `PermanentHttpError` reclassification.)
     #[tokio::test]
     async fn redirect_loop_is_permanent_error() {
         use wiremock::matchers::{method, path};
@@ -2361,8 +2391,8 @@ mod tests {
             ["id", "name"]
         );
         assert_eq!(csv_column_names(" a ,b, c "), ["a", "b", "c"]);
-        assert!(csv_column_names("").is_empty());
-        assert!(csv_column_names("calc = x").is_empty());
+        assert_eq!(csv_column_names(""), Vec::<String>::new());
+        assert_eq!(csv_column_names("calc = x"), Vec::<String>::new());
     }
 
     fn proto_message(text: &str) -> ConsumedMessage {

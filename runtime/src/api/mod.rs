@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::context::RuntimeContext;
-use crate::stats;
+use crate::{RuntimeError, stats};
 use auth::resolve_api_key;
 use axum::{Json, Router, extract::State, middleware, routing::get};
 use axum_server::tls_rustls::RustlsConfig;
@@ -25,7 +25,6 @@ use iggy_connector_sdk::api::ConnectorRuntimeStats;
 use secrecy::ExposeSecret;
 use std::{
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
     sync::Arc,
 };
 use tokio::{net::lookup_host, spawn};
@@ -47,10 +46,10 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const EXPOSURE_DOC: &str =
     "https://github.com/apache/iggy-connectors/blob/master/runtime/README.md";
 
-pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) {
+pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) -> Result<(), RuntimeError> {
     if !config.enabled {
         info!("{NAME} HTTP API is disabled");
-        return;
+        return Ok(());
     }
 
     warn_on_weak_containment(config).await;
@@ -79,18 +78,20 @@ pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) {
     ));
 
     if config.cors.enabled {
-        app = app.layer(configure_cors(&config.cors));
+        app = app.layer(configure_cors(&config.cors)?);
     }
 
+    let listener_error = |source| RuntimeError::HttpListener {
+        address: config.address.clone(),
+        source,
+    };
     if !config.tls.enabled {
         let listener = tokio::net::TcpListener::bind(&config.address)
             .await
-            .unwrap_or_else(|_| panic!("Failed to bind to HTTP address {}", config.address));
-        let address = listener
-            .local_addr()
-            .expect("Failed to get local address for HTTP server");
+            .map_err(listener_error)?;
+        let address = listener.local_addr().map_err(listener_error)?;
         info!("Started {NAME} HTTP API on: {address}");
-        spawn(async move {
+        drop(spawn(async move {
             if let Err(error) = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -99,40 +100,33 @@ pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) {
             {
                 error!("Failed to start {NAME} HTTP API, error: {error}");
             }
-        });
-        return;
+        }));
+        return Ok(());
     }
 
-    let tls_config = RustlsConfig::from_pem_file(
-        PathBuf::from(&config.tls.cert_file),
-        PathBuf::from(&config.tls.key_file),
-    )
-    .await
-    .expect("Failed to load TLS certificate or key file");
+    let tls_config = RustlsConfig::from_pem_file(&config.tls.cert_file, &config.tls.key_file)
+        .await
+        .map_err(|source| RuntimeError::HttpTls {
+            cert_file: config.tls.cert_file.clone(),
+            key_file: config.tls.key_file.clone(),
+            source,
+        })?;
 
-    let listener =
-        std::net::TcpListener::bind(&config.address).expect("Failed to bind TCP listener");
-    let address = listener
-        .local_addr()
-        .expect("Failed to get local address for HTTPS / TLS server");
+    let listener = std::net::TcpListener::bind(&config.address).map_err(listener_error)?;
+    let address = listener.local_addr().map_err(listener_error)?;
+    let server = axum_server::from_tcp_rustls(listener, tls_config).map_err(listener_error)?;
 
     info!("Started {NAME} on: {address}");
 
-    spawn(async move {
-        let server = axum_server::from_tcp_rustls(listener, tls_config);
-        if let Err(error) = server {
-            error!("Failed to start HTTP server, error: {error}");
-            return;
-        }
-
-        let server = server.unwrap();
+    drop(spawn(async move {
         if let Err(error) = server
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
         {
             error!("Failed to start {NAME} HTTP API, error: {error}");
         }
-    });
+    }));
+    Ok(())
 }
 
 /// Warns once for each configuration change that leaves this API without a
@@ -201,14 +195,14 @@ async fn resolves_beyond_loopback(address: &str) -> bool {
     // Empty is reported as exposed rather than confined: `all` over nothing is
     // vacuously true, which would quietly invert the policy above.
     addresses.is_empty()
-        || !addresses.iter().all(|address| match address.ip() {
+        || !addresses.iter().all(|socket| match socket.ip() {
             // `Ipv6Addr::is_loopback` matches only `::1`, so an IPv4-mapped
             // `::ffff:127.0.0.1` binds to 127.0.0.1 and would still read as
             // exposed.
             IpAddr::V6(v6) => v6
                 .to_ipv4_mapped()
-                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
-            ip => ip.is_loopback(),
+                .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+            IpAddr::V4(ip) => ip.is_loopback(),
         })
 }
 
@@ -221,6 +215,10 @@ async fn get_stats(State(context): State<Arc<RuntimeContext>>) -> Json<Connector
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::configs::connectors::create_connectors_config_provider;
@@ -421,12 +419,9 @@ mod tests {
         let (_capture, captured) = capture_events();
         let config = config(UNASSIGNABLE_ROUTABLE_ADDRESS, "");
 
-        // `init` panics when the bind fails, which is what makes this the
-        // ordering test: the warning has to already be out by then, or an
-        // operator whose bind fails never learns the API was unauthenticated.
-        let bind_failed = tokio::spawn(async move { init(&config, context).await })
-            .await
-            .is_err();
+        // An operator must see the exposure warning even if binding fails.
+        let bind_failed = matches!(init(&config, context).await,
+            Err(RuntimeError::HttpListener { address, .. }) if address == config.address);
 
         if bind_is_refused {
             assert!(
@@ -474,7 +469,9 @@ mod tests {
         let (context, _directory) = context("").await;
         let (_capture, captured) = capture_events();
 
-        init(&config(EPHEMERAL_LOOPBACK_ADDRESS, ""), context).await;
+        init(&config(EPHEMERAL_LOOPBACK_ADDRESS, ""), context)
+            .await
+            .expect("start test API");
 
         // Positive control first: without it the assertion below passes for any
         // reason `init` returns early, including `enabled` ever defaulting to
@@ -501,7 +498,7 @@ mod tests {
         config.cors.enabled = true;
         config.cors.allowed_origins = vec!["*".to_owned()];
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         assert!(started_serving(&captured));
         assert!(
@@ -528,7 +525,7 @@ mod tests {
         config.cors.enabled = true;
         config.cors.allowed_origins = vec!["https://console.example".to_owned()];
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         assert!(
             started_serving(&captured),
@@ -550,7 +547,7 @@ mod tests {
         config.cors.enabled = true;
         config.cors.allowed_origins = vec!["null".to_owned()];
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         assert!(started_serving(&captured));
         assert!(
@@ -576,9 +573,8 @@ mod tests {
         let (_capture, captured) = capture_events();
         let config = config(UNASSIGNABLE_ROUTABLE_ADDRESS, "configured");
 
-        let bind_failed = tokio::spawn(async move { init(&config, context).await })
-            .await
-            .is_err();
+        let bind_failed = matches!(init(&config, context).await,
+            Err(RuntimeError::HttpListener { address, .. }) if address == config.address);
 
         if bind_is_refused {
             assert!(
@@ -615,7 +611,7 @@ mod tests {
         config.cors.enabled = true;
         config.cors.allowed_origins = vec!["*".to_owned()];
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         assert!(started_serving(&captured));
         assert!(
@@ -635,7 +631,7 @@ mod tests {
         let mut config = config(EPHEMERAL_LOOPBACK_ADDRESS, "");
         config.cors.allowed_origins = vec!["*".to_owned()];
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         assert!(started_serving(&captured));
         assert!(
@@ -653,12 +649,11 @@ mod tests {
         let mut config = config(UNASSIGNABLE_ROUTABLE_ADDRESS, "configured");
         config.tls.enabled = true;
 
-        // The TLS branch loads a certificate this config does not name, so
-        // `init` panics there. That is after the warning block, which is what
-        // makes the panic the positive control.
-        let reached_the_certificate = tokio::spawn(async move { init(&config, context).await })
-            .await
-            .is_err();
+        // The missing certificate proves startup reached the TLS branch after checking warnings.
+        let reached_the_certificate = matches!(
+            init(&config, context).await,
+            Err(RuntimeError::HttpTls { .. })
+        );
 
         assert!(
             reached_the_certificate,
@@ -680,7 +675,7 @@ mod tests {
         config.enabled = false;
         config.cors.enabled = true;
 
-        init(&config, context).await;
+        init(&config, context).await.expect("start test API");
 
         // Positive control: without it this passes for any reason `init` returns
         // early, including one that never reaches the guard at all.

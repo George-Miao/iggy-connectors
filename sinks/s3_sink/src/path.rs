@@ -19,14 +19,14 @@ use crate::{Compression, OutputFormat};
 use chrono::{DateTime, Utc};
 use iggy_connector_sdk::Error;
 
-pub(crate) struct PathContext<'a> {
+pub struct PathContext<'a> {
     pub stream: &'a str,
     pub topic: &'a str,
     pub partition_id: u32,
     pub first_timestamp_micros: u64,
 }
 
-pub(crate) fn render_s3_key(
+pub fn render_s3_key(
     prefix: Option<&str>,
     template: &str,
     ctx: &PathContext<'_>,
@@ -48,21 +48,19 @@ pub(crate) fn render_s3_key(
         compression.file_suffix()
     );
 
-    let key = match prefix {
-        Some(p) => {
-            let p = p.trim_matches('/');
-            if p.is_empty() {
-                format!("{rendered}/{filename}")
-            } else {
-                format!("{p}/{rendered}/{filename}")
-            }
-        }
-        None => format!("{rendered}/{filename}"),
+    let prefix = prefix.unwrap_or_default().trim_matches('/');
+    let key = if prefix.is_empty() {
+        format!("{rendered}/{filename}")
+    } else {
+        format!("{prefix}/{rendered}/{filename}")
     };
-
     Ok(key)
 }
 
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "The placeholders come from the configured S3 path template"
+)]
 fn render_template(template: &str, ctx: &PathContext<'_>) -> Result<String, Error> {
     let dt = timestamp_to_datetime(ctx.first_timestamp_micros)?;
     let date = dt.format("%Y-%m-%d").to_string();
@@ -92,14 +90,15 @@ fn sanitize_key_segment(s: &str) -> String {
         .collect()
 }
 
-fn timestamp_to_datetime(micros: u64) -> Result<DateTime<Utc>, Error> {
-    let secs = (micros / 1_000_000) as i64;
-    let nanos = ((micros % 1_000_000) * 1_000) as u32;
-    DateTime::<Utc>::from_timestamp(secs, nanos).ok_or_else(|| {
-        Error::CannotStoreData(format!(
-            "Invalid message timestamp: {micros} micros is out of range"
-        ))
-    })
+pub fn timestamp_to_datetime(micros: u64) -> Result<DateTime<Utc>, Error> {
+    i64::try_from(micros)
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_micros)
+        .ok_or_else(|| {
+            Error::CannotStoreData(format!(
+                "Invalid message timestamp: {micros} micros is out of range"
+            ))
+        })
 }
 
 #[cfg(test)]

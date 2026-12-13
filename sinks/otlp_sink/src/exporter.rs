@@ -37,14 +37,14 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
-pub(crate) enum ExportError {
+pub enum ExportError {
     Transient(String),
     Permanent(String),
 }
 
 impl ExportError {
     /// Whether another attempt can succeed.
-    pub fn is_retryable(&self) -> bool {
+    pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::Transient(_))
     }
 
@@ -91,14 +91,14 @@ impl fmt::Display for ExportError {
 impl From<ExportError> for Error {
     fn from(error: ExportError) -> Self {
         match error {
-            ExportError::Permanent(message) => Error::PermanentHttpError(message),
-            ExportError::Transient(message) => Error::CannotStoreData(message),
+            ExportError::Permanent(message) => Self::PermanentHttpError(message),
+            ExportError::Transient(message) => Self::CannotStoreData(message),
         }
     }
 }
 
 /// Settings resolved once at `open()`. No `Debug`: the header values are exposed secrets.
-pub(crate) struct ExporterSettings<'a> {
+pub struct ExporterSettings<'a> {
     pub endpoint: &'a Url,
     /// The OTLP/HTTP path of the signal, appended to the endpoint's own path.
     pub path: &'static str,
@@ -108,7 +108,7 @@ pub(crate) struct ExporterSettings<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct HttpExporter {
+pub struct HttpExporter {
     client: reqwest::Client,
     url: Url,
     gzip: bool,
@@ -123,14 +123,14 @@ impl HttpExporter {
             let mut value = HeaderValue::from_str(value)
                 .map_err(|_| Error::InvalidConfigValue(format!("value of header '{key}'")))?;
             value.set_sensitive(true);
-            headers.insert(name, value);
+            let _: Option<_> = headers.insert(name, value);
         }
-        headers.insert(
+        let _: Option<_> = headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
         );
         if settings.gzip {
-            headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            let _: Option<_> = headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         }
 
         let client = reqwest::Client::builder()
@@ -179,8 +179,8 @@ impl HttpExporter {
             .headers()
             .get(CONTENT_TYPE)
             .is_some_and(is_protobuf);
-        let body = success_body(response).await?;
-        decode_http_response(protobuf, &body)
+        let response_body = success_body(response).await?;
+        decode_http_response(protobuf, &response_body)
     }
 }
 
@@ -411,7 +411,7 @@ mod tests {
         let compressed = gzip(b"otlp payload").expect("gzip succeeds");
 
         let mut decoded = String::new();
-        flate2::read::GzDecoder::new(compressed.as_slice())
+        let _: usize = flate2::read::GzDecoder::new(compressed.as_slice())
             .read_to_string(&mut decoded)
             .expect("valid gzip");
         assert_eq!(decoded, "otlp payload");

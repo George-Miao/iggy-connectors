@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Stages Parquet batches in S3 and loads them into Redshift.
+
 mod config;
 
 use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Duration};
@@ -48,9 +50,10 @@ const DEFAULT_RETRY_DELAY: &str = "1s";
 const DEFAULT_MAX_CONNECTIONS: u32 = 5;
 const DEFAULT_ARCHIVE_PREFIX: &str = "archive/messages";
 
+/// Copies staged rows into the target table and filters duplicate IDs.
 #[derive(Debug)]
 pub struct RedshiftSink {
-    pub id: u32,
+    id: u32,
     config: RedshiftSinkConfig,
     pool: Option<Pool<Postgres>>,
     schema: Option<String>,
@@ -132,6 +135,8 @@ impl Sink for RedshiftSink {
 }
 
 impl RedshiftSink {
+    /// Creates a disconnected sink with the configured staging and retry options.
+    #[must_use]
     pub fn new(id: u32, config: RedshiftSinkConfig) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
 
@@ -163,10 +168,11 @@ impl RedshiftSink {
             .await
             .map_err(|e| Error::InitError(format!("Failed to connect to Redshift: {e}")))?;
 
-        sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {
-            tracing::error!("Tracing failed: {:#?}", e);
-            Error::InitError(format!("Warehouse connectivity test failed: {e}"))
-        })?;
+        let _: sqlx::postgres::PgQueryResult =
+            sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {
+                tracing::error!("Tracing failed: {:#?}", e);
+                Error::InitError(format!("Warehouse connectivity test failed: {e}"))
+            })?;
 
         self.pool = Some(pool);
         tracing::debug!("Redshift connection pool established");
@@ -177,11 +183,11 @@ impl RedshiftSink {
             self.config
                 .aws_access_key_id
                 .as_ref()
-                .map(|v| v.expose_secret()),
+                .map(secrecy::ExposeSecret::expose_secret),
             self.config
                 .aws_secret_access_key
                 .as_ref()
-                .map(|v| v.expose_secret()),
+                .map(secrecy::ExposeSecret::expose_secret),
             None,
             None,
             None,
@@ -208,15 +214,14 @@ impl RedshiftSink {
     }
 
     fn build_region(&self) -> Result<Region, Error> {
-        if let Some(endpoint) = &self.config.s3_endpoint {
-            tracing::debug!(endpoint = %endpoint, "using custom S3 endpoint");
-            Ok(Region::Custom {
-                region: self.config.aws_region.clone(),
-                endpoint: endpoint.clone(),
-            })
-        } else {
-            Region::from_str(&self.config.aws_region).map_err(|_| Error::InvalidConfig)
-        }
+        let Some(endpoint) = &self.config.s3_endpoint else {
+            return Region::from_str(&self.config.aws_region).map_err(|_| Error::InvalidConfig);
+        };
+        tracing::debug!(endpoint = %endpoint, "using custom S3 endpoint");
+        Ok(Region::Custom {
+            region: self.config.aws_region.clone(),
+            endpoint: endpoint.clone(),
+        })
     }
 
     async fn ensure_tables_exist(&self) -> Result<(), Error> {
@@ -227,13 +232,13 @@ impl RedshiftSink {
 
         let payload_type = self.payload_format().sql_type();
 
-        let target_query = self.build_create_table_sql(&target_table)?;
+        let target_query = self.build_create_table_sql(&target_table);
 
-        let staging_query = self.build_create_table_sql(&staging_table)?;
+        let staging_query = self.build_create_table_sql(&staging_table);
 
         tracing::debug!("ensuring staging and target tables exist");
 
-        sqlx::query(AssertSqlSafe(staging_query))
+        let _: sqlx::postgres::PgQueryResult = sqlx::query(AssertSqlSafe(staging_query))
             .execute(pool)
             .await
             .map_err(|e| {
@@ -243,7 +248,7 @@ impl RedshiftSink {
 
         tracing::debug!("Staging table created");
 
-        sqlx::query(AssertSqlSafe(target_query))
+        let _: sqlx::postgres::PgQueryResult = sqlx::query(AssertSqlSafe(target_query))
             .execute(pool)
             .await
             .map_err(|e| {
@@ -274,22 +279,22 @@ impl RedshiftSink {
         let pool = self.get_pool()?;
 
         let mut expected_cols: BTreeMap<&str, &str> = BTreeMap::new();
-        expected_cols.insert("id", "VARCHAR");
+        let _: Option<_> = expected_cols.insert("id", "VARCHAR");
         if include_metadata {
-            expected_cols.insert("iggy_offset", "VARCHAR");
-            expected_cols.insert("iggy_timestamp", "VARCHAR");
-            expected_cols.insert("iggy_stream", "VARCHAR");
-            expected_cols.insert("iggy_topic", "VARCHAR");
-            expected_cols.insert("iggy_partition_id", "BIGINT");
+            let _: Option<_> = expected_cols.insert("iggy_offset", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_timestamp", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_stream", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_topic", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_partition_id", "BIGINT");
         }
         if include_checksum {
-            expected_cols.insert("iggy_checksum", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_checksum", "VARCHAR");
         }
         if include_origin_timestamp {
-            expected_cols.insert("iggy_origin_timestamp", "VARCHAR");
+            let _: Option<_> = expected_cols.insert("iggy_origin_timestamp", "VARCHAR");
         }
-        expected_cols.insert("payload", Self::normalize_type(payload_type));
-        expected_cols.insert("created_at", "VARCHAR");
+        let _: Option<_> = expected_cols.insert("payload", Self::normalize_type(payload_type));
+        let _: Option<_> = expected_cols.insert("created_at", "VARCHAR");
 
         let schema = self.resolved_schema()?;
         let target_catalog_name =
@@ -478,7 +483,7 @@ impl RedshiftSink {
                             tracing::warn!(error = %e, "failed to archive parquet file: {}", s3_path);
                         }
 
-                        self.state.lock().await.batches_loaded += 1
+                        self.state.lock().await.batches_loaded += 1;
                     } else {
                         tracing::info!("Zero messages found for processing");
                     }
@@ -570,11 +575,11 @@ impl RedshiftSink {
         if let Err(e) = self.copy_parquet(&s3_path, &cols).await {
             let key = s3_path
                 .strip_prefix(&format!("s3://{}/", self.config.s3_bucket))
-                .ok_or(Error::InvalidConfigValue("Missing Cleanup S3 path".into()))?;
+                .ok_or_else(|| Error::InvalidConfigValue("Missing Cleanup S3 path".into()))?;
 
             self.delete_object(key).await?;
 
-            Err(e)?
+            Err(e)?;
         }
 
         tracing::info!("Redshift staging COPY completed");
@@ -623,7 +628,7 @@ impl RedshiftSink {
         let retry_delay = self.get_retry_delay();
         let target_table = self.qualified_table(&self.config.target_table)?;
         let staging_table = self.qualified_table(&staging_table_name(&self.config.target_table))?;
-        let sql = self.build_insert_sql(cols, &staging_table, &target_table);
+        let sql = Self::build_insert_sql(cols, &staging_table, &target_table);
 
         let pool = self.get_pool()?;
 
@@ -652,7 +657,7 @@ impl RedshiftSink {
         let max_retries = self.get_max_retries();
         let retry_delay = self.get_retry_delay();
         let staging_table = self.qualified_table(&staging_table_name(&self.config.target_table))?;
-        let sql = self.build_truncate_sql(&staging_table);
+        let sql = Self::build_truncate_sql(&staging_table);
         let pool = self.get_pool()?;
 
         tracing::debug!(table = %self.config.target_table, "issuing Redshift TRUNCATE");
@@ -676,7 +681,7 @@ impl RedshiftSink {
         Ok(())
     }
 
-    fn build_create_table_sql(&self, table_name: &str) -> Result<String, Error> {
+    fn build_create_table_sql(&self, table_name: &str) -> String {
         let include_metadata = self.config.include_metadata.unwrap_or(true);
         let include_checksum = self.config.include_checksum.unwrap_or(true);
         let include_origin_timestamp = self.config.include_origin_timestamp.unwrap_or(true);
@@ -696,10 +701,11 @@ impl RedshiftSink {
             query.push_str(", iggy_origin_timestamp VARCHAR(20)");
         }
 
-        query.push_str(&format!(", payload {payload_type}"));
+        query.push_str(", payload ");
+        query.push_str(payload_type);
         query.push_str(", created_at VARCHAR);");
 
-        Ok(query)
+        query
     }
 
     fn build_copy_sql(
@@ -713,12 +719,11 @@ impl RedshiftSink {
         let iam_role = quote_identifier(&self.config.aws_iam_role)?.replace('"', "");
 
         Ok(format!(
-            "COPY {} ({}) FROM '{}' CREDENTIALS 'aws_iam_role={}' FORMAT AS PARQUET;",
-            staging_table, cols, s3_path, iam_role
+            "COPY {staging_table} ({cols}) FROM '{s3_path}' CREDENTIALS 'aws_iam_role={iam_role}' FORMAT AS PARQUET;"
         ))
     }
 
-    fn build_insert_sql(&self, cols: &[&str], staging: &str, target: &str) -> String {
+    fn build_insert_sql(cols: &[&str], staging: &str, target: &str) -> String {
         let t_cols = cols.join(", ");
 
         let s_cols = cols
@@ -729,17 +734,16 @@ impl RedshiftSink {
 
         format!(
             "
-            INSERT INTO {} ({})
-                SELECT {}
-            FROM (SELECT sm.*, ROW_NUMBER() OVER (PARTITION BY sm.id ORDER BY sm.created_at) AS rn FROM {} sm) s
+            INSERT INTO {target} ({t_cols})
+                SELECT {s_cols}
+            FROM (SELECT sm.*, ROW_NUMBER() OVER (PARTITION BY sm.id ORDER BY sm.created_at) AS rn FROM {staging} sm) s
                 WHERE s.rn = 1
-                AND NOT EXISTS (SELECT 1 FROM {} t WHERE t.id = s.id);",
-            target, t_cols, s_cols, staging, target
+                AND NOT EXISTS (SELECT 1 FROM {target} t WHERE t.id = s.id);"
         )
     }
 
-    fn build_truncate_sql(&self, table: &str) -> String {
-        format!("TRUNCATE {};", table)
+    fn build_truncate_sql(table: &str) -> String {
+        format!("TRUNCATE {table};")
     }
 
     async fn upload_parquet(&self, content: &[u8]) -> Result<String, Error> {
@@ -782,14 +786,13 @@ impl RedshiftSink {
         } else {
             old_key
                 .strip_prefix(prefix)
-                .map(|s| s.trim_start_matches('/'))
-                .unwrap_or(old_key)
+                .map_or(old_key, |s| s.trim_start_matches('/'))
         };
 
         let archived_key = if archive_prefix.is_empty() {
             suffix.to_string()
         } else {
-            format!("{}/{}", archive_prefix, suffix)
+            format!("{archive_prefix}/{suffix}")
         };
 
         tracing::debug!(from = old_key, to = %archived_key, "archiving parquet file");
@@ -852,8 +855,7 @@ impl RedshiftSink {
             .as_deref()
             .unwrap_or(DEFAULT_RETRY_DELAY)
             .parse::<HumanDuration>()
-            .map(Into::into)
-            .unwrap_or_else(|_| Duration::from_secs(1))
+            .map_or_else(|_| Duration::from_secs(1), Into::into)
     }
 
     fn get_archive(&self) -> bool {
@@ -920,7 +922,7 @@ fn encode_parquet(batch: &RecordBatch) -> Result<Vec<u8>, Error> {
         Error::WriteFailure(format!("Failed to write parquet: {e}"))
     })?;
 
-    writer.close().map_err(|e| {
+    let _: parquet::file::metadata::ParquetMetaData = writer.close().map_err(|e| {
         tracing::error!(error = %e, "failed to close parquet writer");
         Error::WriteFailure(format!("Failed to close writer: {e}"))
     })?;
@@ -936,7 +938,7 @@ fn build_s3_key(prefix: &str, filename: &str) -> String {
     }
 }
 
-fn ensure_s3_status<T: PartialEq + std::fmt::Display>(
+fn ensure_s3_status<T: Copy + PartialEq + std::fmt::Display>(
     status: T,
     expected: T,
     context: &str,
@@ -983,7 +985,7 @@ fn create_record_batch(
     columns.push(payload_column(messages, payload_format)?);
 
     fields.push(Field::new("created_at", DataType::Utf8, false));
-    columns.push(created_at_column(messages.len())?);
+    columns.push(created_at_column(messages.len()));
 
     let schema = Arc::new(Schema::new(fields));
     let batch =
@@ -1031,7 +1033,7 @@ fn metadata_columns(
             (0..messages.len()).map(|_| topic_metadata.topic.clone()),
         )),
         Arc::new(Int64Array::from_iter_values(
-            (0..messages.len()).map(|_| messages_metadata.partition_id as i64),
+            (0..messages.len()).map(|_| i64::from(messages_metadata.partition_id)),
         )),
     ];
 
@@ -1076,7 +1078,7 @@ fn payload_column(messages: &[ConsumedMessage], format: PayloadFormat) -> Result
     }
 }
 
-fn created_at_column(size: usize) -> Result<ArrayRef, Error> {
+fn created_at_column(size: usize) -> ArrayRef {
     let now = chrono::Utc::now().to_rfc3339();
 
     let mut builder = StringBuilder::with_capacity(size, 0);
@@ -1085,7 +1087,7 @@ fn created_at_column(size: usize) -> Result<ArrayRef, Error> {
         builder.append_value(now.as_str());
     }
 
-    Ok(Arc::new(builder.finish()))
+    Arc::new(builder.finish())
 }
 
 fn redact_connection_string(conn_str: &str) -> String {
@@ -1116,19 +1118,18 @@ fn redact_connection_string(conn_str: &str) -> String {
 }
 
 fn is_transient_error(e: &sqlx::Error) -> bool {
-    match e {
-        sqlx::Error::Io(_) => true,
-        sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::PoolClosed => false,
-        sqlx::Error::Protocol(_) => false,
-        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
-            matches!(
-                code.as_ref(),
-                "40001" | "40P01" | "57P01" | "57P02" | "57P03" | "08000" | "08003" | "08006"
-            )
-        }),
-        _ => false,
+    if matches!(e, sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) {
+        return true;
     }
+    let sqlx::Error::Database(db_err) = e else {
+        return false;
+    };
+    db_err.code().is_some_and(|code| {
+        matches!(
+            code.as_ref(),
+            "40001" | "40P01" | "57P01" | "57P02" | "57P03" | "08000" | "08003" | "08006"
+        )
+    })
 }
 
 fn quote_identifier(name: &str) -> Result<String, Error> {
@@ -1221,6 +1222,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Tests construct disposable JSON payloads inline"
+    )]
     fn json_payload(value: serde_json::Value) -> Payload {
         let mut bytes = serde_json::to_vec(&value).expect("Failed to serialize JSON");
         Payload::Json(
@@ -1397,9 +1402,7 @@ mod tests {
         let target_table =
             quote_identifier(&sink.config.target_table).expect("Failed to quote table identifier");
 
-        let query = sink
-            .build_create_table_sql(&target_table)
-            .expect("Failed to build create query");
+        let query = sink.build_create_table_sql(&target_table);
 
         assert!(query.contains("CREATE TABLE IF NOT EXISTS \"messages\""));
         assert!(query.contains("iggy_offset"));
@@ -1456,9 +1459,7 @@ mod tests {
 
         let target_table =
             quote_identifier(&sink.config.target_table).expect("Failed to quote table identifier");
-        let query = sink
-            .build_create_table_sql(&target_table)
-            .expect("Failed to build create query");
+        let query = sink.build_create_table_sql(&target_table);
 
         assert!(query.contains("CREATE TABLE IF NOT EXISTS \"messages\""));
         assert!(!query.contains("iggy_offset"));
@@ -1729,7 +1730,7 @@ mod tests {
     fn given_legacy_config_should_deserialize_without_target_schema() {
         let mut value = serde_json::to_value(test_config(false, false, false))
             .expect("Failed to serialize test configuration");
-        value
+        let _: Option<_> = value
             .as_object_mut()
             .expect("Expected configuration object")
             .remove("target_schema");
@@ -1746,6 +1747,9 @@ mod tests {
             ("id".to_string(), "character varying(40)".to_string()),
             ("payload".to_string(), "binary varying".to_string()),
         ]);
-        assert!(RedshiftSink::diff_schema("events", &matching, &expected).is_empty());
+        assert_eq!(
+            RedshiftSink::diff_schema("events", &matching, &expected),
+            [] as [std::string::String; 0]
+        );
     }
 }

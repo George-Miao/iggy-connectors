@@ -24,10 +24,13 @@ pub const TARGET: &str = "iggy_connectors::benchmark";
 
 #[inline]
 pub fn as_micros(elapsed: Duration) -> u64 {
-    elapsed.as_micros() as u64
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument maps to one field of the batch benchmark event"
+)]
 pub fn emit_sink_event(
     connector_key: &str,
     stream: &str,
@@ -61,7 +64,10 @@ pub fn emit_sink_event(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each argument maps to one field of the batch benchmark event"
+)]
 pub fn emit_source_event(
     connector_key: &str,
     stream: &str,
@@ -94,6 +100,10 @@ pub fn emit_source_event(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};

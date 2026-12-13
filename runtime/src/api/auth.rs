@@ -41,7 +41,7 @@ pub async fn resolve_api_key(
 
     if context.api_key.expose_secret().is_empty() {
         return Ok(next.run(request).await);
-    };
+    }
 
     let Some(api_key) = request
         .headers()

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Elasticsearch polling with optional file-backed state.
+
 use async_trait::async_trait;
 use elasticsearch::{
     Elasticsearch, SearchParts,
@@ -76,14 +78,18 @@ struct ProcessingStats {
 }
 
 impl ProcessingStats {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Poll latency is an approximate running average in milliseconds"
+    )]
     fn record_success(&mut self, elapsed: Duration, empty: bool) {
         self.successful_polls_count += 1;
         self.last_successful_poll = Some(Utc::now());
 
         let total_polls = self.successful_polls_count;
-        self.avg_batch_processing_time_ms = (self.avg_batch_processing_time_ms
-            * (total_polls - 1) as f64
-            + elapsed.as_millis() as f64)
+        self.avg_batch_processing_time_ms = self
+            .avg_batch_processing_time_ms
+            .mul_add((total_polls - 1) as f64, elapsed.as_millis() as f64)
             / total_polls as f64;
         if empty {
             self.empty_polls_count += 1;
@@ -91,38 +97,50 @@ impl ProcessingStats {
     }
 }
 
+/// Controls where the connector stores polling snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateConfig {
     /// Enable state persistence
     pub enabled: bool,
     /// Only "file" is implemented; other values fall back to the default file directory.
     pub storage_type: Option<String>,
-    /// State storage configuration (depends on storage_type)
+    /// State storage configuration (depends on `storage_type`)
     pub storage_config: Option<Value>,
     /// State ID for this connector instance
     pub state_id: Option<String>,
-    /// Interval for manually started StateManager tasks; unused by the runtime plugin.
+    /// Interval for manually started `StateManager` tasks; unused by the runtime plugin.
     pub auto_save_interval: Option<String>,
     /// Reserved; does not filter the saved state.
     pub tracked_fields: Option<Vec<String>>,
 }
 
+/// Search request and polling options supplied by the runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElasticsearchSourceConfig {
+    /// Base URL of the Elasticsearch node.
     pub url: String,
+    /// Index or pattern to search.
     pub index: String,
+    /// User for HTTP basic authentication.
     pub username: Option<String>,
+    /// Secret paired with the basic authentication user.
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_optional_secret")]
     pub password: Option<SecretString>,
+    /// Query DSL filter applied to each poll.
     pub query: Option<Value>,
+    /// Delay between searches, parsed as a duration.
     pub polling_interval: Option<String>,
+    /// Maximum hits requested per search.
     pub batch_size: Option<usize>,
+    /// Field used for incremental polling.
     pub timestamp_field: Option<String>,
     /// Reserved; the connector does not use the scroll API.
     pub scroll_timeout: Option<String>,
+    /// Optional snapshot storage settings.
     pub state: Option<StateConfig>,
 }
 
+/// Publishes matching documents in timestamp order.
 #[derive(Debug)]
 pub struct ElasticsearchSource {
     id: u32,
@@ -134,14 +152,14 @@ pub struct ElasticsearchSource {
 }
 
 impl ElasticsearchSource {
+    /// Restores a polling cursor without opening a connection.
+    #[must_use]
     pub fn new(id: u32, config: ElasticsearchSourceConfig, state: Option<ConnectorState>) -> Self {
         let polling_interval = config
             .polling_interval
             .as_deref()
-            .unwrap_or("10s")
-            .parse::<humantime::Duration>()
-            .unwrap_or_else(|_| humantime::Duration::from_str("10s").unwrap())
-            .into();
+            .and_then(|value| humantime::Duration::from_str(value).ok())
+            .map_or(Duration::from_secs(10), Into::into);
 
         let restored_state = state
             .and_then(|s| s.deserialize::<State>(CONNECTOR_NAME, id))
@@ -153,7 +171,7 @@ impl ElasticsearchSource {
                 );
             });
 
-        ElasticsearchSource {
+        Self {
             id,
             config,
             client: None,
@@ -227,7 +245,7 @@ impl ElasticsearchSource {
             .unwrap_or_else(|| format!("elasticsearch_source_{}", self.id))
     }
 
-    /// Convert internal state to SourceState
+    /// Convert internal state to `SourceState`
     async fn internal_state_to_source_state(&self) -> Result<SourceState, Error> {
         let state = self.state.lock().await;
 
@@ -243,6 +261,7 @@ impl ElasticsearchSource {
             "processing_stats": state.processing_stats,
         });
 
+        drop(state);
         Ok(SourceState {
             id: self.get_state_id(),
             last_updated: Utc::now(),
@@ -257,11 +276,8 @@ impl ElasticsearchSource {
         })
     }
 
-    /// Convert SourceState to internal state
-    async fn source_state_to_internal_state(
-        &mut self,
-        source_state: SourceState,
-    ) -> Result<(), Error> {
+    /// Convert `SourceState` to internal state
+    async fn source_state_to_internal_state(&self, source_state: SourceState) -> Result<(), Error> {
         let mut state = self.state.lock().await;
 
         if let Some(data) = source_state.data.as_object() {
@@ -273,23 +289,25 @@ impl ElasticsearchSource {
             }
 
             if let Some(count) = data.get("total_documents_fetched")
-                && let Some(count_val) = count.as_u64()
+                && let Some(count_val) =
+                    count.as_u64().and_then(|value| usize::try_from(value).ok())
             {
-                state.total_documents_fetched = count_val as usize;
+                state.total_documents_fetched = count_val;
             }
 
             if let Some(count) = data.get("poll_count")
-                && let Some(count_val) = count.as_u64()
+                && let Some(count_val) =
+                    count.as_u64().and_then(|value| usize::try_from(value).ok())
             {
-                state.poll_count = count_val as usize;
+                state.poll_count = count_val;
             }
 
             if let Some(doc_id) = data.get("last_document_id") {
-                state.last_document_id = doc_id.as_str().map(|s| s.to_string());
+                state.last_document_id = doc_id.as_str().map(std::string::ToString::to_string);
             }
 
             if let Some(scroll_id) = data.get("last_scroll_id") {
-                state.last_scroll_id = scroll_id.as_str().map(|s| s.to_string());
+                state.last_scroll_id = scroll_id.as_str().map(std::string::ToString::to_string);
             }
 
             if let Some(offset) = data.get("last_offset") {
@@ -297,13 +315,15 @@ impl ElasticsearchSource {
             }
 
             if let Some(error_count) = data.get("error_count")
-                && let Some(count_val) = error_count.as_u64()
+                && let Some(count_val) = error_count
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
             {
-                state.error_count = count_val as usize;
+                state.error_count = count_val;
             }
 
             if let Some(last_error) = data.get("last_error") {
-                state.last_error = last_error.as_str().map(|s| s.to_string());
+                state.last_error = last_error.as_str().map(std::string::ToString::to_string);
             }
 
             if let Some(stats) = data.get("processing_stats")
@@ -313,10 +333,11 @@ impl ElasticsearchSource {
             }
         }
 
+        drop(state);
         Ok(())
     }
 
-    async fn create_client(&self) -> Result<Elasticsearch, Error> {
+    fn create_client(&self) -> Result<Elasticsearch, Error> {
         let url = Url::parse(&self.config.url)
             .map_err(|error| Error::Storage(format!("Invalid Elasticsearch URL: {error}")))?;
 
@@ -331,15 +352,12 @@ impl ElasticsearchSource {
 
         let transport = transport_builder
             .build()
-            .map_err(|e| Error::Storage(format!("Failed to build transport: {}", e)))?;
+            .map_err(|e| Error::Storage(format!("Failed to build transport: {e}")))?;
 
         Ok(Elasticsearch::new(transport))
     }
 
-    async fn search_documents(
-        &self,
-        client: &Elasticsearch,
-    ) -> Result<(Vec<ProducedMessage>, Option<DateTime<Utc>>), Error> {
+    async fn search_body(&self) -> Value {
         let state = self.state.lock().await;
         let batch_size = self.config.batch_size.unwrap_or(100);
 
@@ -383,13 +401,20 @@ impl ElasticsearchSource {
         });
 
         drop(state);
+        search_body
+    }
 
+    async fn search_documents(
+        &self,
+        client: &Elasticsearch,
+    ) -> Result<(Vec<ProducedMessage>, Option<DateTime<Utc>>), Error> {
+        let search_body = self.search_body().await;
         let response = client
             .search(SearchParts::Index(&[&self.config.index]))
             .body(search_body)
             .send()
             .await
-            .map_err(|e| Error::Storage(format!("Failed to execute search: {}", e)))?;
+            .map_err(|e| Error::Storage(format!("Failed to execute search: {e}")))?;
 
         if !response.status_code().is_success() {
             let error_text = response
@@ -397,15 +422,14 @@ impl ElasticsearchSource {
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(Error::Storage(format!(
-                "Search request failed: {}",
-                error_text
+                "Search request failed: {error_text}"
             )));
         }
 
         let response_body: Value = response
             .json()
             .await
-            .map_err(|e| Error::Storage(format!("Failed to parse search response: {}", e)))?;
+            .map_err(|e| Error::Storage(format!("Failed to parse search response: {e}")))?;
 
         if response_body.get("timed_out").and_then(Value::as_bool) == Some(true) {
             return Err(Error::Storage("Elasticsearch search timed out".to_string()));
@@ -439,14 +463,14 @@ impl ElasticsearchSource {
                         && let Ok(timestamp) = DateTime::parse_from_rfc3339(timestamp_str)
                     {
                         let timestamp_utc = timestamp.with_timezone(&Utc);
-                        if latest_timestamp.is_none() || timestamp_utc > latest_timestamp.unwrap() {
+                        if latest_timestamp.is_none_or(|latest| timestamp_utc > latest) {
                             latest_timestamp = Some(timestamp_utc);
                         }
                     }
 
                     // Create message from document
                     let payload = serde_json::to_vec(source).map_err(|e| {
-                        Error::Serialization(format!("Failed to serialize document: {}", e))
+                        Error::Serialization(format!("Failed to serialize document: {e}"))
                     })?;
 
                     payload_bytes += payload.len() as u64;
@@ -468,6 +492,7 @@ impl ElasticsearchSource {
         state.total_documents_fetched += messages.len();
         state.processing_stats.total_bytes_processed += payload_bytes;
         state.poll_count += 1;
+        drop(state);
         Ok((messages, latest_timestamp))
     }
 }
@@ -480,7 +505,7 @@ impl Source for ElasticsearchSource {
             self.id, self.config.url, self.config.index
         );
 
-        let client = self.create_client().await?;
+        let client = self.create_client()?;
 
         // Test connection by checking if index exists
         let response = client
@@ -490,7 +515,7 @@ impl Source for ElasticsearchSource {
                 .index]))
             .send()
             .await
-            .map_err(|e| Error::Storage(format!("Failed to check index existence: {}", e)))?;
+            .map_err(|e| Error::Storage(format!("Failed to check index existence: {e}")))?;
 
         if !response.status_code().is_success() {
             return Err(Error::Storage(format!(
@@ -502,12 +527,7 @@ impl Source for ElasticsearchSource {
         self.client = Some(client);
 
         // Load state if state management is enabled
-        if self
-            .config
-            .state
-            .as_ref()
-            .map(|s| s.enabled)
-            .unwrap_or(false)
+        if self.config.state.as_ref().is_some_and(|s| s.enabled)
             && let Err(e) = self.load_state().await
         {
             warn!(
@@ -589,12 +609,7 @@ impl Source for ElasticsearchSource {
         drop(state);
 
         // Save final state if state management is enabled
-        if self
-            .config
-            .state
-            .as_ref()
-            .map(|s| s.enabled)
-            .unwrap_or(false)
+        if self.config.state.as_ref().is_some_and(|s| s.enabled)
             && let Err(e) = self.save_state().await
         {
             warn!(
@@ -747,14 +762,15 @@ mod tests {
     #[tokio::test]
     async fn given_empty_and_nonempty_polls_should_average_each_poll_once() {
         let source = ElasticsearchSource::new(1, test_config("http://localhost:9200"), None);
-        let mut state = source.state.lock().await;
-        let stats = &mut state.processing_stats;
+        let mut guard = source.state.lock().await;
+        let stats = &mut guard.processing_stats;
         for (milliseconds, empty) in [(100, false), (200, true), (300, false), (400, true)] {
             stats.record_success(std::time::Duration::from_millis(milliseconds), empty);
         }
         assert_eq!(stats.successful_polls_count, 4);
         assert_eq!(stats.empty_polls_count, 2);
         assert_eq!(stats.avg_batch_processing_time_ms, 250.0);
+        drop(guard);
     }
 
     #[tokio::test]

@@ -96,7 +96,7 @@ where
     }
 }
 
-impl<P> SurrealDbSinkFixture<P> {
+impl<P: Sync> SurrealDbSinkFixture<P> {
     pub async fn wait_for_records(
         &self,
         client: &SurrealDbClient,
@@ -241,7 +241,7 @@ where
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(ENV_SINK_STREAMS_0_SCHEMA.to_string(), P::SCHEMA.to_string());
         envs.insert(

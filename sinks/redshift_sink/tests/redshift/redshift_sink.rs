@@ -87,7 +87,7 @@ async fn assert_missing_columns_not_borrowed<const EXPLICIT_SCHEMA: bool>() {
         .target_pool()
         .await
         .expect("Failed to connect to PostgreSQL");
-    let target = fixture.qualified_table(false);
+    let target = RedshiftSinkIdentifierFixture::<false, EXPLICIT_SCHEMA>::qualified_table(false);
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE {target} (id VARCHAR(40), created_at VARCHAR)",
     )))
@@ -100,13 +100,17 @@ async fn assert_missing_columns_not_borrowed<const EXPLICIT_SCHEMA: bool>() {
         .expect("Failed to create namesake schema");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE other_schema.\"{}\" (id VARCHAR(40), payload TEXT, created_at VARCHAR)",
-        fixture.table_name().replace('"', "\"\""),
+        RedshiftSinkIdentifierFixture::<false, EXPLICIT_SCHEMA>::table_name().replace('"', "\"\""),
     )))
     .execute(&postgres)
     .await
     .expect("Failed to create complete namesake");
-    let schema = EXPLICIT_SCHEMA.then(|| fixture.schema_name());
-    let mut sink = fixture.create_sink(schema, fixture.table_name());
+    let schema =
+        EXPLICIT_SCHEMA.then(RedshiftSinkIdentifierFixture::<false, EXPLICIT_SCHEMA>::schema_name);
+    let mut sink = fixture.create_sink(
+        schema,
+        RedshiftSinkIdentifierFixture::<false, EXPLICIT_SCHEMA>::table_name(),
+    );
 
     let result = sink.open().await;
     sink.close().await.expect("Failed to close sink");
@@ -306,7 +310,10 @@ async fn assert_identifier_ingestion<const CASE_SENSITIVE: bool, const EXPLICIT_
         )
         .await
         .expect("Failed to send message");
-    let query = format!("SELECT payload FROM {}", fixture.qualified_table(false));
+    let query = format!(
+        "SELECT payload FROM {}",
+        RedshiftSinkIdentifierFixture::<CASE_SENSITIVE, EXPLICIT_SCHEMA>::qualified_table(false)
+    );
     let rows: Vec<(String,)> = fixture
         .fetch_rows_as(&pool, &query, 1)
         .await
@@ -317,7 +324,10 @@ async fn assert_identifier_ingestion<const CASE_SENSITIVE: bool, const EXPLICIT_
         payload
     );
 
-    let cleanup_query = format!("SELECT COUNT(*) FROM {}", fixture.qualified_table(true));
+    let cleanup_query = format!(
+        "SELECT COUNT(*) FROM {}",
+        RedshiftSinkIdentifierFixture::<CASE_SENSITIVE, EXPLICIT_SCHEMA>::qualified_table(true)
+    );
     let mut cleaned = false;
     for _ in 0..100 {
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cleanup_query.as_str()))
@@ -350,7 +360,7 @@ async fn redshift_sink_initializes_and_runs(harness: &TestHarness, fixture: Reds
     let http_client = Client::new();
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await

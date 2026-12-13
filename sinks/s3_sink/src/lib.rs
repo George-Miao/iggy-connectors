@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Buffers messages by partition and uploads rotated files to S3.
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -42,7 +44,7 @@ const DEFAULT_OUTPUT_FORMAT: &str = "json_lines";
 const MAX_S3_SINGLE_PUT_SIZE: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct S3SinkConfig {
+struct S3SinkConfig {
     pub bucket: String,
     pub region: String,
     #[serde(default)]
@@ -115,7 +117,7 @@ fn default_path_template() -> String {
     DEFAULT_PATH_TEMPLATE.to_string()
 }
 
-fn default_file_rotation() -> FileRotation {
+const fn default_file_rotation() -> FileRotation {
     FileRotation::Size
 }
 
@@ -127,13 +129,13 @@ fn default_output_format() -> String {
     DEFAULT_OUTPUT_FORMAT.to_string()
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FileRotation {
+enum FileRotation {
     Size,
     Messages,
 }
@@ -141,8 +143,8 @@ pub enum FileRotation {
 impl fmt::Display for FileRotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FileRotation::Size => write!(f, "size"),
-            FileRotation::Messages => write!(f, "messages"),
+            Self::Size => write!(f, "size"),
+            Self::Messages => write!(f, "messages"),
         }
     }
 }
@@ -159,9 +161,9 @@ impl TryFrom<&str> for OutputFormat {
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
         match s.to_lowercase().as_str() {
-            "json_lines" | "jsonl" | "jsonlines" => Ok(OutputFormat::JsonLines),
-            "json_array" => Ok(OutputFormat::JsonArray),
-            "raw" => Ok(OutputFormat::Raw),
+            "json_lines" | "jsonl" | "jsonlines" => Ok(Self::JsonLines),
+            "json_array" => Ok(Self::JsonArray),
+            "raw" => Ok(Self::Raw),
             other => Err(Error::InvalidConfigValue(format!(
                 "Unknown output format: '{other}'. Expected: json_lines, json_array, or raw"
             ))),
@@ -170,11 +172,11 @@ impl TryFrom<&str> for OutputFormat {
 }
 
 impl OutputFormat {
-    pub fn file_extension(&self) -> &'static str {
+    pub const fn file_extension(self) -> &'static str {
         match self {
-            OutputFormat::JsonLines => "jsonl",
-            OutputFormat::JsonArray => "json",
-            OutputFormat::Raw => "bin",
+            Self::JsonLines => "jsonl",
+            Self::JsonArray => "json",
+            Self::Raw => "bin",
         }
     }
 }
@@ -191,7 +193,7 @@ pub(crate) struct ResolvedConfig {
     pub max_attempts: u32,
 }
 
-pub struct S3Sink {
+struct S3Sink {
     id: u32,
     config: S3SinkConfig,
     bucket: Option<Box<s3::Bucket>>,
@@ -208,7 +210,7 @@ impl fmt::Debug for S3Sink {
             .field("bucket", &self.bucket.as_ref().map(|b| &b.name))
             .field("buffers_count", &self.buffers.len())
             .field("resolved", &self.resolved)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -221,28 +223,28 @@ pub(crate) struct BufferKey {
 
 #[derive(Debug)]
 struct SinkState {
-    messages_received: u64,
-    messages_uploaded: u64,
-    messages_lost: u64,
+    received: u64,
+    uploaded: u64,
+    lost: u64,
 }
 
 impl S3Sink {
-    pub fn new(id: u32, config: S3SinkConfig) -> Self {
-        S3Sink {
+    fn new(id: u32, config: S3SinkConfig) -> Self {
+        Self {
             id,
             config,
             bucket: None,
             buffers: DashMap::new(),
             resolved: None,
             state: tokio::sync::Mutex::new(SinkState {
-                messages_received: 0,
-                messages_uploaded: 0,
-                messages_lost: 0,
+                received: 0,
+                uploaded: 0,
+                lost: 0,
             }),
         }
     }
 
-    pub fn validate_and_parse_config(&mut self) -> Result<(), Error> {
+    fn validate_and_parse_config(&mut self) -> Result<(), Error> {
         if self.config.bucket.is_empty() {
             return Err(Error::InvalidConfigValue(
                 "bucket must not be empty".to_owned(),
@@ -280,7 +282,7 @@ impl S3Sink {
             .as_deref()
             .unwrap_or(DEFAULT_RETRY_DELAY);
         let retry_delay = humantime::Duration::from_str(delay_str)
-            .map(|d| d.into())
+            .map(std::convert::Into::into)
             .map_err(|e| {
                 Error::InvalidConfigValue(format!("Invalid retry_delay '{delay_str}': {e}"))
             })?;
@@ -325,7 +327,11 @@ impl S3Sink {
         Ok(())
     }
 
-    pub(crate) fn resolved(&self) -> &ResolvedConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "Opening validates and stores the resolved settings before any upload"
+    )]
+    pub(crate) const fn resolved(&self) -> &ResolvedConfig {
         self.resolved
             .as_ref()
             .expect("BUG: resolved config accessed before open()")
@@ -334,7 +340,7 @@ impl S3Sink {
 
 fn parse_file_size(s: &str) -> Result<u64, Error> {
     byte_unit::Byte::from_str(s)
-        .map(|b| b.as_u64())
+        .map(byte_unit::Byte::as_u64)
         .map_err(|e| Error::InvalidConfigValue(format!("Invalid file size '{s}': {e}")))
 }
 
@@ -466,8 +472,7 @@ mod tests {
     fn partial_credentials_detected() {
         let json = r#"{"bucket":"b","region":"us-east-1","access_key_id":"key"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(client::create_bucket(&config));
+        let result = client::create_bucket(&config);
         assert!(result.is_err());
     }
 
@@ -476,7 +481,7 @@ mod tests {
         let json =
             r#"{"bucket":"b","region":"r","access_key_id":"AKIA","secret_access_key":"s3cr3t"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
-        let debug_output = format!("{:?}", config);
+        let debug_output = format!("{config:?}");
         assert!(!debug_output.contains("AKIA"));
         assert!(!debug_output.contains("s3cr3t"));
         assert!(debug_output.contains("REDACTED"));
@@ -487,7 +492,7 @@ mod tests {
         let json = r#"{"bucket":"b","region":"us-east-1","access_key_id":"AKIAIOSFODNN7EXAMPLE","secret_access_key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
         let sink = S3Sink::new(1, config);
-        let debug_output = format!("{:?}", sink);
+        let debug_output = format!("{sink:?}");
         assert!(
             !debug_output.contains("AKIAIOSFODNN7EXAMPLE"),
             "Debug output must not contain the access key"

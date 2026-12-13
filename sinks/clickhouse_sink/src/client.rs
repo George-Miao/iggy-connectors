@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Thin `reqwest`-based HTTP client for the ClickHouse HTTP interface.
+//! Thin `reqwest`-based HTTP client for the `ClickHouse` HTTP interface.
 //!
-//! ClickHouse exposes its HTTP API at `http://host:port/`. Queries are sent
+//! `ClickHouse` exposes its HTTP API at `http://host:port/`. Queries are sent
 //! either as a URL query parameter (`?query=...`) or in the request body.
 //! Authentication uses the `X-ClickHouse-User` and `X-ClickHouse-Key` headers.
 //!
@@ -38,10 +38,10 @@ use tracing::{debug, error, info, warn};
 const USER_HEADER: &str = "X-ClickHouse-User";
 const KEY_HEADER: &str = "X-ClickHouse-Key";
 
-/// Thin wrapper around `reqwest::Client` pre-configured for a ClickHouse
+/// Thin wrapper around `reqwest::Client` pre-configured for a `ClickHouse`
 /// endpoint.
 #[derive(Debug)]
-pub(crate) struct ClickHouseClient {
+pub struct ClickHouseClient {
     inner: reqwest::Client,
     base_url: String,
     database: String,
@@ -63,7 +63,7 @@ impl ClickHouseClient {
         timeout: Duration,
     ) -> Result<Self, Error> {
         let mut auth_headers = HeaderMap::new();
-        auth_headers.insert(
+        let _: Option<_> = auth_headers.insert(
             USER_HEADER,
             HeaderValue::from_str(username)
                 .map_err(|e| Error::InitError(format!("Invalid username header value: {e}")))?,
@@ -71,7 +71,7 @@ impl ClickHouseClient {
         let mut key_value = HeaderValue::from_str(password)
             .map_err(|e| Error::InitError(format!("Invalid password header value: {e}")))?;
         key_value.set_sensitive(true);
-        auth_headers.insert(KEY_HEADER, key_value);
+        let _: Option<_> = auth_headers.insert(KEY_HEADER, key_value);
 
         let inner = reqwest::Client::builder()
             .timeout(timeout)
@@ -91,7 +91,7 @@ impl ClickHouseClient {
             format_name,
         );
 
-        Ok(ClickHouseClient {
+        Ok(Self {
             inner,
             base_url,
             database,
@@ -158,7 +158,7 @@ impl ClickHouseClient {
         Ok(columns)
     }
 
-    /// Insert `body` into `table` using the given ClickHouse FORMAT string.
+    /// Insert `body` into `table` using the given `ClickHouse` FORMAT string.
     ///
     /// Makes up to `max_retries` total attempts (at least one) on network errors
     /// and HTTP 408, 429 or 5xx. Other HTTP errors stop retries.
@@ -286,10 +286,10 @@ struct SchemaRow {
     default_kind: Option<String>,
 }
 
-/// Parse a `system.columns` JSONEachRow response into insertable columns.
+/// Parse a `system.columns` `JSONEachRow` response into insertable columns.
 ///
 /// MATERIALIZED / ALIAS / EPHEMERAL columns are not part of the
-/// RowBinaryWithDefaults insert set: ClickHouse expects zero bytes for them,
+/// `RowBinaryWithDefaults` insert set: `ClickHouse` expects zero bytes for them,
 /// not even the DEFAULT flag. Emitting a prefix byte would shift the whole row
 /// stream by one, so they are dropped entirely. `has_default` is set only for
 /// ordinary DEFAULT columns.
@@ -333,8 +333,8 @@ fn is_retryable_status(status: StatusCode) -> bool {
 /// Cap grows as `base * 2^(retry - 1)`, clamped to 60 s. The actual sleep is
 /// a uniform random value in `[0, cap]`, so concurrent instances spread
 /// their retries instead of thundering back together.
-pub(crate) fn jittered_backoff(base: Duration, retry: u32) -> Duration {
-    let cap_ms = backoff_cap(base, retry).as_millis() as u64;
+pub fn jittered_backoff(base: Duration, retry: u32) -> Duration {
+    let cap_ms = u64::try_from(backoff_cap(base, retry).as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis(rand::rng().random_range(0..=cap_ms))
 }
 
@@ -366,7 +366,8 @@ fn urlencoded(s: &str) -> String {
             other => {
                 let mut buf = [0u8; 4];
                 for byte in other.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("%{byte:02X}"));
+                    let _: Option<()> =
+                        std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}")).ok();
                 }
             }
         }

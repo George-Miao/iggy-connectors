@@ -15,7 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Runs the source against a real XStream outbound server. Ignored by default: it needs a licensed Oracle
+#![expect(
+    clippy::panic,
+    clippy::expect_used,
+    reason = "Live tests stop on failed setup or an unexpected Oracle response"
+)]
+
+//! Runs the source against a real `XStream` outbound server. Ignored by default: it needs a licensed Oracle
 //! database, Instant Client and rows written to the captured tables while it runs.
 
 use std::collections::HashSet;

@@ -50,13 +50,13 @@ impl SinkManager {
             sinks: DashMap::from_iter(
                 sinks
                     .into_iter()
-                    .map(|sink| (sink.info.key.to_owned(), Arc::new(Mutex::new(sink))))
+                    .map(|sink| (sink.info.key.clone(), Arc::new(Mutex::new(sink))))
                     .collect::<HashMap<_, _>>(),
             ),
         }
     }
 
-    pub async fn get(&self, key: &str) -> Option<Arc<Mutex<SinkDetails>>> {
+    pub fn get(&self, key: &str) -> Option<Arc<Mutex<SinkDetails>>> {
         self.sinks.get(key).map(|entry| entry.value().clone())
     }
 
@@ -79,6 +79,10 @@ impl SinkManager {
         results
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     pub async fn update_status(
         &self,
         key: &str,
@@ -135,6 +139,10 @@ impl SinkManager {
         self.stop_connector(key, metrics).await
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     pub async fn stop_connector(
         &self,
         key: &str,
@@ -158,15 +166,15 @@ impl SinkManager {
         };
 
         if let Some(tx) = shutdown_tx {
-            let _ = tx.send(());
+            let _shutdown = tx.send(());
         }
 
         // The consumers close at the same time, so one budget covers them all.
-        let _ = tokio::time::timeout(budget, join_all(task_handles)).await;
+        let _drained = tokio::time::timeout(budget, join_all(task_handles)).await;
 
         if let Some(container) = &container {
             info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
-            (container.iggy_sink_close)(plugin_id);
+            let _: i32 = (container.iggy_sink_close)(plugin_id);
             info!("Closed sink connector with ID: {plugin_id} for plugin: {key}");
         }
 
@@ -183,6 +191,10 @@ impl SinkManager {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the guard through the complete state transition and its reporting"
+    )]
     pub async fn start_connector(
         &self,
         key: &str,
@@ -256,7 +268,7 @@ impl SinkManager {
                 config.verbose,
                 config.benchmark,
                 metrics,
-                context.clone(),
+                context,
             );
             details.info.id = plugin_id;
             details.info.status = ConnectorStatus::Running;
@@ -336,7 +348,7 @@ impl fmt::Debug for SinkDetails {
             .field("info", &self.info)
             .field("config", &self.config)
             .field("container", &self.container.as_ref().map(|_| "..."))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -362,6 +374,13 @@ fn close_budget(config: &SinkConfig) -> Duration {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::configs::connectors::{SinkConfig, StreamConsumerConfig};
@@ -414,7 +433,7 @@ mod tests {
     async fn should_get_existing_sink() {
         let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
 
-        let sink = manager.get("es").await;
+        let sink = manager.get("es");
         assert!(sink.is_some());
         let binding = sink.unwrap();
         let details = binding.lock().await;
@@ -426,7 +445,7 @@ mod tests {
     async fn should_return_none_for_unknown_key() {
         let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
 
-        assert!(manager.get("nonexistent").await.is_none());
+        assert!(manager.get("nonexistent").is_none());
     }
 
     #[tokio::test]
@@ -469,7 +488,7 @@ mod tests {
             .update_status("es", ConnectorStatus::Stopped, None)
             .await;
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
     }
@@ -510,7 +529,7 @@ mod tests {
             .update_status("es", ConnectorStatus::Running, None)
             .await;
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert!(details.info.last_error.is_none());
     }
@@ -521,7 +540,7 @@ mod tests {
 
         manager.set_error("es", "connection failed", None).await;
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Error);
         assert!(details.info.last_error.is_some());
@@ -554,7 +573,7 @@ mod tests {
         let result = manager.stop_connector("es", &metrics).await;
         assert!(result.is_ok());
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
         assert!(details.shutdown_tx.is_none());
@@ -626,7 +645,7 @@ mod tests {
             .update_status("es", ConnectorStatus::Stopped, None)
             .await;
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
         assert!(details.info.last_error.is_none());
@@ -642,7 +661,7 @@ mod tests {
 
         manager.stop_connector("es", &metrics).await.unwrap();
 
-        let sink = manager.get("es").await.unwrap();
+        let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
         assert!(details.info.last_error.is_none());
     }

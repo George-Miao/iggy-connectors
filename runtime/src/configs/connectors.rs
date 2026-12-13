@@ -16,7 +16,7 @@
 // under the License.
 
 pub mod http_provider;
-pub(crate) mod local_provider;
+pub mod local_provider;
 
 use crate::configs::connectors::http_provider::HttpConnectorsConfigProvider;
 use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
@@ -201,10 +201,10 @@ impl Default for ConnectorConfig {
 }
 
 impl ConnectorConfig {
-    fn version(&self) -> u64 {
+    const fn version(&self) -> u64 {
         match self {
-            ConnectorConfig::Sink(config) => config.version,
-            ConnectorConfig::Source(config) => config.version,
+            Self::Sink(config) => config.version,
+            Self::Source(config) => config.version,
         }
     }
 }
@@ -271,6 +271,10 @@ pub struct SinkConfig {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags are part of the serialized source configuration"
+)]
 pub struct CreateSourceConfig {
     pub enabled: bool,
     pub name: String,
@@ -307,6 +311,10 @@ impl CreateSourceConfig {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigEnv)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags are part of the serialized source configuration"
+)]
 pub struct SourceConfig {
     // Identity comes from the file: an env KEY would orphan saved state.
     #[config_env(skip)]
@@ -400,7 +408,10 @@ pub trait ConnectorsConfigProvider: Send + Sync {
         config: CreateSourceConfig,
     ) -> Result<SourceConfig, RuntimeError>;
     async fn get_active_configs(&self) -> Result<ConnectorsConfig, RuntimeError>;
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Both providers implement this query for configuration version tests"
+    )]
     async fn get_active_configs_versions(&self) -> Result<ConnectorConfigVersions, RuntimeError>;
     async fn set_active_sink_version(&self, key: &str, version: u64) -> Result<(), RuntimeError>;
     async fn set_active_source_version(&self, key: &str, version: u64) -> Result<(), RuntimeError>;
@@ -463,11 +474,11 @@ pub struct SharedTransformConfig {
 impl std::fmt::Display for ConnectorConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConnectorConfig::Sink(config) => {
+            Self::Sink(config) => {
                 write!(f, "sink {config}")
             }
-            ConnectorConfig::Source(config) => {
-                write!(f, "source {config}",)
+            Self::Source(config) => {
+                write!(f, "source {config}")
             }
         }
     }
@@ -484,7 +495,7 @@ impl std::fmt::Display for SinkConfig {
             self.transforms,
             self.streams
                 .iter()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<String>>()
                 .join(", "),
             self.plugin_config_format,
@@ -505,7 +516,7 @@ impl std::fmt::Display for SourceConfig {
             self.transforms,
             self.streams
                 .iter()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<String>>()
                 .join(", "),
             self.plugin_config_format,
@@ -521,7 +532,7 @@ impl std::fmt::Display for TransformsConfig {
         let transforms: Vec<String> = self
             .transforms
             .iter()
-            .map(|(k, v)| format!("{}: {}", k, v))
+            .map(|(k, v)| format!("{k}: {v}"))
             .collect();
         write!(f, "{{ {} }}", transforms.join(", "))
     }
@@ -535,7 +546,7 @@ impl std::fmt::Display for StreamConsumerConfig {
             self.stream,
             self.topics
                 .iter()
-                .map(|s| s.as_str())
+                .map(std::string::String::as_str)
                 .collect::<Vec<&str>>()
                 .join(", "),
             self.schema,
@@ -568,15 +579,18 @@ impl std::fmt::Display for StreamProducerConfig {
 }
 
 impl ConnectorsConfig {
-    pub fn new(sinks: HashMap<String, SinkConfig>, sources: HashMap<String, SourceConfig>) -> Self {
+    pub const fn new(
+        sinks: HashMap<String, SinkConfig>,
+        sources: HashMap<String, SourceConfig>,
+    ) -> Self {
         Self { sinks, sources }
     }
 
-    pub fn sinks(&self) -> &HashMap<String, SinkConfig> {
+    pub const fn sinks(&self) -> &HashMap<String, SinkConfig> {
         &self.sinks
     }
 
-    pub fn sources(&self) -> &HashMap<String, SourceConfig> {
+    pub const fn sources(&self) -> &HashMap<String, SourceConfig> {
         &self.sources
     }
 }

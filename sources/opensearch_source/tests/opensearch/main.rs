@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Search indexing, polling and recovery tests.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod opensearch_source;
 mod opensearch_source_resilience;
@@ -53,7 +62,7 @@ async fn wait_for_failed_checkpoint(harness: &TestHarness) -> bool {
 
 /// Reads new messages with a committed consumer until `min_messages` have arrived.
 async fn poll_next(
-    client: &impl MessageClient,
+    client: &(impl MessageClient + Sync),
     consumer: &str,
     min_messages: usize,
 ) -> Vec<IggyMessage> {
@@ -91,7 +100,7 @@ async fn poll_next(
 
 /// Reads everything on the topic from offset zero, so duplicates stay visible.
 async fn read_from_start(
-    client: &impl MessageClient,
+    client: &(impl MessageClient + Sync),
     consumer: &str,
     min_messages: usize,
 ) -> Vec<IggyMessage> {
@@ -143,5 +152,7 @@ fn sorted_document_ids(payloads: &[Value]) -> Vec<i64> {
 }
 
 fn expected_ids(first: usize, count: usize) -> Vec<i64> {
-    (first..first + count).map(|id| id as i64).collect()
+    (first..first + count)
+        .map(|id| i64::try_from(id).unwrap())
+        .collect()
 }

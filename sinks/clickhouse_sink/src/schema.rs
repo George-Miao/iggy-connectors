@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! ClickHouse column schema model and type string parser used by RowBinary mode.
+//! `ClickHouse` column schema model and type string parser used by `RowBinary` mode.
 //!
 //!
 //! # Type string grammar
 //!
-//! Grammar followed by ClickHouse type strings (as returned by `SELECT type FROM system.columns`):
+//! Grammar followed by `ClickHouse` type strings (as returned by `SELECT type FROM system.columns`):
 //! ```text
 //! type  ::= composite | parameterised | primitive
 //!
@@ -76,24 +76,24 @@ use iggy_connector_sdk::Error;
 use std::collections::HashMap;
 use tracing::error;
 
-/// A single ClickHouse table column.
+/// A single `ClickHouse` table column.
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
     pub ch_type: ChType,
     /// True only for columns with an ordinary DEFAULT expression, meaning
-    /// RowBinaryWithDefaults can skip them with a 0x01 prefix byte.
+    /// `RowBinaryWithDefaults` can skip them with a 0x01 prefix byte.
     /// MATERIALIZED / ALIAS / EPHEMERAL columns are not insertable and are
     /// excluded from the schema entirely rather than flagged here.
     pub has_default: bool,
 }
 
-/// Supported ClickHouse column types.
+/// Supported `ClickHouse` column types.
 ///
 /// Unsupported types (Variant, the new JSON column type, geo types) cause
 /// `parse_type` to return an error, which in turn makes `open()` fail rather
 /// than silently producing corrupt data. `LowCardinality(T)` is transparently
-/// unwrapped to `T` since RowBinary serialises it identically.
+/// unwrapped to `T` since `RowBinary` serialises it identically.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChType {
     // ── Primitives ──────────────────────────────────────────────────────────
@@ -110,11 +110,11 @@ pub enum ChType {
     Float64,
     Boolean,
     Uuid,
-    /// Days since 1970-01-01 stored as UInt16.
+    /// Days since 1970-01-01 stored as `UInt16`.
     Date,
     /// Days since 1970-01-01 stored as Int32.
     Date32,
-    /// Unix seconds stored as UInt32. Optional timezone suffix is ignored for
+    /// Unix seconds stored as `UInt32`. Optional timezone suffix is ignored for
     /// serialisation purposes.
     DateTime,
     /// Unix time scaled by 10^precision stored as Int64.
@@ -123,7 +123,7 @@ pub enum ChType {
     FixedString(usize),
     /// Decimal(precision, scale). Serialised as Int32 / Int64 / Int128.
     Decimal(u8, u8),
-    /// IPv4 address — UInt32, 4 bytes little-endian.
+    /// IPv4 address — `UInt32`, 4 bytes little-endian.
     IPv4,
     /// IPv6 address — 16 bytes, big-endian.
     IPv6,
@@ -133,17 +133,17 @@ pub enum ChType {
     Enum16(HashMap<String, i16>),
 
     // ── Composites (recursive) ───────────────────────────────────────────────
-    Nullable(Box<ChType>),
-    Array(Box<ChType>),
-    /// Map(key_type, value_type)
-    Map(Box<ChType>, Box<ChType>),
+    Nullable(Box<Self>),
+    Array(Box<Self>),
+    /// `Map(key_type, value_type)`
+    Map(Box<Self>, Box<Self>),
     /// Tuple of ordered fields. Each field carries an optional name (named tuples).
-    Tuple(Vec<(Option<String>, ChType)>),
+    Tuple(Vec<(Option<String>, Self)>),
 }
 
 // ─── Public entry point ──────────────────────────────────────────────────────
 
-/// Parse a ClickHouse type string (as returned by `system.columns`) into a
+/// Parse a `ClickHouse` type string (as returned by `system.columns`) into a
 /// `ChType`. Returns `Err(Error::InitError(...))` for unsupported or
 /// unrecognised types.
 pub fn parse_type(s: &str) -> Result<ChType, Error> {
@@ -213,6 +213,9 @@ fn parse_type_inner(s: &str) -> Result<ChType, Error> {
             .map_err(|_| init_err(format!("Invalid FixedString length: {inner}")))?;
         return Ok(ChType::FixedString(n));
     }
+    parse_scalar(s)
+}
+fn parse_scalar(s: &str) -> Result<ChType, Error> {
     // e.g. "DateTime64(3)" or "DateTime64(3, 'UTC')"
     if let Some(inner) = strip_wrapper(s, "DateTime64") {
         // DateTime64(precision) or DateTime64(precision, 'timezone')
@@ -228,9 +231,8 @@ fn parse_type_inner(s: &str) -> Result<ChType, Error> {
         return Ok(ChType::DateTime64(precision));
     }
     // e.g. "DateTime('UTC')"
-    if let Some(inner) = strip_wrapper(s, "DateTime") {
+    if strip_wrapper(s, "DateTime").is_some() {
         // DateTime('timezone') — timezone is ignored for serialisation.
-        let _ = inner;
         return Ok(ChType::DateTime);
     }
     // e.g. "Decimal(18, 4)"
@@ -281,7 +283,9 @@ fn parse_type_inner(s: &str) -> Result<ChType, Error> {
         return Ok(ChType::Decimal(38, scale));
     }
 
-    // Primitive leaf types
+    parse_leaf(s)
+}
+fn parse_leaf(s: &str) -> Result<ChType, Error> {
     match s {
         "String" => Ok(ChType::String),
         "Int8" => Ok(ChType::Int8),
@@ -338,7 +342,7 @@ fn parse_type_inner(s: &str) -> Result<ChType, Error> {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-fn init_err(msg: String) -> Error {
+const fn init_err(msg: String) -> Error {
     Error::InitError(msg)
 }
 
@@ -423,7 +427,7 @@ fn strip_named_tuple_field(s: &str) -> Option<(&str, &str)> {
     let mut chars = s.char_indices().peekable();
     while let Some((_, ch)) = chars.peek() {
         if ch.is_alphanumeric() || *ch == '_' {
-            chars.next();
+            let _: Option<_> = chars.next();
         } else {
             break;
         }
@@ -449,7 +453,7 @@ fn parse_enum_values_i8(s: &str) -> Result<HashMap<String, i8>, Error> {
         let v: i8 = val
             .parse()
             .map_err(|_| init_err(format!("Invalid Enum8 value: {val}")))?;
-        map.insert(name, v);
+        let _: Option<_> = map.insert(name, v);
     }
     Ok(map)
 }
@@ -462,12 +466,12 @@ fn parse_enum_values_i16(s: &str) -> Result<HashMap<String, i16>, Error> {
         let v: i16 = val
             .parse()
             .map_err(|_| init_err(format!("Invalid Enum16 value: {val}")))?;
-        map.insert(name, v);
+        let _: Option<_> = map.insert(name, v);
     }
     Ok(map)
 }
 
-/// Parse a single `'name' = value` pair, returning (name, value_str).
+/// Parse a single `'name' = value` pair, returning (name, `value_str`).
 fn parse_enum_pair(pair: &str) -> Result<(String, &str), Error> {
     let pair = pair.trim();
     // Format: 'name' = value
@@ -746,10 +750,10 @@ mod tests {
             panic!("expected Map")
         };
         assert!(matches!(*k, ChType::String));
-        let ChType::Array(inner) = *v else {
+        let ChType::Array(items) = *v else {
             panic!("expected Array")
         };
-        let ChType::Tuple(fields) = *inner else {
+        let ChType::Tuple(fields) = *items else {
             panic!("expected Tuple")
         };
         assert_eq!(fields.len(), 2);
@@ -784,7 +788,7 @@ mod tests {
         assert!(matches!(fields[1].1, ChType::Map(_, _)));
     }
 
-    /// Map whose value type is itself a Map — exercises that split_two_args
+    /// Map whose value type is itself a Map — exercises that `split_two_args`
     /// does not split on the comma inside the nested Map's argument list.
     #[test]
     fn parses_map_of_maps() {

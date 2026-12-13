@@ -24,12 +24,79 @@ use bytes::Bytes;
 use iggy::prelude::{HeaderKey, HeaderValue, IggyMessage, Partitioning};
 use iggy_common::Identifier;
 use iggy_common::MessageClient;
-use integration::harness::seeds;
+use iggy_connector_rabbitmq_sink::RabbitMQSink;
+use iggy_connector_sdk::{
+    ConsumedMessage, Error, MessagesMetadata, Payload, Schema, Sink, TopicMetadata,
+};
+use integration::harness::{TestFixture, seeds};
 use integration::iggy_harness;
 use lapin::types::{AMQPValue, ShortString};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
+
+#[tokio::test]
+async fn given_disconnected_sink_when_consuming_should_reconnect_and_publish() {
+    const LIMITS: [u32; 3] = [0, 1, 3];
+    let fixture = RabbitMqSinkFixture::setup().await.unwrap();
+    for max_retries in LIMITS {
+        let mut sink = fixture.disconnected_sink(max_retries);
+        sink.open().await.unwrap();
+        sink.close().await.unwrap();
+        publish(&sink, &max_retries.to_le_bytes())
+            .await
+            .expect("reconnect before the first publish");
+        sink.close().await.unwrap();
+    }
+    let delivered = fixture.consume_messages(LIMITS.len()).await.unwrap();
+    assert_eq!(delivered.len(), LIMITS.len());
+    for (message, limit) in delivered.iter().zip(LIMITS) {
+        assert_eq!(message.data, limit.to_le_bytes());
+    }
+}
+
+#[tokio::test]
+async fn given_unroutable_messages_when_channel_clears_should_report_each_batch_as_permanent() {
+    let fixture = RabbitMqSinkUnroutableFixture::setup().await.unwrap();
+    let mut sink = fixture.unroutable_sink();
+    sink.open().await.unwrap();
+    for payload in [b"first".as_slice(), b"second"] {
+        let error = publish(&sink, payload)
+            .await
+            .expect_err("the route has no queue");
+        assert!(matches!(error, Error::InvalidRecordValue(_)), "{error}");
+        assert!(error.is_permanent());
+    }
+    sink.close().await.unwrap();
+}
+
+async fn publish(sink: &RabbitMQSink, payload: &[u8]) -> Result<(), Error> {
+    const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    let topic = TopicMetadata {
+        stream: seeds::names::STREAM.into(),
+        topic: seeds::names::TOPIC.into(),
+    };
+    let metadata = MessagesMetadata {
+        partition_id: 0,
+        current_offset: 0,
+        schema: Schema::Raw,
+    };
+    let message = ConsumedMessage {
+        id: 1,
+        offset: 0,
+        checksum: 0,
+        timestamp: 0,
+        origin_timestamp: 0,
+        headers: None,
+        payload: Payload::Raw(payload.to_vec()),
+    };
+    tokio::time::timeout(
+        RECONNECT_TIMEOUT,
+        sink.consume(&topic, metadata, vec![message]),
+    )
+    .await
+    .expect("a disconnected publish must not block on the state lock")
+}
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/rabbitmq/sink.toml")),
@@ -88,13 +155,13 @@ async fn json_messages_are_published_to_rabbitmq_exchange(
 }
 
 fn header_str(headers: &lapin::types::FieldTable, key: &str) -> Option<String> {
-    headers
-        .inner()
-        .get(&ShortString::from(key))
-        .and_then(|v| match v {
-            AMQPValue::LongString(s) => Some(s.to_string()),
-            _ => None,
-        })
+    headers.inner().get(&ShortString::from(key)).and_then(|v| {
+        if let AMQPValue::LongString(s) = v {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 #[iggy_harness(

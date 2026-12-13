@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! InfluxDB 3.x test container and shared HTTP operations.
+//! `InfluxDB` 3.x test container and shared HTTP operations.
 //!
-//! InfluxDB 3.x uses a simplified data model:
+//! `InfluxDB` 3.x uses a simplified data model:
 //! - No `org` required in write/query URLs.
 //! - `db` replaces `bucket`.
 //! - Write: `POST /api/v3/write_lp?db=X&precision=P`
@@ -38,7 +38,9 @@ const INFLUXDB3_IMAGE: &str = "influxdb";
 const INFLUXDB3_TAG: &str = "3-core";
 const INFLUXDB3_PORT: u16 = 8181;
 
+/// Database used for writes and verification queries.
 pub const INFLUXDB3_DB: &str = "iggy-test-db";
+/// Bearer token for the local server.
 pub const INFLUXDB3_TOKEN: &str = "iggy-v3-test-token";
 
 /// Number of `/ping` attempts before giving up.
@@ -46,51 +48,81 @@ pub const HEALTH_CHECK_ATTEMPTS_V3: usize = 60;
 /// Milliseconds between each `/ping` attempt.
 pub const HEALTH_CHECK_INTERVAL_MS_V3: u64 = 1_000;
 
+/// Iggy stream shared by the fixture and its connector.
 pub const DEFAULT_TEST_STREAM_V3: &str = "test_stream";
+/// Topic where the fixture exchanges messages with the connector.
 pub const DEFAULT_TEST_TOPIC_V3: &str = "test_topic";
 
 // ── env-var keys injected into the connectors runtime ────────────────────────
 
+/// Runtime override for the sink HTTP endpoint.
 pub const ENV_V3_SINK_URL: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_PLUGIN_CONFIG_URL";
+/// Runtime override for the sink API token.
 pub const ENV_V3_SINK_TOKEN: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_PLUGIN_CONFIG_TOKEN";
+/// Runtime override for the sink database name.
 pub const ENV_V3_SINK_DB: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_PLUGIN_CONFIG_DB";
+/// Runtime override for the sink server API version.
 pub const ENV_V3_SINK_VERSION: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_PLUGIN_CONFIG_VERSION";
+/// Runtime override for the sink first Iggy stream name.
 pub const ENV_V3_SINK_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_STREAMS_0_STREAM";
+/// Runtime override for the sink input topics on the first stream.
 pub const ENV_V3_SINK_STREAMS_0_TOPICS: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_STREAMS_0_TOPICS";
+/// Runtime override for the sink message schema for the first stream.
 pub const ENV_V3_SINK_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_STREAMS_0_SCHEMA";
+/// Runtime override for the sink consumer group for the first stream.
 pub const ENV_V3_SINK_STREAMS_0_CONSUMER_GROUP: &str =
     "IGGY_CONNECTORS_SINK_INFLUXDB_STREAMS_0_CONSUMER_GROUP";
+/// Runtime override for the sink shared library path.
 pub const ENV_V3_SINK_PATH: &str = "IGGY_CONNECTORS_SINK_INFLUXDB_PATH";
+/// Runtime override for the sink payload encoding.
 pub const ENV_V3_SINK_PAYLOAD_FORMAT: &str =
     "IGGY_CONNECTORS_SINK_INFLUXDB_PLUGIN_CONFIG_PAYLOAD_FORMAT";
 
+/// Runtime override for the source HTTP endpoint.
 pub const ENV_V3_SOURCE_URL: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_URL";
+/// Runtime override for the source API token.
 pub const ENV_V3_SOURCE_TOKEN: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_TOKEN";
+/// Runtime override for the source database name.
 pub const ENV_V3_SOURCE_DB: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_DB";
+/// Runtime override for the source server API version.
 pub const ENV_V3_SOURCE_VERSION: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_VERSION";
+/// Runtime override for the source query used to fetch records.
 pub const ENV_V3_SOURCE_QUERY: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_QUERY";
+/// Runtime override for the source delay between queries.
 pub const ENV_V3_SOURCE_POLL_INTERVAL: &str =
     "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_POLL_INTERVAL";
+/// Runtime override for the source maximum batch size.
 pub const ENV_V3_SOURCE_BATCH_SIZE: &str =
     "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_BATCH_SIZE";
+/// Runtime override for the source first Iggy stream name.
 pub const ENV_V3_SOURCE_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_STREAMS_0_STREAM";
+/// Runtime override for the source output topic on the first stream.
 pub const ENV_V3_SOURCE_STREAMS_0_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_STREAMS_0_TOPIC";
+/// Runtime override for the source message schema for the first stream.
 pub const ENV_V3_SOURCE_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_STREAMS_0_SCHEMA";
+/// Runtime override for the source field that advances the read cursor.
 pub const ENV_V3_SOURCE_CURSOR_FIELD: &str =
     "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_CURSOR_FIELD";
+/// Runtime override for the source shared library path.
 pub const ENV_V3_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_INFLUXDB_PATH";
+/// Runtime override for the source payload encoding.
 pub const ENV_V3_SOURCE_PAYLOAD_FORMAT: &str =
     "IGGY_CONNECTORS_SOURCE_INFLUXDB_PLUGIN_CONFIG_PAYLOAD_FORMAT";
 
 // ── Container ────────────────────────────────────────────────────────────────
 
+/// Keeps the `InfluxDB` 3.x service available to the fixture.
 pub struct InfluxDb3Container {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
+    /// HTTP endpoint reachable from the host.
     pub base_url: String,
 }
 
 impl InfluxDb3Container {
+    /// Bring up `InfluxDB` 3.x for connector tests.
+    ///
+    /// # Errors
+    /// Returns an error if the container cannot start or become ready.
     pub async fn start() -> Result<Self, TestBinaryError> {
         let container: ContainerAsync<GenericImage> =
             GenericImage::new(INFLUXDB3_IMAGE, INFLUXDB3_TAG)
@@ -141,7 +173,7 @@ impl InfluxDb3Container {
         info!("InfluxDB 3 container available at {base_url}");
 
         Ok(Self {
-            container,
+            _container: container,
             base_url,
         })
     }
@@ -149,6 +181,11 @@ impl InfluxDb3Container {
 
 // ── HTTP client ───────────────────────────────────────────────────────────────
 
+/// Build the HTTP client used by fixture requests.
+///
+/// # Panics
+/// Panics if the HTTP transport cannot initialize.
+#[must_use]
 pub fn create_http_client_v3() -> HttpClient {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -159,8 +196,11 @@ pub fn create_http_client_v3() -> HttpClient {
 
 // ── Shared InfluxDB 3 operations ──────────────────────────────────────────────
 
+/// Shared setup and verification queries for `InfluxDB` 3.x fixtures.
 pub trait InfluxDb3Ops: Sync {
+    /// Access the service backing this fixture.
     fn container(&self) -> &InfluxDb3Container;
+    /// Borrow the client used for setup and verification requests.
     fn http_client(&self) -> &HttpClient;
 
     /// Write line-protocol lines into the test database.
@@ -191,10 +231,10 @@ pub trait InfluxDb3Ops: Sync {
 
             let status = response.status();
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
+                let response_text = response.text().await.unwrap_or_default();
                 return Err(TestBinaryError::FixtureSetup {
                     fixture_type: "InfluxDb3Ops".to_string(),
-                    message: format!("Write error: status={status}, body={body}"),
+                    message: format!("Write error: status={status}, body={response_text}"),
                 });
             }
             Ok(())
@@ -214,7 +254,7 @@ pub trait InfluxDb3Ops: Sync {
                 "format": "jsonl"
             });
 
-            let response = match self
+            let Ok(response) = self
                 .http_client()
                 .post(&url)
                 .header("Authorization", format!("Bearer {INFLUXDB3_TOKEN}"))
@@ -222,10 +262,9 @@ pub trait InfluxDb3Ops: Sync {
                 .json(&body)
                 .send()
                 .await
-            {
-                Ok(r) => r,
-                // Network / timeout errors — table likely not yet created.
-                Err(_) => return Ok(0),
+            else {
+                // The table may not exist while the sink is starting.
+                return Ok(0);
             };
 
             // InfluxDB 3 returns 5xx when the table/namespace does not yet

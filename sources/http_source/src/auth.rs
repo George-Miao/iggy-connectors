@@ -116,7 +116,7 @@ impl Inadmissible {
     /// three ceilings appear as literals below rather than being formatted from
     /// the consts. `given_ceiling_messages_should_quote_the_consts` fails if a
     /// const moves and its message does not.
-    pub fn message(&self) -> &'static str {
+    pub const fn message(self) -> &'static str {
         match self {
             Self::MissingSecret => "a non-empty auth_secret is required",
             Self::UnusedSecret => "auth_type 'none' takes no auth_secret",
@@ -141,7 +141,7 @@ impl Display for Inadmissible {
 /// on it, `restore` only warns. It names which field tripped rather than
 /// answering yes or no, so a warning can say what to shorten.
 pub fn oversized_field(
-    auth_secret: &Option<SecretString>,
+    auth_secret: Option<&SecretString>,
     hmac_header: &str,
     hmac_prefix: &str,
 ) -> Option<Inadmissible> {
@@ -174,7 +174,7 @@ pub fn oversized_secret(secret: &SecretString) -> Option<Inadmissible> {
 /// nothing but a reader comparing the two functions would have caught it.
 pub fn admit_endpoint(
     auth_type: EndpointAuthType,
-    auth_secret: &Option<SecretString>,
+    auth_secret: Option<&SecretString>,
     hmac_header: &str,
     hmac_prefix: &str,
     expires_at: Option<u64>,
@@ -214,8 +214,8 @@ pub fn admit_endpoint(
 /// An empty key is valid for HMAC, so accepting one would leave `auth_type`
 /// advertising a second factor that anyone holding the URL can compute. Shared
 /// so the config path and the management API cannot disagree about it.
-pub fn is_usable_secret(secret: &Option<SecretString>) -> bool {
-    secret.as_ref().is_some_and(is_usable)
+pub fn is_usable_secret(secret: Option<&SecretString>) -> bool {
+    secret.is_some_and(is_usable)
 }
 
 /// The same rule for a secret that is always present, such as a rotation's

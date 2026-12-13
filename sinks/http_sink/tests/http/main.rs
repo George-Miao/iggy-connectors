@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! HTTP delivery, retry and request formatting tests.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod http_sink;
 mod http_sink_delivery;

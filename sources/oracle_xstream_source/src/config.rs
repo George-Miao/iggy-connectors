@@ -28,27 +28,38 @@ const DEFAULT_REATTACH_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BATCH_EVENTS: usize = 1000;
 const DEFAULT_MAX_REATTACH_ATTEMPTS: u32 = 5;
 const SCHEMA_WILDCARD: &str = "*";
-/// Oracle's documented limit for an XStream server name.
+/// Oracle's documented limit for an `XStream` server name.
 const MAX_SERVER_NAME_BYTES: usize = 30;
 
+/// Connection, filtering and retry settings supplied by the runtime.
 #[derive(Debug, Deserialize)]
 pub struct OracleSourceConfig {
     /// Easy Connect string, for example `dbhost:1521/ORCLCDB`. The outbound server lives in the root of a CDB.
     pub connect_string: String,
+    /// Oracle account allowed to attach to the outbound server.
     pub username: String,
+    /// Credentials for the Oracle session.
     pub password: SecretString,
+    /// Name of the configured `XStream` outbound server, up to 30 bytes.
     pub outbound_server: String,
+    /// Override for the Oracle client shared library location.
     pub oci_library_path: Option<String>,
     /// `OWNER.TABLE` names to forward. Empty or absent forwards everything the outbound server captures.
     pub tables: Option<Vec<String>>,
+    /// Delay after a poll that returns neither rows nor a checkpoint.
     pub poll_interval: Option<String>,
+    /// Time budget for receiving changes in one poll.
     pub poll_budget: Option<String>,
+    /// Upper bound on change events drained per poll.
     pub max_batch_events: Option<usize>,
+    /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
+    /// Consecutive attachment attempts before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Resume from the server's own position when the saved position is below its processed low position. That
     /// skips every change in between, so it is off by default and the connector stops instead.
     pub allow_position_reset: Option<bool>,
+    /// Enable per-batch diagnostics.
     pub verbose_logging: Option<bool>,
 }
 
@@ -64,6 +75,10 @@ pub struct Settings {
 }
 
 impl OracleSourceConfig {
+    /// Validates the connection and resolves defaults for polling and retries.
+    ///
+    /// # Errors
+    /// Returns an error for missing credentials, invalid names, durations or limits.
     pub fn settings(&self) -> Result<Settings, Error> {
         if self.connect_string.trim().is_empty() {
             return Err(invalid("connect_string must not be empty"));
@@ -95,16 +110,24 @@ impl OracleSourceConfig {
         if max_reattach_attempts == 0 {
             return Err(invalid("max_reattach_attempts must be greater than zero"));
         }
-        let poll_budget = duration(&self.poll_budget, "poll_budget", DEFAULT_POLL_BUDGET)?;
+        let poll_budget = duration(
+            self.poll_budget.as_deref(),
+            "poll_budget",
+            DEFAULT_POLL_BUDGET,
+        )?;
         if poll_budget.is_zero() {
             return Err(invalid("poll_budget must be greater than zero"));
         }
         Ok(Settings {
-            poll_interval: duration(&self.poll_interval, "poll_interval", DEFAULT_POLL_INTERVAL)?,
+            poll_interval: duration(
+                self.poll_interval.as_deref(),
+                "poll_interval",
+                DEFAULT_POLL_INTERVAL,
+            )?,
             poll_budget,
             max_batch_events,
             reattach_backoff: duration(
-                &self.reattach_backoff,
+                self.reattach_backoff.as_deref(),
                 "reattach_backoff",
                 DEFAULT_REATTACH_BACKOFF,
             )?,
@@ -115,13 +138,12 @@ impl OracleSourceConfig {
     }
 }
 
-fn duration(raw: &Option<String>, name: &str, default: Duration) -> Result<Duration, Error> {
-    match raw {
-        None => Ok(default),
-        Some(text) => humantime::Duration::from_str(text)
+fn duration(raw: Option<&str>, name: &str, default: Duration) -> Result<Duration, Error> {
+    raw.map_or(Ok(default), |text| {
+        humantime::Duration::from_str(text)
             .map(Duration::from)
-            .map_err(|error| invalid(&format!("{name} {text:?}: {error}"))),
-    }
+            .map_err(|error| invalid(&format!("{name} {text:?}: {error}")))
+    })
 }
 
 /// An entry that matches no `OWNER.TABLE` would skip its rows silently while the checkpoint moves past them.
@@ -218,7 +240,7 @@ mod tests {
         }
         let mut config = config();
         config.tables = Some(vec!["APP.T".to_owned(), "app.*".to_owned()]);
-        config.settings().expect("valid entries");
+        let _: Settings = config.settings().expect("valid entries");
     }
 
     #[test]
@@ -227,13 +249,13 @@ mod tests {
             ("connect_string", |c| c.connect_string = " ".to_owned()),
             ("username", |c| c.username.clear()),
             ("password", |c| {
-                c.password = SecretString::from(String::new())
+                c.password = SecretString::from(String::new());
             }),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
             ("outbound_server", |c| c.outbound_server.clear()),
             ("max_batch_events", |c| c.max_batch_events = Some(0)),
             ("max_reattach_attempts", |c| {
-                c.max_reattach_attempts = Some(0)
+                c.max_reattach_attempts = Some(0);
             }),
             ("poll_budget", |c| c.poll_budget = Some("soon".to_owned())),
             ("poll_budget", |c| c.poll_budget = Some("0s".to_owned())),

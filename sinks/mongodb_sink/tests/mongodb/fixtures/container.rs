@@ -68,8 +68,7 @@ pub(super) const ENV_SINK_PATH: &str = "IGGY_CONNECTORS_SINK_MONGODB_PATH";
 
 /// Base container management for MongoDB fixtures.
 pub struct MongoDbContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub(super) connection_uri: String,
 }
 
@@ -109,7 +108,7 @@ impl MongoDbContainer {
         info!("MongoDB container available at {connection_uri}");
 
         Ok(Self {
-            container,
+            _container: container,
             connection_uri,
         })
     }
@@ -213,7 +212,7 @@ impl MongoDbContainer {
         info!("MongoDB single-node replica set available at {connection_uri}");
 
         Ok(Self {
-            container,
+            _container: container,
             connection_uri,
         })
     }

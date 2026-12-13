@@ -239,7 +239,13 @@ cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
 ```
 
-Currently, it does expose the following endpoints:
+When CORS is enabled, put `"*"` first in `allowed_origins` to allow every origin.
+A wildcard after a specific origin fails startup. With `allow_credentials = true`, use explicit origins and headers.
+
+If the connector exists but the requested configuration version does not, the API returns
+`404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
+
+The HTTP API exposes these endpoints.
 
 - `GET /`: welcome message.
 - `GET /health`: process liveness response. It does not check connector health. Inspect `/stats`, `/sources` or `/sinks` for connector status.

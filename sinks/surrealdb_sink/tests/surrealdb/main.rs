@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks record IDs, payloads and authentication scopes against `SurrealDB`.
+
+#![expect(
+    unused_results,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod surrealdb_sink;
 

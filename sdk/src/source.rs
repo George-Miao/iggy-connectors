@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unsafe_code,
+    reason = "This FFI adapter borrows plugin buffers only for the duration of a call under the documented pointer contracts"
+)]
+
 use crate::log::{LogCallback, init_plugin_logging};
 use crate::retry::exponential_backoff;
 use crate::{ConnectorState, ProducedMessages, Source, get_runtime};
@@ -31,17 +36,25 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
+/// Borrowed source message passed across the plugin boundary.
 #[repr(C)]
 pub struct RawMessage {
+    /// Position of the message in the source.
     pub offset: u64,
+    /// Start of the serialized headers.
     pub headers_ptr: *const u8,
+    /// Length of the header buffer in bytes.
     pub headers_len: usize,
+    /// Start of the message body.
     pub payload_ptr: *const u8,
+    /// Length of the message body in bytes.
     pub payload_len: usize,
 }
 
+/// Register the host function that accepts source batches.
 pub type HandleCallback = extern "C" fn(plugin_id: u32, callback: SendCallback) -> i32;
 
+/// Host function that receives a serialized batch from a source.
 pub type SendCallback = extern "C" fn(
     plugin_id: u32,
     batch_id: u64,
@@ -49,7 +62,9 @@ pub type SendCallback = extern "C" fn(
     messages_len: usize,
 ) -> i32;
 
+/// Report the delivery outcome for an outstanding batch.
 pub type BatchResultCallback = extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32;
+/// Notify the host that polling stopped and supply the reason.
 pub type SourceStoppedCallback = extern "C" fn(plugin_id: u32, reason: u8);
 
 /// Reason source polling stopped, reported by the SDK callback or the runtime.
@@ -187,12 +202,18 @@ pub struct BatchPolicy {
 }
 
 impl BatchPolicy {
-    pub fn max_consecutive_nacks(&self) -> Option<NonZeroU32> {
+    /// Consecutive rejection limit, or `None` for unlimited retries.
+    #[must_use]
+    pub const fn max_consecutive_nacks(&self) -> Option<NonZeroU32> {
         self.max_consecutive_nacks
     }
 
     /// Sets the NACK limit. `None` keeps polling with capped backoff until shutdown.
-    pub fn with_max_consecutive_nacks(mut self, max_consecutive_nacks: Option<NonZeroU32>) -> Self {
+    #[must_use]
+    pub const fn with_max_consecutive_nacks(
+        mut self,
+        max_consecutive_nacks: Option<NonZeroU32>,
+    ) -> Self {
         self.max_consecutive_nacks = max_consecutive_nacks;
         self
     }
@@ -209,6 +230,7 @@ impl Default for BatchPolicy {
     }
 }
 
+/// Owns a source instance and tracks its outstanding batch.
 #[derive(Debug)]
 pub struct SourceContainer<T: Source + std::fmt::Debug> {
     id: u32,
@@ -223,6 +245,8 @@ pub struct SourceContainer<T: Source + std::fmt::Debug> {
 }
 
 impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
+    /// Reserve a source handle before opening the connector.
+    #[must_use]
     pub fn new(id: u32) -> Self {
         Self {
             id,
@@ -239,7 +263,10 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
 
     /// # Safety
     /// Do not copy the configuration pointer
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The plugin entry point supplies each FFI buffer as a pointer and a length"
+    )]
     pub unsafe fn open<F, C>(
         &mut self,
         id: u32,
@@ -257,12 +284,12 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         unsafe {
             init_plugin_logging(log_callback);
             let slice = std::slice::from_raw_parts(config_ptr, config_len);
-            let Ok(config_str) = std::str::from_utf8(slice) else {
+            let Ok(config_text) = std::str::from_utf8(slice) else {
                 error!("Failed to read configuration for source connector with ID: {id}");
                 return -1;
             };
 
-            let config = match serde_json::from_str::<C>(config_str) {
+            let config = match serde_json::from_str::<C>(config_text) {
                 Ok(config) => config,
                 Err(error) => {
                     error!(
@@ -310,12 +337,14 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         info!("Closing source connector with ID: {}...", self.id);
         self.closing.store(true, Ordering::Release);
         if let Some(sender) = self.shutdown.take() {
-            let _ = sender.send(());
+            // Polling may have stopped before the host requested shutdown.
+            let _: Option<()> = sender.send(()).ok();
         }
 
         let runtime = get_runtime();
         if let Some(handle) = self.task.take() {
-            let _ = runtime.block_on(handle);
+            // A failed polling task must not prevent the source from closing.
+            let _: Option<()> = runtime.block_on(handle).ok();
         }
 
         let Ok(mut source) = Arc::try_unwrap(source) else {
@@ -407,6 +436,29 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
     }
 }
 
+async fn reject_batch<T: Source>(
+    source: &Arc<T>,
+    consecutive_nacks: &AtomicU32,
+    plugin_id: u32,
+    policy: BatchPolicy,
+    shutdown: &mut watch::Receiver<()>,
+) -> Option<SourceStopReason> {
+    let completion = apply_batch_result(
+        source,
+        consecutive_nacks,
+        SourceBatchResult::Nack,
+        plugin_id,
+        policy.max_consecutive_nacks,
+    )
+    .await;
+    if let BatchCompletion::Stop(reason) = completion {
+        return Some(reason);
+    }
+    sleep_after_nack(consecutive_nacks, policy, shutdown)
+        .await
+        .then_some(SourceStopReason::Shutdown)
+}
+
 async fn handle_messages<T, F>(
     plugin_id: u32,
     source: Arc<T>,
@@ -425,22 +477,77 @@ where
         source,
         callback,
         shutdown,
-        pending_batch,
-        consecutive_nacks,
+        BatchTracking {
+            pending_batch,
+            consecutive_nacks,
+        },
         policy,
         postcard::to_allocvec,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BatchTracking {
+    pending_batch: Arc<Mutex<Option<PendingBatch>>>,
+    consecutive_nacks: Arc<AtomicU32>,
+}
+
+impl BatchTracking {
+    async fn wait_for_result<T: Source>(
+        &self,
+        source: &Arc<T>,
+        plugin_id: u32,
+        batch_id: u64,
+        shutdown: &mut watch::Receiver<()>,
+        mut result_receiver: oneshot::Receiver<BatchCompletion>,
+        policy: BatchPolicy,
+    ) -> (BatchCompletion, bool) {
+        let mut timeout_warned = false;
+        loop {
+            let outcome = tokio::select! {
+                biased;
+                result = &mut result_receiver => {
+                    (result.unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)), false)
+                },
+                _ = shutdown.changed() => {
+                    let completion = match clear_pending_batch(
+                        &self.pending_batch,
+                        batch_id,
+                        plugin_id,
+                    ) {
+                        PendingBatchClearResult::Cleared => apply_batch_result(
+                            source,
+                            &self.consecutive_nacks,
+                            SourceBatchResult::Nack,
+                            plugin_id,
+                            policy.max_consecutive_nacks,
+                        ).await,
+                        PendingBatchClearResult::ResultReceived
+                        | PendingBatchClearResult::Unavailable => (&mut result_receiver)
+                            .await
+                            .unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)),
+                    };
+                    (completion, true)
+                },
+                () = tokio::time::sleep(policy.result_timeout), if !timeout_warned => {
+                    warn!(
+                        "Still waiting for batch result for source connector with ID: {plugin_id}, batch ID: {batch_id}"
+                    );
+                    timeout_warned = true;
+                    continue;
+                }
+            };
+            break outcome;
+        }
+    }
+}
+
 async fn handle_messages_with_serializer<T, F, S>(
     plugin_id: u32,
     source: Arc<T>,
     callback: F,
     mut shutdown: watch::Receiver<()>,
-    pending_batch: Arc<Mutex<Option<PendingBatch>>>,
-    consecutive_nacks: Arc<AtomicU32>,
+    tracking: BatchTracking,
     policy: BatchPolicy,
     serialize: S,
 ) -> SourceStopReason
@@ -469,98 +576,34 @@ where
                     Ok(messages) => messages,
                     Err(err) => {
                         error!("Failed to serialize messages for source connector with ID: {plugin_id}. {err}");
-                        let completion = apply_batch_result(
-                                &source,
-                                &consecutive_nacks,
-                                SourceBatchResult::Nack,
-                                plugin_id,
-                                policy.max_consecutive_nacks,
-                            )
-                            .await;
-                        if let BatchCompletion::Stop(reason) = completion {
+                        if let Some(reason) = reject_batch(&source, &tracking.consecutive_nacks, plugin_id, policy, &mut shutdown).await {
                             break reason;
-                        }
-                        if sleep_after_nack(&consecutive_nacks, policy, &mut shutdown).await {
-                            break SourceStopReason::Shutdown;
                         }
                         continue;
                     }
                 };
 
-                let (result_sender, mut result_receiver) = oneshot::channel();
-                {
-                    let mut pending = lock_pending_batch(&pending_batch);
-                    *pending = Some(PendingBatch {
-                        id: batch_id,
-                        result_sender,
-                        result_received: false,
-                    });
-                }
+                let result_receiver = register_pending_batch(&tracking.pending_batch, batch_id);
 
                 let callback_result = callback(plugin_id, batch_id, messages.as_ptr(), messages.len());
                 drop(messages);
 
                 if callback_result != 0 {
-                    if clear_pending_batch(&pending_batch, batch_id, plugin_id)
+                    if clear_pending_batch(&tracking.pending_batch, batch_id, plugin_id)
                         != PendingBatchClearResult::Cleared
                     {
                         break SourceStopReason::Unexpected;
                     }
-                    let completion = apply_batch_result(
-                        &source,
-                        &consecutive_nacks,
-                        SourceBatchResult::Nack,
-                        plugin_id,
-                        policy.max_consecutive_nacks,
-                    )
-                    .await;
-                    if let BatchCompletion::Stop(reason) = completion {
+                    if let Some(reason) = reject_batch(&source, &tracking.consecutive_nacks, plugin_id, policy, &mut shutdown).await {
                         break reason;
-                    }
-                    if sleep_after_nack(&consecutive_nacks, policy, &mut shutdown).await {
-                        break SourceStopReason::Shutdown;
                     }
                     batch_id += 1;
                     continue;
                 }
 
-                let mut timeout_warned = false;
-                let (completion, shutting_down) = loop {
-                    let outcome = tokio::select! {
-                        biased;
-                        result = &mut result_receiver => {
-                            (result.unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)), false)
-                        },
-                        _ = shutdown.changed() => {
-                            let completion = match clear_pending_batch(
-                                &pending_batch,
-                                batch_id,
-                                plugin_id,
-                            ) {
-                                PendingBatchClearResult::Cleared => apply_batch_result(
-                                    &source,
-                                    &consecutive_nacks,
-                                    SourceBatchResult::Nack,
-                                    plugin_id,
-                                    policy.max_consecutive_nacks,
-                                ).await,
-                                PendingBatchClearResult::ResultReceived
-                                | PendingBatchClearResult::Unavailable => (&mut result_receiver)
-                                    .await
-                                    .unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)),
-                            };
-                            (completion, true)
-                        },
-                        _ = tokio::time::sleep(policy.result_timeout), if !timeout_warned => {
-                            warn!(
-                                "Still waiting for batch result for source connector with ID: {plugin_id}, batch ID: {batch_id}"
-                            );
-                            timeout_warned = true;
-                            continue;
-                        }
-                    };
-                    break outcome;
-                };
+                let (completion, shutting_down) = tracking.wait_for_result(
+                    &source, plugin_id, batch_id, &mut shutdown, result_receiver, policy,
+                ).await;
 
                 if let BatchCompletion::Stop(reason) = completion {
                     break reason;
@@ -574,7 +617,7 @@ where
                 if matches!(
                     completion,
                     BatchCompletion::Applied(SourceBatchResult::Nack)
-                ) && sleep_after_nack(&consecutive_nacks, policy, &mut shutdown).await
+                ) && sleep_after_nack(&tracking.consecutive_nacks, policy, &mut shutdown).await
                 {
                     break SourceStopReason::Shutdown;
                 }
@@ -582,6 +625,19 @@ where
             }
         }
     }
+}
+
+fn register_pending_batch(
+    pending_batch: &Mutex<Option<PendingBatch>>,
+    id: u64,
+) -> oneshot::Receiver<BatchCompletion> {
+    let (result_sender, receiver) = oneshot::channel();
+    *lock_pending_batch(pending_batch) = Some(PendingBatch {
+        id,
+        result_sender,
+        result_received: false,
+    });
+    receiver
 }
 
 fn complete_pending_batch<T>(
@@ -596,15 +652,12 @@ fn complete_pending_batch<T>(
 where
     T: Source + 'static,
 {
-    let (result, invalid_result) = match SourceBatchResult::try_from(result_code) {
-        Ok(result) => (result, false),
-        Err(()) => {
-            error!(
-                "Invalid batch result: {result_code} for source connector with ID: {plugin_id}; treating it as Nack"
-            );
-            (SourceBatchResult::Nack, true)
-        }
-    };
+    let (result, invalid_result) = SourceBatchResult::try_from(result_code).map_or_else(|()| {
+        error!(
+            "Invalid batch result: {result_code} for source connector with ID: {plugin_id}; treating it as Nack"
+        );
+        (SourceBatchResult::Nack, true)
+    }, |result| (result, false));
 
     if !mark_batch_result_received(pending_batch, batch_id, plugin_id) {
         return -1;
@@ -659,6 +712,7 @@ fn mark_batch_result_received(
     }
 
     current.result_received = true;
+    drop(pending);
     true
 }
 
@@ -680,7 +734,7 @@ fn take_pending_batch(
         return None;
     }
 
-    pending.take_if(|current| current.id == batch_id)
+    pending.take()
 }
 
 fn clear_pending_batch(
@@ -703,7 +757,7 @@ fn clear_pending_batch(
         return PendingBatchClearResult::ResultReceived;
     }
 
-    pending.take();
+    let _: Option<_> = pending.take();
     PendingBatchClearResult::Cleared
 }
 
@@ -753,7 +807,7 @@ async fn sleep_after_nack(
 ) -> bool {
     tokio::select! {
         _ = shutdown.changed() => true,
-        _ = tokio::time::sleep(nack_retry_delay(consecutive_nacks, policy)) => false,
+        () = tokio::time::sleep(nack_retry_delay(consecutive_nacks, policy)) => false,
     }
 }
 
@@ -766,6 +820,7 @@ fn nack_retry_delay(consecutive_nacks: &AtomicU32, policy: BatchPolicy) -> Durat
     )
 }
 
+/// Export the source plugin entry points for the supplied implementation.
 #[macro_export]
 macro_rules! source_connector {
     ($type:ty) => {
@@ -886,6 +941,10 @@ macro_rules! source_connector {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests inspect recorded batches and counters after the polling loop exits"
+)]
 mod tests {
     use super::*;
     use crate::{ProducedMessages, Schema};
@@ -1623,7 +1682,7 @@ mod tests {
             assert_eq!(batch_receiver.recv().await, Some(2));
 
             task.abort();
-            let _ = task.await;
+            assert!(task.await.unwrap_err().is_cancelled());
         });
     }
 
@@ -1682,7 +1741,7 @@ mod tests {
             assert_eq!(next_batch_id, 2);
 
             task.abort();
-            let _ = task.await;
+            assert!(task.await.unwrap_err().is_cancelled());
         });
     }
 
@@ -2030,8 +2089,10 @@ mod tests {
                 source_for_task,
                 |_, _, _, _| panic!("serialization failure must prevent the callback"),
                 shutdown_receiver,
-                pending_batch,
-                nacks_for_task,
+                BatchTracking {
+                    pending_batch,
+                    consecutive_nacks: nacks_for_task,
+                },
                 policy,
                 |_| Err(postcard::Error::SerdeSerCustom),
             ));

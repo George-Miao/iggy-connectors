@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks index creation and document ingestion against a Quickwit container.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers require successful requests but only inspect the indexed documents"
+)]
+
 mod fixtures;
 mod quickwit_sink;
 

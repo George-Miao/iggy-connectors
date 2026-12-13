@@ -22,7 +22,7 @@ use s3::{Bucket, Region};
 use secrecy::ExposeSecret;
 use tracing::info;
 
-pub(crate) async fn create_bucket(config: &S3SinkConfig) -> Result<Box<Bucket>, Error> {
+pub fn create_bucket(config: &S3SinkConfig) -> Result<Box<Bucket>, Error> {
     if config.access_key_id.is_some() != config.secret_access_key.is_some() {
         return Err(Error::InvalidConfigValue(
             "Partially configured credentials. You must provide both access_key_id \
@@ -31,27 +31,25 @@ pub(crate) async fn create_bucket(config: &S3SinkConfig) -> Result<Box<Bucket>, 
         ));
     }
 
-    let credentials = match (&config.access_key_id, &config.secret_access_key) {
-        (Some(key), Some(secret)) => {
-            let key_len = key.expose_secret().len();
-            info!("Using explicit S3 credentials (key length: {key_len} chars)");
-            Credentials::new(
-                Some(key.expose_secret()),
-                Some(secret.expose_secret()),
-                None,
-                None,
-                None,
-            )
-            .map_err(|e| Error::InitError(format!("Failed to create S3 credentials: {e}")))?
-        }
-        _ => {
-            info!(
-                "No explicit credentials provided, using default credential chain (env vars / instance profile)"
-            );
-            Credentials::default().map_err(|e| {
-                Error::InitError(format!("Failed to load default S3 credentials: {e}"))
-            })?
-        }
+    let credentials = if let (Some(key), Some(secret)) =
+        (&config.access_key_id, &config.secret_access_key)
+    {
+        let key_len = key.expose_secret().len();
+        info!("Using explicit S3 credentials (key length: {key_len} chars)");
+        Credentials::new(
+            Some(key.expose_secret()),
+            Some(secret.expose_secret()),
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| Error::InitError(format!("Failed to create S3 credentials: {e}")))?
+    } else {
+        info!(
+            "No explicit credentials provided, using default credential chain (env vars / instance profile)"
+        );
+        Credentials::default()
+            .map_err(|e| Error::InitError(format!("Failed to load default S3 credentials: {e}")))?
     };
 
     let region = match &config.endpoint {
@@ -70,7 +68,9 @@ pub(crate) async fn create_bucket(config: &S3SinkConfig) -> Result<Box<Bucket>, 
     let mut bucket = Bucket::new(&config.bucket, region, credentials)
         .map_err(|e| Error::InitError(format!("Failed to create S3 bucket handle: {e}")))?;
 
-    let use_path_style = config.path_style.unwrap_or(config.endpoint.is_some());
+    let use_path_style = config
+        .path_style
+        .unwrap_or_else(|| config.endpoint.is_some());
     if use_path_style {
         bucket.set_path_style();
     }
@@ -114,19 +114,17 @@ mod tests {
             secret_access_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
             ..base_config()
         };
-        let rt = tokio::runtime::Runtime::new().unwrap();
         // create_bucket will succeed on credential validation but may fail on
         // actual region parsing in test env -- we just check it gets past validation
-        let result = rt.block_on(create_bucket(&config));
-        assert!(result.is_ok() || !format!("{:?}", result).contains("Partially configured"));
+        let result = create_bucket(&config);
+        assert!(result.is_ok() || !format!("{result:?}").contains("Partially configured"));
     }
 
     #[test]
     fn validate_no_credentials() {
         let config = base_config();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(create_bucket(&config));
-        assert!(result.is_ok() || !format!("{:?}", result).contains("Partially configured"));
+        let result = create_bucket(&config);
+        assert!(result.is_ok() || !format!("{result:?}").contains("Partially configured"));
     }
 
     #[test]
@@ -136,8 +134,7 @@ mod tests {
             secret_access_key: None,
             ..base_config()
         };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(create_bucket(&config));
+        let result = create_bucket(&config);
         assert!(result.is_err());
     }
 
@@ -148,8 +145,7 @@ mod tests {
             secret_access_key: Some("secret".into()),
             ..base_config()
         };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(create_bucket(&config));
+        let result = create_bucket(&config);
         assert!(result.is_err());
     }
 }

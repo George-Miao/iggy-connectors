@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! PostgreSQL sink for message envelopes, relational rows and CDC events.
+
 mod envelope;
 mod rows;
 
@@ -48,18 +50,25 @@ enum Writer {
     Rows(RowWriter),
 }
 
+/// How the sink applies each batch to the destination table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
+    /// Insert every row and fail on conflicts.
     #[default]
     Insert,
+    /// Skip rows that conflict with an existing key.
     Ignore,
+    /// Update the matching row on a key conflict.
     Upsert,
+    /// Apply change events and record their positions in the same transaction.
     Cdc,
 }
 
+/// Writes message batches to a PostgreSQL table.
 #[derive(Debug)]
 pub struct PostgresSink {
+    /// Plugin instance identifier assigned by the runtime.
     pub id: u32,
     pool: Option<Pool<Postgres>>,
     config: PostgresSinkConfig,
@@ -71,67 +80,106 @@ pub struct PostgresSink {
     retry_delay: Duration,
 }
 
+/// Connection, destination and write options deserialized from connector settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresSinkConfig {
+    /// PostgreSQL connection string for the destination pool.
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
+    /// Single table identifier. Dots are part of the name.
     pub target_table: String,
+    /// Destination schema, or the connection's search path if absent.
     pub target_schema: Option<String>,
+    /// How to handle inserts, conflicts and change events.
     #[serde(default)]
     pub write_mode: WriteMode,
+    /// Destination columns populated from JSON. An empty list selects the message envelope.
     #[serde(default)]
     pub columns: Vec<String>,
+    /// Columns that identify a row for conflict resolution or change events.
     #[serde(default)]
     pub key_columns: Vec<String>,
+    /// Expected table in change events. Defaults to the target table.
     pub source_table: Option<String>,
+    /// Expected schema in change events, if set.
     pub source_schema: Option<String>,
+    /// Table in the target schema that tracks applied change events.
     pub checkpoint_table: Option<String>,
+    /// Maximum messages per chunk. Zero selects one message.
     pub batch_size: Option<u32>,
+    /// Connection limit for the pool.
     pub max_connections: Option<u32>,
+    /// Create the destination table if it does not exist.
     pub auto_create_table: Option<bool>,
+    /// Include Iggy metadata columns in the message envelope.
     pub include_metadata: Option<bool>,
+    /// Include the message checksum in the envelope.
     pub include_checksum: Option<bool>,
+    /// Include the original message timestamp in the envelope.
     pub include_origin_timestamp: Option<bool>,
+    /// Envelope payload format. Accepts `bytea`, `json`, `jsonb` or `text`.
     pub payload_format: Option<String>,
+    /// Log batch details at info level.
     pub verbose_logging: Option<bool>,
+    /// Total write attempts for transient failures, with a minimum of one.
     pub max_retries: Option<u32>,
+    /// Base duration for the delay between write attempts.
     pub retry_delay: Option<String>,
 }
 
+/// PostgreSQL storage type for the message envelope payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PayloadFormat {
+    /// Store the original bytes in a `BYTEA` column.
     #[default]
     Bytea,
+    /// Store a JSON document in a `JSONB` column.
     Json,
+    /// Store UTF-8 data in a `TEXT` column.
     Text,
 }
 
 impl PayloadFormat {
     fn from_config(s: Option<&str>) -> Self {
-        match s.map(|s| s.to_lowercase()).as_deref() {
-            Some("json") | Some("jsonb") => PayloadFormat::Json,
-            Some("text") => PayloadFormat::Text,
-            _ => PayloadFormat::Bytea,
+        match s.map(str::to_lowercase).as_deref() {
+            Some("json" | "jsonb") => Self::Json,
+            Some("text") => Self::Text,
+            _ => Self::Bytea,
         }
     }
 
-    fn sql_type(&self) -> &'static str {
+    const fn sql_type(self) -> &'static str {
         match self {
-            PayloadFormat::Bytea => "BYTEA",
-            PayloadFormat::Json => "JSONB",
-            PayloadFormat::Text => "TEXT",
+            Self::Bytea => "BYTEA",
+            Self::Json => "JSONB",
+            Self::Text => "TEXT",
         }
     }
 }
 
 impl PostgresSink {
+    /// Creates a disconnected sink for the runtime to open.
+    ///
+    /// ```
+    /// use iggy_connector_postgres_sink::{PostgresSink, PostgresSinkConfig, WriteMode};
+    ///
+    /// let config: PostgresSinkConfig = serde_json::from_str(
+    ///     r#"{"connection_string":"postgres://localhost/events","target_table":"events"}"#,
+    /// )?;
+    /// let sink = PostgresSink::new(1, PostgresSinkConfig {
+    ///     write_mode: WriteMode::Ignore,
+    ///     ..config
+    /// });
+    /// assert_eq!(sink.id, 1);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
     pub fn new(id: u32, config: PostgresSinkConfig) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
         let delay_str = config.retry_delay.as_deref().unwrap_or(DEFAULT_RETRY_DELAY);
         let retry_delay = HumanDuration::from_str(delay_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(1));
-        PostgresSink {
+            .map_or_else(|_| Duration::from_secs(1), std::convert::Into::into);
+        Self {
             id,
             pool: None,
             config,
@@ -222,7 +270,7 @@ impl PostgresSink {
             .await
             .map_err(|e| Error::InitError(format!("Failed to connect to PostgreSQL: {e}")))?;
 
-        sqlx::query("SELECT 1")
+        let _: sqlx::postgres::PgQueryResult = sqlx::query("SELECT 1")
             .execute(&pool)
             .await
             .map_err(|e| Error::InitError(format!("Database connectivity test failed: {e}")))?;
@@ -265,10 +313,11 @@ impl PostgresSink {
             sql.push_str(", iggy_origin_timestamp TIMESTAMP WITH TIME ZONE");
         }
 
-        sql.push_str(&format!(", payload {payload_type}"));
+        sql.push_str(", payload ");
+        sql.push_str(payload_type);
         sql.push_str(", created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW())");
 
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let _: sqlx::postgres::PgQueryResult = sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(pool)
             .await
             .map_err(|e| Error::InitError(format!("Failed to create table '{table_name}': {e}")))?;
@@ -308,7 +357,8 @@ impl PostgresSink {
             match result {
                 Ok(()) => processed += chunk.len() as u64,
                 Err(error) => {
-                    self.insertion_errors
+                    let _: u64 = self
+                        .insertion_errors
                         .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                     error!(
                         first_offset = chunk[0].offset,
@@ -318,7 +368,7 @@ impl PostgresSink {
                     );
                     if last_error
                         .as_ref()
-                        .is_none_or(|error: &Error| !error.is_permanent())
+                        .is_none_or(|previous: &Error| !previous.is_permanent())
                     {
                         last_error = Some(error);
                     }
@@ -328,7 +378,8 @@ impl PostgresSink {
                 }
             }
         }
-        self.messages_processed
+        let _: u64 = self
+            .messages_processed
             .fetch_add(processed, Ordering::Relaxed);
         if self.verbose {
             info!(
@@ -397,7 +448,7 @@ impl PostgresSinkConfig {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        self.table(&self.target_table)?;
+        let _: String = self.table(&self.target_table)?;
         if self.max_connections == Some(0) {
             return Err(Error::InvalidConfigValue(
                 "max_connections must be positive".into(),
@@ -440,11 +491,10 @@ impl PostgresSinkConfig {
 }
 
 fn parse_timestamp(micros: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp(
-        (micros / 1_000_000) as i64,
-        ((micros % 1_000_000) * 1_000) as u32,
-    )
-    .unwrap_or_else(Utc::now)
+    i64::try_from(micros)
+        .ok()
+        .and_then(DateTime::from_timestamp_micros)
+        .unwrap_or_else(Utc::now)
 }
 
 async fn execute_write(
@@ -470,7 +520,7 @@ fn reconnect_after_error(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Io(_))
         || error
             .as_database_error()
-            .and_then(|db| db.code())
+            .and_then(sqlx::error::DatabaseError::code)
             .is_some_and(|code| {
                 code.starts_with("08")
                     || matches!(
@@ -481,18 +531,17 @@ fn reconnect_after_error(error: &sqlx::Error) -> bool {
 }
 
 fn is_transient_error(e: &sqlx::Error) -> bool {
-    match e {
-        error if reconnect_after_error(error) => true,
-        sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::PoolClosed => false,
-        sqlx::Error::Protocol(_) => false,
-        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
-            code.starts_with("53")
-                || code.starts_with("58")
-                || matches!(code.as_ref(), "40001" | "40P01" | "55P03" | "57014")
-        }),
-        _ => false,
+    if reconnect_after_error(e) || matches!(e, sqlx::Error::PoolTimedOut) {
+        return true;
     }
+    let sqlx::Error::Database(db_err) = e else {
+        return false;
+    };
+    db_err.code().is_some_and(|code| {
+        code.starts_with("53")
+            || code.starts_with("58")
+            || matches!(code.as_ref(), "40001" | "40P01" | "55P03" | "57014")
+    })
 }
 
 fn quote_identifier(name: &str) -> Result<String, Error> {
@@ -527,6 +576,10 @@ mod tests {
         let config =
             br#"{"connection_string":"invalid","target_table":"items","write_mode":"cdc"}"#;
         let mut container = iggy_connector_sdk::sink::SinkContainer::new(1);
+        #[expect(
+            unsafe_code,
+            reason = "The config buffer outlives the synchronous FFI call"
+        )]
         let status =
             unsafe { container.open(1, config.as_ptr(), config.len(), log, PostgresSink::new) };
         assert_eq!(
@@ -749,8 +802,8 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(patch.as_object().unwrap().clone());
-            let config: PostgresSinkConfig = serde_json::from_value(value).unwrap();
-            assert!(config.validate().is_err(), "{patch}");
+            let candidate: PostgresSinkConfig = serde_json::from_value(value).unwrap();
+            assert!(candidate.validate().is_err(), "{patch}");
         }
     }
 

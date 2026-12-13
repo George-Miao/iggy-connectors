@@ -17,6 +17,7 @@
 
 use crate::{Error, Payload, Schema, StreamDecoder};
 
+/// Reads messages encoded as raw bytes.
 pub struct RawStreamDecoder;
 
 impl StreamDecoder for RawStreamDecoder {

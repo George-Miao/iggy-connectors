@@ -87,6 +87,17 @@ pub enum RuntimeError {
     CannotConvertConfiguration,
     #[error("IO operation failed with error: {0:?}")]
     IoError(#[from] std::io::Error),
+    #[error("Failed to start HTTP listener on {address}: {source}")]
+    HttpListener {
+        address: String,
+        source: std::io::Error,
+    },
+    #[error("Failed to load HTTP TLS certificate {cert_file:?} and key {key_file:?}: {source}")]
+    HttpTls {
+        cert_file: String,
+        key_file: String,
+        source: std::io::Error,
+    },
     #[error("Failed to list configuration environment variables")]
     ListConfigEnvVars(#[source] std::io::Error),
     #[error("Failed to create Tokio runtime")]
@@ -102,23 +113,35 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
-    pub fn as_code(&self) -> &'static str {
+    pub const fn as_code(&self) -> &'static str {
         match self {
-            RuntimeError::SinkNotFound(_) => "sink_not_found",
-            RuntimeError::SinkConfigNotFound(_, _) => "sink_config_not_found",
-            RuntimeError::SourceNotFound(_) => "source_not_found",
-            RuntimeError::SourceConfigNotFound(_, _) => "source_config_not_found",
-            RuntimeError::MissingIggyCredentials => "invalid_configuration",
-            RuntimeError::InvalidConfiguration(_) => "invalid_configuration",
-            RuntimeError::InvalidConnectorKey(_) => "invalid_connector_key",
-            RuntimeError::UnsupportedPollInterval(_) => "invalid_configuration",
-            RuntimeError::AtLeastOnceUnsupported(_, _) => "invalid_configuration",
-            RuntimeError::HttpRequestFailed(_) => "http_request_failed",
-            RuntimeError::StateLoadFailed { .. } => "state_load_failed",
-            RuntimeError::TokenFileNotFound(_) => "invalid_configuration",
-            RuntimeError::TokenFileReadError(_, _) => "invalid_configuration",
-            RuntimeError::TokenFileEmpty(_) => "invalid_configuration",
-            _ => "error",
+            Self::SinkNotFound(_) => "sink_not_found",
+            Self::SinkConfigNotFound(_, _) => "sink_config_not_found",
+            Self::SourceNotFound(_) => "source_not_found",
+            Self::SourceConfigNotFound(_, _) => "source_config_not_found",
+            Self::MissingIggyCredentials
+            | Self::InvalidConfiguration(_)
+            | Self::UnsupportedPollInterval(_)
+            | Self::AtLeastOnceUnsupported(_, _)
+            | Self::TokenFileNotFound(_)
+            | Self::TokenFileReadError(_, _)
+            | Self::TokenFileEmpty(_) => "invalid_configuration",
+            Self::InvalidConnectorKey(_) => "invalid_connector_key",
+            Self::HttpRequestFailed(_) => "http_request_failed",
+            Self::StateLoadFailed { .. } => "state_load_failed",
+            Self::DeliveryStopped { .. }
+            | Self::FailedToSerializeTopicMetadata
+            | Self::FailedToSerializeMessagesMetadata
+            | Self::FailedToSerializeRawMessages
+            | Self::ConnectorSdkError(_)
+            | Self::IggyError(_)
+            | Self::MissingTlsCertificateFile
+            | Self::CannotConvertConfiguration
+            | Self::IoError(_)
+            | Self::HttpListener { .. }
+            | Self::HttpTls { .. }
+            | Self::ListConfigEnvVars(_)
+            | Self::RuntimeCreation(_) => "error",
         }
     }
 }

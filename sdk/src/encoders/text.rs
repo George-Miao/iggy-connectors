@@ -17,6 +17,7 @@
 
 use crate::{Error, Payload, Schema, StreamEncoder};
 
+/// Encodes messages as UTF-8 text.
 pub struct TextStreamEncoder;
 
 impl StreamEncoder for TextStreamEncoder {
@@ -30,7 +31,9 @@ impl StreamEncoder for TextStreamEncoder {
             Payload::Json(value) => {
                 Ok(simd_json::to_vec(&value).map_err(|_| Error::InvalidJsonPayload)?)
             }
-            _ => Err(Error::InvalidPayloadType),
+            Payload::Raw(_) | Payload::Proto(_) | Payload::FlatBuffer(_) | Payload::Avro(_) => {
+                Err(Error::InvalidPayloadType)
+            }
         }
     }
 }

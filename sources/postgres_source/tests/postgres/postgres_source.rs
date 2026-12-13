@@ -39,7 +39,7 @@ use crate::fixtures::{
     PostgresSourceNonUniqueTrackingFixture, PostgresSourceNumericTrackingFixture,
     PostgresSourceOps, PostgresSourceTextKeyFixture,
 };
-use iggy_connector_testing::create_test_messages;
+use iggy_connector_testing::{TestMessage, create_test_messages};
 
 #[iggy_harness(
     cluster_nodes = 1,
@@ -87,17 +87,7 @@ async fn json_rows_source_produces_messages_to_iggy(
 
     let test_messages = create_test_messages(TEST_MESSAGE_COUNT);
     for msg in &test_messages {
-        fixture
-            .insert_row(
-                &pool,
-                msg.id as i32,
-                &msg.name,
-                msg.count as i32,
-                msg.amount,
-                msg.active,
-                msg.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, msg).await;
     }
     pool.close().await;
 
@@ -216,7 +206,11 @@ async fn given_delete_after_read_when_iggy_crashes_should_delete_only_after_rede
 
     for index in 0..TEST_MESSAGE_COUNT {
         fixture
-            .insert_row(&pool, &format!("row_{index}"), index as i32)
+            .insert_row(
+                &pool,
+                &format!("row_{index}"),
+                i32::try_from(index).unwrap(),
+            )
             .await;
     }
 
@@ -224,7 +218,7 @@ async fn given_delete_after_read_when_iggy_crashes_should_delete_only_after_rede
     assert_eq!(failed_source.status, ConnectorStatus::Error);
     assert_eq!(
         fixture.count_rows(&pool).await,
-        TEST_MESSAGE_COUNT as i64,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "NACKed rows must not be deleted"
     );
 
@@ -414,7 +408,9 @@ async fn bytea_rows_source_produces_raw_messages_to_iggy(
     ];
 
     for (i, payload) in payloads.iter().enumerate() {
-        fixture.insert_payload(&pool, (i + 1) as i32, payload).await;
+        fixture
+            .insert_payload(&pool, i32::try_from(i + 1).unwrap(), payload)
+            .await;
     }
     pool.close().await;
 
@@ -479,7 +475,9 @@ async fn jsonb_rows_source_produces_json_messages_to_iggy(
     ];
 
     for (i, payload) in json_payloads.iter().enumerate() {
-        fixture.insert_json(&pool, (i + 1) as i32, payload).await;
+        fixture
+            .insert_json(&pool, i32::try_from(i + 1).unwrap(), payload)
+            .await;
     }
     pool.close().await;
 
@@ -544,7 +542,7 @@ async fn delete_after_read_source_removes_rows_after_producing(
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
-            .insert_row(&pool, &format!("row_{i}"), (i * 10) as i32)
+            .insert_row(&pool, &format!("row_{i}"), i32::try_from(i * 10).unwrap())
             .await;
     }
 
@@ -762,7 +760,7 @@ async fn processed_column_source_marks_rows_after_producing(
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
-            .insert_row(&pool, &format!("row_{i}"), (i * 10) as i32)
+            .insert_row(&pool, &format!("row_{i}"), i32::try_from(i * 10).unwrap())
             .await;
     }
 
@@ -770,10 +768,8 @@ async fn processed_column_source_marks_rows_after_producing(
     let initial_processed = fixture.count_processed(&pool).await;
     assert_eq!(
         initial_unprocessed + initial_processed,
-        TEST_MESSAGE_COUNT as i64,
-        "Expected {TEST_MESSAGE_COUNT} total rows before processing, got {} unprocessed + {} processed",
-        initial_unprocessed,
-        initial_processed
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
+        "Expected {TEST_MESSAGE_COUNT} total rows before processing, got {initial_unprocessed} unprocessed + {initial_processed} processed"
     );
 
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
@@ -820,7 +816,7 @@ async fn processed_column_source_marks_rows_after_producing(
     for _ in 0..POLL_ATTEMPTS {
         final_unprocessed = fixture.count_unprocessed(&pool).await;
         final_processed = fixture.count_processed(&pool).await;
-        if final_unprocessed == 0 && final_processed == TEST_MESSAGE_COUNT as i64 {
+        if final_unprocessed == 0 && final_processed == i64::try_from(TEST_MESSAGE_COUNT).unwrap() {
             break;
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
@@ -830,13 +826,15 @@ async fn processed_column_source_marks_rows_after_producing(
         "Expected 0 unprocessed rows after processing, got {final_unprocessed}"
     );
     assert_eq!(
-        final_processed, TEST_MESSAGE_COUNT as i64,
+        final_processed,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected {TEST_MESSAGE_COUNT} processed rows after processing, got {final_processed}"
     );
 
     let total_count = fixture.count_rows(&pool).await;
     assert_eq!(
-        total_count, TEST_MESSAGE_COUNT as i64,
+        total_count,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Rows should not be deleted, expected {TEST_MESSAGE_COUNT}, got {total_count}"
     );
 
@@ -856,17 +854,7 @@ async fn state_persists_across_connector_restart(
 
     let first_batch = create_test_messages(TEST_MESSAGE_COUNT);
     for msg in &first_batch {
-        fixture
-            .insert_row(
-                &pool,
-                msg.id as i32,
-                &msg.name,
-                msg.count as i32,
-                msg.amount,
-                msg.active,
-                msg.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, msg).await;
     }
 
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
@@ -912,17 +900,20 @@ async fn state_persists_across_connector_restart(
         .stop_dependents()
         .expect("Failed to stop connectors");
 
-    let second_batch_start_id = (TEST_MESSAGE_COUNT + 1) as i32;
+    let second_batch_start_id = i32::try_from(TEST_MESSAGE_COUNT + 1).unwrap();
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
             .insert_row(
                 &pool,
-                second_batch_start_id + i as i32,
-                &format!("user_batch2_{i}"),
-                ((TEST_MESSAGE_COUNT + i) * 10) as i32,
-                (TEST_MESSAGE_COUNT + i) as f64 * 99.99,
-                i % 2 == 0,
-                iggy_common::IggyTimestamp::now().as_micros() as i64,
+                &TestMessage {
+                    id: u64::try_from(second_batch_start_id).unwrap() + i as u64,
+                    name: format!("user_batch2_{i}"),
+                    count: u32::try_from((TEST_MESSAGE_COUNT + i) * 10).unwrap(),
+                    amount: f64::from(u32::try_from(TEST_MESSAGE_COUNT + i).unwrap()) * 99.99,
+                    active: i % 2 == 0,
+                    timestamp: i64::try_from(iggy_common::IggyTimestamp::now().as_micros())
+                        .unwrap(),
+                },
             )
             .await;
     }
@@ -1163,14 +1154,14 @@ async fn selected_payload_key_source_tracks_and_marks_rows(
             .fetch_one(&pool)
             .await
             .expect("count marked rows");
-        if processed == expected.len() as i64 && checkpoint.is_file() {
+        if processed == i64::try_from(expected.len()).unwrap() && checkpoint.is_file() {
             break;
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
     assert_eq!(
         processed,
-        expected.len() as i64,
+        i64::try_from(expected.len()).unwrap(),
         "selected payload keys must still identify rows to mark"
     );
 

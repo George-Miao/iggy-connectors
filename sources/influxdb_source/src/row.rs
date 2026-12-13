@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Query-response parsers for InfluxDB V2 (annotated CSV) and V3 (JSONL).
+//! Query-response parsers for `InfluxDB` V2 (annotated CSV) and V3 (JSONL).
 //!
 //! Both parsers produce `Vec<Row>` for the version-specific cursor and payload
 //! logic. V2 retains CSV strings; V3 preserves typed JSON values.
@@ -34,7 +34,7 @@ use std::sync::Arc;
 ///
 /// Column names are interned as `Arc<str>` so they are allocated once per
 /// unique name and cloned cheaply (pointer bump) for every data row.
-pub(crate) type Row = AHashMap<Arc<str>, serde_json::Value>;
+pub type Row = AHashMap<Arc<str>, serde_json::Value>;
 
 // ── InfluxDB V2 — annotated CSV ───────────────────────────────────────────────
 
@@ -47,7 +47,7 @@ fn is_header_record(record: &StringRecord, headers: Option<&StringRecord>) -> bo
     })
 }
 
-/// Parse an InfluxDB V2 annotated-CSV response body into a list of rows.
+/// Parse an `InfluxDB` V2 annotated-CSV response body into a list of rows.
 ///
 /// - Annotation rows (first field starts with `#`) are skipped.
 /// - Blank lines are skipped.
@@ -55,7 +55,7 @@ fn is_header_record(record: &StringRecord, headers: Option<&StringRecord>) -> bo
 /// - Without annotations, temporal labels identify the header.
 /// - Repeated identical header rows (multi-table result format) are skipped.
 /// - Each subsequent data row is mapped `header[i] → row[i]`.
-pub(crate) fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
+pub fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true) // multi-table results have variable column counts per table
@@ -85,7 +85,7 @@ pub(crate) fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
 
         if expect_header || is_header_record(&record, headers.as_ref()) {
             header_keys = record.iter().map(Arc::<str>::from).collect();
-            headers = Some(record.clone());
+            headers = Some(record);
             expect_header = false;
             continue;
         }
@@ -105,7 +105,7 @@ pub(crate) fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
                 continue;
             }
             let value = record.get(idx).unwrap_or("").to_string();
-            mapped.insert(Arc::clone(key), serde_json::Value::String(value));
+            let _: Option<_> = mapped.insert(Arc::clone(key), serde_json::Value::String(value));
         }
 
         if !mapped.is_empty() {
@@ -118,7 +118,7 @@ pub(crate) fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
 
 // ── InfluxDB V3 — JSONL (newline-delimited JSON) ──────────────────────────────
 
-/// Parse an InfluxDB V3 JSONL response body into a list of rows.
+/// Parse an `InfluxDB` V3 JSONL response body into a list of rows.
 ///
 /// Each non-empty line must be a JSON object. Field values preserve their
 /// native JSON types as `serde_json::Value`:
@@ -127,7 +127,7 @@ pub(crate) fn parse_csv_rows(csv_text: &str) -> Result<Vec<Row>, Error> {
 /// - integer / unsigned integer → `Value::Number`
 /// - float → `Value::Number` (or `Value::Null` for non-finite)
 /// - `string` → `Value::String`
-/// - `array` / `object` → serialized via simd_json then re-parsed as serde_json
+/// - `array` / `object` → serialized via `simd_json` then re-parsed as `serde_json`
 ///
 /// Blank lines are silently skipped. Lines that fail to parse as JSON objects
 /// return an error.
@@ -161,25 +161,24 @@ fn parse_object(
             }
             BorrowedValue::Static(simd_json::StaticNode::F64(n)) => {
                 serde_json::Number::from_f64(*n)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number)
             }
             BorrowedValue::String(s) => serde_json::Value::String(s.to_string()),
             // Arrays/objects: serialize via simd_json then re-parse as serde_json.
             // InfluxDB V3 SQL results are flat, so this path is rarely hit.
-            other => serde_json::to_value(other)
-                .map_err(|e| Error::InvalidRecordValue(format!("JSON conversion error: {e}")))?,
+            other @ (BorrowedValue::Array(_) | BorrowedValue::Object(_)) => {
+                serde_json::to_value(other)
+                    .map_err(|e| Error::InvalidRecordValue(format!("JSON conversion error: {e}")))?
+            }
         };
         // Intern the column name: on first occurrence allocate Arc<str> and store it;
         // on subsequent rows clone the Arc (pointer bump, no heap allocation).
-        let key = if let Some(arc) = intern.get(k.as_ref()) {
-            Arc::clone(arc)
-        } else {
+        let key = intern.get(k.as_ref()).cloned().unwrap_or_else(|| {
             let arc: Arc<str> = Arc::from(k.as_ref());
-            intern.insert(k.to_string(), Arc::clone(&arc));
+            let _: Option<_> = intern.insert(k.to_string(), Arc::clone(&arc));
             arc
-        };
-        row.insert(key, json_val);
+        });
+        let _: Option<_> = row.insert(key, json_val);
     }
     Ok(row)
 }
@@ -197,7 +196,7 @@ pub fn parse_jsonl_rows(data: &str) -> Result<Vec<Row>, Error> {
         }
         scratch.clear();
         scratch.extend_from_slice(trimmed.as_bytes());
-        #[allow(
+        #[expect(
             clippy::disallowed_methods,
             reason = "parse_object inserts every field into a map and converts nested values with serde_json::to_value, and both keep the last value of a repeated key"
         )]
@@ -215,7 +214,10 @@ mod tests {
 
     #[test]
     fn csv_empty_string_returns_empty() {
-        assert!(parse_csv_rows("").unwrap().is_empty());
+        assert_eq!(
+            parse_csv_rows("").unwrap(),
+            [] as [ahash::AHashMap<std::sync::Arc<str>, serde_json::Value>; 0]
+        );
     }
 
     #[test]
@@ -343,7 +345,10 @@ mod tests {
     fn csv_no_data_rows_returns_empty() {
         let csv = "_time,_value\n"; // header only
         let rows = parse_csv_rows(csv).unwrap();
-        assert!(rows.is_empty());
+        assert_eq!(
+            rows,
+            [] as [ahash::AHashMap<std::sync::Arc<str>, serde_json::Value>; 0]
+        );
     }
 
     #[test]
@@ -373,7 +378,10 @@ mod tests {
 
     #[test]
     fn jsonl_empty_string_returns_empty() {
-        assert!(parse_jsonl_rows("").unwrap().is_empty());
+        assert_eq!(
+            parse_jsonl_rows("").unwrap(),
+            [] as [ahash::AHashMap<std::sync::Arc<str>, serde_json::Value>; 0]
+        );
     }
 
     #[test]
@@ -386,7 +394,10 @@ mod tests {
             Some("cpu")
         );
         // Numbers remain typed — no string round-trip.
-        assert_eq!(rows[0].get("_value").and_then(|v| v.as_f64()), Some(75.5));
+        assert_eq!(
+            rows[0].get("_value").and_then(serde_json::Value::as_f64),
+            Some(75.5)
+        );
     }
 
     #[test]
@@ -394,8 +405,14 @@ mod tests {
         let jsonl = "{\"_time\":\"2024-01-01T00:00:00Z\",\"v\":1}\n{\"_time\":\"2024-01-01T00:00:01Z\",\"v\":2}\n";
         let rows = parse_jsonl_rows(jsonl).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].get("v").and_then(|v| v.as_i64()), Some(1));
-        assert_eq!(rows[1].get("v").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(
+            rows[0].get("v").and_then(serde_json::Value::as_i64),
+            Some(1)
+        );
+        assert_eq!(
+            rows[1].get("v").and_then(serde_json::Value::as_i64),
+            Some(2)
+        );
     }
 
     #[test]
@@ -462,8 +479,14 @@ mod tests {
         // Negative integers are stored as I64 by simd_json; positive ones are U64.
         let jsonl = r#"{"delta":-42,"count":7}"#;
         let rows = parse_jsonl_rows(jsonl).unwrap();
-        assert_eq!(rows[0].get("delta").and_then(|v| v.as_i64()), Some(-42));
-        assert_eq!(rows[0].get("count").and_then(|v| v.as_u64()), Some(7));
+        assert_eq!(
+            rows[0].get("delta").and_then(serde_json::Value::as_i64),
+            Some(-42)
+        );
+        assert_eq!(
+            rows[0].get("count").and_then(serde_json::Value::as_u64),
+            Some(7)
+        );
     }
 
     #[test]

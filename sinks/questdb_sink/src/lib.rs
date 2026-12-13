@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes Iggy messages to `QuestDB` in bounded batches.
+
 mod mapping;
 
 use std::collections::HashMap;
@@ -66,10 +68,10 @@ const REJECTED_PAYLOAD_PREVIEW_BYTES: usize = 512;
 /// the condition visible in the runtime's metrics.
 const PENDING_ACK_BATCHES_BEFORE_ESCALATION: u64 = 10;
 
-/// A plugin can link multiple TLS providers. Select one before QuestDB builds
+/// A plugin can link multiple TLS providers. Select one before `QuestDB` builds
 /// its client config, preserving any default already installed in this plugin.
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 }
 
 /// Flush once the encoded buffer reaches this many bytes, independently of
@@ -93,48 +95,50 @@ fn ensure_crypto_provider() {
 /// the bound to half of the refused window for every later window.
 const DEFAULT_MAX_FLUSH_BYTES: usize = 1_000_000;
 
-/// Deserialize only. Nothing re-serializes a plugin config, and leaving
+/// Deserialize only.
+///
+/// Nothing re-serializes a plugin config, and leaving
 /// `Serialize` off is what keeps `connection_string` unserializable rather than
 /// merely un-serialized. Unknown keys are refused, so a misspelled option
 /// fails the start instead of leaving its default in force.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QuestDbSinkConfig {
-    /// QuestDB connect string, `ws::` or `wss::`. May carry credentials, so it
+struct QuestDbSinkConfig {
+    /// `QuestDB` connect string, `ws::` or `wss::`. May carry credentials, so it
     /// is treated as a secret throughout.
-    pub connection_string: SecretString,
-    pub table: String,
-    pub timestamp_source: Option<String>,
-    pub timestamp_field: Option<String>,
-    pub timestamp_unit: Option<String>,
-    pub symbol_columns: Option<Vec<String>>,
-    pub uuid_columns: Option<Vec<String>>,
+    connection_string: SecretString,
+    table: String,
+    timestamp_source: Option<String>,
+    timestamp_field: Option<String>,
+    timestamp_unit: Option<String>,
+    symbol_columns: Option<Vec<String>>,
+    uuid_columns: Option<Vec<String>>,
     /// Payload fields to store as `LONG`, whatever `numbers_as_double` says.
-    pub integer_columns: Option<Vec<String>>,
-    pub include_stream_column: Option<bool>,
-    pub include_topic_column: Option<bool>,
-    pub include_partition_column: Option<bool>,
-    pub include_offset_column: Option<bool>,
-    pub include_headers: Option<bool>,
-    pub ack_level: Option<String>,
-    pub flush_timeout: Option<String>,
-    pub batch_size: Option<u32>,
+    integer_columns: Option<Vec<String>>,
+    include_stream_column: Option<bool>,
+    include_topic_column: Option<bool>,
+    include_partition_column: Option<bool>,
+    include_offset_column: Option<bool>,
+    include_headers: Option<bool>,
+    ack_level: Option<String>,
+    flush_timeout: Option<String>,
+    batch_size: Option<u32>,
     /// Flush once the encoded buffer reaches this many bytes, regardless of
     /// `batch_size`. Guards the QWP per-frame cap.
-    pub max_flush_bytes: Option<usize>,
+    max_flush_bytes: Option<usize>,
     /// Include a truncated payload in the log line for a rejected message.
     /// Off by default: a rejected payload is still user data and may carry
     /// personal or otherwise sensitive fields.
-    pub log_rejected_payload: Option<bool>,
+    log_rejected_payload: Option<bool>,
     /// Write every JSON number as a `DOUBLE`, so a column holding a measurement
     /// is always a `DOUBLE`. On by default. Name the columns that must stay
     /// exact past 2^53 in `integer_columns` rather than turning this off.
-    pub numbers_as_double: Option<bool>,
-    pub verbose_logging: Option<bool>,
+    numbers_as_double: Option<bool>,
+    verbose_logging: Option<bool>,
 }
 
 #[derive(Debug)]
-pub struct QuestDbSink {
+struct QuestDbSink {
     id: u32,
     connection_string: SecretString,
     mapping: Arc<Mapping>,
@@ -152,7 +156,7 @@ pub struct QuestDbSink {
     verbose: bool,
     log_rejected_payload: bool,
     /// Set by the runtime's at-least-once handshake. A record that the sink
-    /// cannot write, or a chunk that QuestDB did not acknowledge, then fails
+    /// cannot write, or a chunk that `QuestDB` did not acknowledge, then fails
     /// the call, and the runtime delivers the batch again.
     at_least_once: bool,
     /// The `sink_connector!` macro requires `new` to be infallible, so a bad
@@ -223,209 +227,22 @@ impl State {
 }
 
 impl QuestDbSink {
-    pub fn new(id: u32, config: QuestDbSinkConfig) -> Self {
+    fn new(id: u32, config: QuestDbSinkConfig) -> Self {
         // Every refused setting is collected, so an operator sees all of them
         // at the first start instead of one per restart.
         let mut refused: Vec<String> = Vec::new();
         let mut reject = |error: Error| {
-            refused.push(match error {
-                Error::InvalidConfigValue(reason) => reason,
-                other => other.to_string(),
+            refused.push(if let Error::InvalidConfigValue(reason) = error {
+                reason
+            } else {
+                error.to_string()
             });
         };
 
-        // A source that did not parse says nothing about the field and the
-        // unit, so the checks that depend on it wait for a valid one.
-        let mut source_known = true;
-        let timestamp_source = match config.timestamp_source.as_deref() {
-            None => TimestampSource::default(),
-            Some(raw) => raw.parse().unwrap_or_else(|UnknownVariant| {
-                reject(Error::InvalidConfigValue(format!(
-                    "timestamp_source {raw:?} is not one of {}",
-                    TimestampSource::NAMES
-                )));
-                source_known = false;
-                TimestampSource::default()
-            }),
-        };
-        let timestamp_unit = match config.timestamp_unit.as_deref() {
-            None => TimestampUnit::default(),
-            Some(raw) => raw.parse().unwrap_or_else(|UnknownVariant| {
-                reject(Error::InvalidConfigValue(format!(
-                    "timestamp_unit {raw:?} is not one of {}",
-                    TimestampUnit::NAMES
-                )));
-                TimestampUnit::default()
-            }),
-        };
-        match (
-            timestamp_source == TimestampSource::Payload,
-            config.timestamp_field.is_some(),
-        ) {
-            _ if !source_known => {}
-            (true, false) => reject(Error::InvalidConfigValue(
-                "timestamp_field is required when timestamp_source is \"payload\"".to_owned(),
-            )),
-            // Setting only the field would keep the other source's time with no
-            // sign that the field was ignored.
-            (false, true) => reject(Error::InvalidConfigValue(
-                "timestamp_field is used only when timestamp_source is \"payload\"".to_owned(),
-            )),
-            _ => {}
-        }
-        // The same holds for a concrete unit. `auto` is the default, and the
-        // example configurations set it with every source, so it stays allowed.
-        if source_known
-            && timestamp_source != TimestampSource::Payload
-            && timestamp_unit != TimestampUnit::Auto
-        {
-            reject(Error::InvalidConfigValue(
-                "timestamp_unit other than \"auto\" is used only when timestamp_source is \"payload\""
-                    .to_owned(),
-            ));
-        }
-        // An unset ack level follows the connect string, as in the client: a
-        // connect string that asks for durable acks gets them. Otherwise the
-        // flag would only cost the extra acknowledgements, while every flush
-        // still waits only for the server to accept it.
-        let connection_string = config.connection_string.expose_secret();
-        let durable_ack_request = connect_string_value(connection_string, "request_durable_ack");
-        // A value that the client refuses asks for nothing, and the client then
-        // refuses the connect string.
-        let requested_ack_level = durable_ack_request.as_deref().and_then(ack_level_for);
-        let ack_level = match config.ack_level.as_deref() {
-            None => requested_ack_level.unwrap_or(AckLevelSetting::Ok),
-            Some(raw) => raw.parse().unwrap_or_else(|UnknownVariant| {
-                reject(Error::InvalidConfigValue(format!(
-                    "ack_level {raw:?} is not one of {}",
-                    AckLevelSetting::NAMES
-                )));
-                AckLevelSetting::Ok
-            }),
-        };
-        // An explicit `ok` is allowed with a durable request, because the
-        // client accepts the pair, but it waits for less than the connect
-        // string asks for, so the operator hears of it.
-        if config.ack_level.is_some()
-            && ack_level == AckLevelSetting::Ok
-            && let Some(requested) =
-                requested_ack_level.filter(|requested| *requested != AckLevelSetting::Ok)
-        {
-            warn!(
-                "{CONNECTOR_NAME} ID: {id} ack_level = \"ok\" overrides request_durable_ack in the connection string, which asks for {}; each chunk waits only for the server to accept it. Leave ack_level unset to wait for the durable acknowledgement",
-                requested
-            );
-        }
-        // Durable acks are refused outright unless the connect string asks the
-        // server for them, so a config that sets one without the other fails
-        // every batch while the rows themselves land. Catch it here rather than
-        // letting the operator read that as data loss.
-        // With `local,replicated` the client trims on the replicated
-        // acknowledgement and refuses a local wait, so each level needs its own
-        // values.
-        if ack_level != AckLevelSetting::Ok && requested_ack_level != Some(ack_level) {
-            let found = match (durable_ack_request.as_deref(), requested_ack_level) {
-                (Some(value), Some(level)) => format!(
-                    "sets request_durable_ack={value}, which gives ack_level \"{}\"",
-                    level
-                ),
-                (Some(value), None) => format!(
-                    "sets request_durable_ack={value}, which the QuestDB client does not accept"
-                ),
-                // A key that the sink cannot find, although the string holds
-                // it, is a key that the client cannot parse either, such as one
-                // after a space.
-                (None, _)
-                    if connection_string
-                        .to_ascii_lowercase()
-                        .contains("request_durable_ack") =>
-                {
-                    "does not set request_durable_ack in a form that the QuestDB client \
-                     reads, which is the key in lowercase, right after `::` or a `;`, \
-                     with no space around it"
-                        .to_owned()
-                }
-                (None, _) => "does not set request_durable_ack".to_owned(),
-            };
-            let needed = if ack_level == AckLevelSetting::LocalDurable {
-                "local"
-            } else {
-                "on, replicated or local,replicated"
-            };
-            reject(Error::InvalidConfigValue(format!(
-                "ack_level is \"{}\" but the connection string {found}. The QuestDB client \
-                 needs request_durable_ack set to {needed} for that ack level",
-                ack_level
-            )));
-        }
-        // A connect string that disables verification is a test convenience, and
-        // the client only honours it when this crate was built with the
-        // `insecure-skip-verify` feature. Say which of the two applies rather
-        // than letting a production deployment carry it silently, or letting a
-        // default build fail with the client's generic configuration error. The
-        // client matches the key and the value exactly, so the sink does too.
-        if connect_string_value(connection_string, "tls_verify").as_deref() == Some("unsafe_off") {
-            if cfg!(feature = "insecure-skip-verify") {
-                warn!(
-                    "{CONNECTOR_NAME} ID: {id} has TLS certificate verification disabled through tls_verify=unsafe_off; use this only against a test server"
-                );
-            } else {
-                reject(Error::InvalidConfigValue(
-                    "the connection string sets tls_verify=unsafe_off, which this build of \
-                     the connector does not accept; rebuild it with the \
-                     insecure-skip-verify feature if a test server with a self-signed \
-                     certificate needs it"
-                        .to_owned(),
-                ));
-            }
-        }
-
-        // A value that does not parse is refused, where other sinks warn and
-        // take the default. "500" without a unit would become 30s, and this
-        // timeout decides how long a batch waits before it fails.
-        let flush_timeout = match config.flush_timeout.as_deref() {
-            None => DEFAULT_FLUSH_TIMEOUT,
-            Some(raw) => HumanDuration::from_str(raw)
-                .map(|duration| *duration)
-                .unwrap_or_else(|error| {
-                    reject(Error::InvalidConfigValue(format!(
-                        "flush_timeout {raw:?} is not a duration such as \"30s\": {error}"
-                    )));
-                    DEFAULT_FLUSH_TIMEOUT
-                }),
-        };
-        // The client reads a zero timeout as "no deadline". At the default ack
-        // level the sink treats it as fire and forget and never calls `wait`,
-        // but a durable ack level has to wait, so the pair would block the FFI
-        // call for good with no way to stop the connector.
-        if ack_level != AckLevelSetting::Ok && flush_timeout.is_zero() {
-            let source = if config.ack_level.is_none() {
-                ", which request_durable_ack in the connection string selects"
-            } else {
-                ""
-            };
-            reject(Error::InvalidConfigValue(format!(
-                "flush_timeout must be greater than zero when ack_level is \"{}\"{source}, because a zero timeout never expires",
-                ack_level
-            )));
-        }
-
-        // A bad table name fails on every row of every batch, so it is caught
-        // once at construction instead of being reported per record forever.
-        // `TableName::new` checks the characters only; the length limit lives
-        // on the buffer, so it is checked here against the same bound.
-        if config.table.len() > MAX_NAME_LEN {
-            reject(Error::InvalidConfigValue(format!(
-                "table {} is longer than the {MAX_NAME_LEN} bytes QuestDB allows",
-                config.table
-            )));
-        } else if let Err(error) = TableName::new(config.table.as_str()) {
-            reject(Error::InvalidConfigValue(format!(
-                "table {} is not a valid QuestDB table name: {error}",
-                config.table
-            )));
-        }
-
+        let (timestamp_source, timestamp_unit) = Self::timestamp_settings(&config, &mut reject);
+        let ack_level = Self::ack_setting(id, &config, &mut reject);
+        let flush_timeout = Self::flush_deadline(&config, ack_level, &mut reject);
+        Self::validate_table(&config.table, &mut reject);
         let mapping = Mapping {
             id,
             table: config.table,
@@ -453,8 +270,8 @@ impl QuestDbSink {
             include_offset_column: config.include_offset_column.unwrap_or(false),
             include_headers: config.include_headers.unwrap_or(false),
             numbers_as_double: config.numbers_as_double.unwrap_or(true),
-            rounding_warned: Default::default(),
-            header_keys: Default::default(),
+            rounding_warned: mapping::RoundingWarned::default(),
+            header_keys: mapping::HeaderKeys::default(),
         };
         for conflict in column_overlaps(&mapping) {
             reject(Error::InvalidConfigValue(conflict));
@@ -512,6 +329,229 @@ impl QuestDbSink {
         }
     }
 
+    fn validate_table(table: &str, reject: &mut impl FnMut(Error)) {
+        // A bad table name fails on every row of every batch, so it is caught
+        // once at construction instead of being reported per record forever.
+        // `TableName::new` checks the characters only; the length limit lives
+        // on the buffer, so it is checked here against the same bound.
+        if table.len() > MAX_NAME_LEN {
+            reject(Error::InvalidConfigValue(format!(
+                "table {table} is longer than the {MAX_NAME_LEN} bytes QuestDB allows"
+            )));
+        } else if let Err(error) = TableName::new(table) {
+            reject(Error::InvalidConfigValue(format!(
+                "table {table} is not a valid QuestDB table name: {error}"
+            )));
+        }
+    }
+
+    fn timestamp_settings(
+        config: &QuestDbSinkConfig,
+        reject: &mut impl FnMut(Error),
+    ) -> (TimestampSource, TimestampUnit) {
+        // A source that did not parse says nothing about the field and the
+        // unit, so the checks that depend on it wait for a valid one.
+        let mut source_known = true;
+        let timestamp_source =
+            config
+                .timestamp_source
+                .as_deref()
+                .map_or_else(TimestampSource::default, |raw| {
+                    raw.parse().unwrap_or_else(|UnknownVariant| {
+                        reject(Error::InvalidConfigValue(format!(
+                            "timestamp_source {raw:?} is not one of {}",
+                            TimestampSource::NAMES
+                        )));
+                        source_known = false;
+                        TimestampSource::default()
+                    })
+                });
+        let timestamp_unit =
+            config
+                .timestamp_unit
+                .as_deref()
+                .map_or_else(TimestampUnit::default, |raw| {
+                    raw.parse().unwrap_or_else(|UnknownVariant| {
+                        reject(Error::InvalidConfigValue(format!(
+                            "timestamp_unit {raw:?} is not one of {}",
+                            TimestampUnit::NAMES
+                        )));
+                        TimestampUnit::default()
+                    })
+                });
+        match (
+            timestamp_source == TimestampSource::Payload,
+            config.timestamp_field.is_some(),
+        ) {
+            _ if !source_known => {}
+            (true, false) => reject(Error::InvalidConfigValue(
+                "timestamp_field is required when timestamp_source is \"payload\"".to_owned(),
+            )),
+            // Setting only the field would keep the other source's time with no
+            // sign that the field was ignored.
+            (false, true) => reject(Error::InvalidConfigValue(
+                "timestamp_field is used only when timestamp_source is \"payload\"".to_owned(),
+            )),
+            _ => {}
+        }
+        // The same holds for a concrete unit. `auto` is the default, and the
+        // example configurations set it with every source, so it stays allowed.
+        if source_known
+            && timestamp_source != TimestampSource::Payload
+            && timestamp_unit != TimestampUnit::Auto
+        {
+            reject(Error::InvalidConfigValue(
+                "timestamp_unit other than \"auto\" is used only when timestamp_source is \"payload\""
+                    .to_owned(),
+            ));
+        }
+        (timestamp_source, timestamp_unit)
+    }
+
+    fn ack_setting(
+        id: u32,
+        config: &QuestDbSinkConfig,
+        reject: &mut impl FnMut(Error),
+    ) -> AckLevelSetting {
+        // An unset ack level follows the connect string, as in the client: a
+        // connect string that asks for durable acks gets them. Otherwise the
+        // flag would only cost the extra acknowledgements, while every flush
+        // still waits only for the server to accept it.
+        let connection_string = config.connection_string.expose_secret();
+        let durable_ack_request = connect_string_value(connection_string, "request_durable_ack");
+        // A value that the client refuses asks for nothing, and the client then
+        // refuses the connect string.
+        let requested_ack_level = durable_ack_request.as_deref().and_then(ack_level_for);
+        let ack_level = config.ack_level.as_deref().map_or_else(
+            || requested_ack_level.unwrap_or(AckLevelSetting::Ok),
+            |raw| {
+                raw.parse().unwrap_or_else(|UnknownVariant| {
+                    reject(Error::InvalidConfigValue(format!(
+                        "ack_level {raw:?} is not one of {}",
+                        AckLevelSetting::NAMES
+                    )));
+                    AckLevelSetting::Ok
+                })
+            },
+        );
+        // An explicit `ok` is allowed with a durable request, because the
+        // client accepts the pair, but it waits for less than the connect
+        // string asks for, so the operator hears of it.
+        if config.ack_level.is_some()
+            && ack_level == AckLevelSetting::Ok
+            && let Some(requested) =
+                requested_ack_level.filter(|requested| *requested != AckLevelSetting::Ok)
+        {
+            warn!(
+                "{CONNECTOR_NAME} ID: {id} ack_level = \"ok\" overrides request_durable_ack in the connection string, which asks for {}; each chunk waits only for the server to accept it. Leave ack_level unset to wait for the durable acknowledgement",
+                requested
+            );
+        }
+        // Durable acks are refused outright unless the connect string asks the
+        // server for them, so a config that sets one without the other fails
+        // every batch while the rows themselves land. Catch it here rather than
+        // letting the operator read that as data loss.
+        // With `local,replicated` the client trims on the replicated
+        // acknowledgement and refuses a local wait, so each level needs its own
+        // values.
+        if ack_level != AckLevelSetting::Ok && requested_ack_level != Some(ack_level) {
+            let found = match (durable_ack_request.as_deref(), requested_ack_level) {
+                (Some(value), Some(level)) => {
+                    format!("sets request_durable_ack={value}, which gives ack_level \"{level}\"")
+                }
+                (Some(value), None) => format!(
+                    "sets request_durable_ack={value}, which the QuestDB client does not accept"
+                ),
+                // A key that the sink cannot find, although the string holds
+                // it, is a key that the client cannot parse either, such as one
+                // after a space.
+                (None, _)
+                    if connection_string
+                        .to_ascii_lowercase()
+                        .contains("request_durable_ack") =>
+                {
+                    "does not set request_durable_ack in a form that the QuestDB client \
+                     reads, which is the key in lowercase, right after `::` or a `;`, \
+                     with no space around it"
+                        .to_owned()
+                }
+                (None, _) => "does not set request_durable_ack".to_owned(),
+            };
+            let needed = if ack_level == AckLevelSetting::LocalDurable {
+                "local"
+            } else {
+                "on, replicated or local,replicated"
+            };
+            reject(Error::InvalidConfigValue(format!(
+                "ack_level is \"{ack_level}\" but the connection string {found}. The QuestDB client \
+                 needs request_durable_ack set to {needed} for that ack level"
+            )));
+        }
+        // A connect string that disables verification is a test convenience, and
+        // the client only honours it when this crate was built with the
+        // `insecure-skip-verify` feature. Say which of the two applies rather
+        // than letting a production deployment carry it silently, or letting a
+        // default build fail with the client's generic configuration error. The
+        // client matches the key and the value exactly, so the sink does too.
+        if connect_string_value(connection_string, "tls_verify").as_deref() == Some("unsafe_off") {
+            if cfg!(feature = "insecure-skip-verify") {
+                warn!(
+                    "{CONNECTOR_NAME} ID: {id} has TLS certificate verification disabled through tls_verify=unsafe_off; use this only against a test server"
+                );
+            } else {
+                reject(Error::InvalidConfigValue(
+                    "the connection string sets tls_verify=unsafe_off, which this build of \
+                     the connector does not accept; rebuild it with the \
+                     insecure-skip-verify feature if a test server with a self-signed \
+                     certificate needs it"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        ack_level
+    }
+
+    fn flush_deadline(
+        config: &QuestDbSinkConfig,
+        ack_level: AckLevelSetting,
+        reject: &mut impl FnMut(Error),
+    ) -> Duration {
+        // A value that does not parse is refused, where other sinks warn and
+        // take the default. "500" without a unit would become 30s, and this
+        // timeout decides how long a batch waits before it fails.
+        let flush_timeout = config
+            .flush_timeout
+            .as_deref()
+            .map_or(DEFAULT_FLUSH_TIMEOUT, |raw| {
+                HumanDuration::from_str(raw).map_or_else(
+                    |error| {
+                        reject(Error::InvalidConfigValue(format!(
+                            "flush_timeout {raw:?} is not a duration such as \"30s\": {error}"
+                        )));
+                        DEFAULT_FLUSH_TIMEOUT
+                    },
+                    |duration| *duration,
+                )
+            });
+        // The client reads a zero timeout as "no deadline". At the default ack
+        // level the sink treats it as fire and forget and never calls `wait`,
+        // but a durable ack level has to wait, so the pair would block the FFI
+        // call for good with no way to stop the connector.
+        if ack_level != AckLevelSetting::Ok && flush_timeout.is_zero() {
+            let source = if config.ack_level.is_none() {
+                ", which request_durable_ack in the connection string selects"
+            } else {
+                ""
+            };
+            reject(Error::InvalidConfigValue(format!(
+                "flush_timeout must be greater than zero when ack_level is \"{ack_level}\"{source}, because a zero timeout never expires"
+            )));
+        }
+
+        flush_timeout
+    }
+
     /// `already_logged` is the number of records earlier chunks of the same
     /// runtime batch rejected, so the per-batch log cap spans the batch rather
     /// than restarting for each chunk.
@@ -538,7 +578,7 @@ impl QuestDbSink {
         let spare = self
             .spare_scratch
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
 
         // `questdb-rs` is synchronous: the QWP driver owns its own I/O thread
@@ -548,13 +588,12 @@ impl QuestDbSink {
             let db: &QuestDb = &db;
             let mut buffer = db.new_buffer();
             let mut scratch = spare.unwrap_or_default();
-            let result = (|| -> Result<BatchOutcome, Box<ChunkFailure>> {
+            let result = {
                 let context = RowContext {
                     stream: &stream,
                     topic: &topic,
                     partition_id,
                 };
-                let mut outcome = BatchOutcome::default();
                 // The windows published so far. Only the final `wait` asks for
                 // an acknowledgement, so a window counts as confirmed when the
                 // acknowledged watermark covers its frame, and when the chunk
@@ -568,200 +607,23 @@ impl QuestDbSink {
                 );
                 // Index of the first message in the window being buffered, so
                 // a window that leaves unconfirmed can be named by offset.
-                let mut window_start = 0usize;
-
-                let mut sender = match db.borrow_sender() {
-                    Ok(sender) => sender,
-                    Err(error) => {
-                        let failure = StopCause::Flush(FlushError {
-                            phase: FlushPhase::Borrowing,
-                            error,
-                        });
-                        return Err(chunk_stop(failure, outcome, (0, 0), 0, &messages, mode));
-                    }
-                };
                 let rows = ChunkRows {
                     mapping: &mapping,
                     context,
                     messages: &messages,
                 };
-                // Read once here and again after a publish, which is the one
-                // place where this chunk lowers the bound. A load for every row
-                // would read the cache line that every chunk writes.
-                let mut flush_bytes = max_flush_bytes.load(Ordering::Relaxed);
-                // The buffer size after the last written row, and the size of
-                // that row.
-                let mut buffered = buffer.len();
-                let mut last_row = 0usize;
-                for (index, message) in messages.iter().enumerate() {
-                    // Publish before the buffer can outgrow the QWP per-frame
-                    // cap. `batch_size` bounds rows, not bytes, so a batch of
-                    // wide rows would otherwise be rejected whole and lose
-                    // every row in it. The window is only published here:
-                    // waiting for each one would cost a server round trip per
-                    // window, while the final `wait` covers every frame of the
-                    // lease.
-                    //
-                    // The window is published first when a row as large as the
-                    // last one would take the buffer to `max_flush_bytes`, so
-                    // that rows of a steady size are built once.
-                    if buffer.row_count() > 0 && buffered.saturating_add(last_row) >= flush_bytes {
-                        windows.publish_window(
-                            &mut sender,
-                            &mut buffer,
-                            window_start..index,
-                            &mut outcome,
-                            &rows,
-                            &mut scratch,
-                        )?;
-                        flush_bytes = max_flush_bytes.load(Ordering::Relaxed);
-                        buffered = buffer.len();
-                    }
-                    // A window starts at its first written row, so that a
-                    // window of one row names that row's message.
-                    if buffer.row_count() == 0 {
-                        window_start = index;
-                    }
-                    // A row that is larger than the last one can still take the
-                    // buffer to the bound. It is rolled back to the marker, the
-                    // rows in front of it are published, and the row is built
-                    // again as the start of the next window. A message wider
-                    // than a frame then fails in a window of its own, which
-                    // names it by offset and costs no other row. The size read
-                    // takes an uncontended lock and sums cheap counters over
-                    // the columns of the table, so its cost grows with the
-                    // column count, not with the rows buffered. A marker that is
-                    // not rewound stays set: the next one replaces it and
-                    // reuses its storage, while clearing it would free that
-                    // storage and cost an allocation per row.
-                    let marked = buffer.row_count() > 0 && buffer.set_marker().is_ok();
-                    // The row, and the buffer size after it. A row that was
-                    // not written leaves the size where it was.
-                    let append = |buffer: &mut questdb::ingress::Buffer,
-                                  scratch: &mut RowScratch,
-                                  buffered: usize| {
-                        let appended = mapping.append_row_with(buffer, message, context, scratch);
-                        let size = if appended.is_ok() {
-                            buffer.len()
-                        } else {
-                            buffered
-                        };
-                        (appended, size)
-                    };
-                    let (mut appended, mut size) = append(&mut buffer, &mut scratch, buffered);
-                    if marked
-                        && appended.is_ok()
-                        && size >= flush_bytes
-                        && buffer.rewind_to_marker().is_ok()
-                    {
-                        windows.publish_window(
-                            &mut sender,
-                            &mut buffer,
-                            window_start..index,
-                            &mut outcome,
-                            &rows,
-                            &mut scratch,
-                        )?;
-                        flush_bytes = max_flush_bytes.load(Ordering::Relaxed);
-                        buffered = buffer.len();
-                        window_start = index;
-                        (appended, size) = append(&mut buffer, &mut scratch, buffered);
-                    }
-
-                    let reason = match appended {
-                        Ok(()) => {
-                            last_row = size.saturating_sub(buffered);
-                            buffered = size;
-                            continue;
-                        }
-                        Err(RowError::Invalid(reason)) => reason,
-                        // The record reached the buffer and was refused there, by
-                        // a rule only the buffer knows: a column's type is pinned by
-                        // whichever row defined it first, so a later row disagreeing
-                        // with it cannot be judged from that row alone. The client
-                        // rolls the half-written row back before returning the error,
-                        // on every column and symbol setter, so the buffer is still
-                        // usable and only this record is lost. At least once, the
-                        // record stops the delivery like any other rejection. A
-                        // transient error would not help: the runtime delivers the
-                        // batch again from its first message, so the row that
-                        // pinned the column usually shares the chunk again, and
-                        // the retries would repeat the conflict until they ran out.
-                        Err(RowError::Client(error)) => error.to_string(),
-                        // `Buffer::at` refused the row, and for a negative
-                        // timestamp it leaves the row half written.
-                        // `Mapping::prepare_timestamp` rejects every value that
-                        // `at` refuses, so this is unreachable. If it happens
-                        // anyway, the buffer cannot be trusted, so the chunk
-                        // stops and publishes nothing that the buffer holds.
-                        Err(RowError::Unrecoverable(error)) => {
-                            let failure = FlushError {
-                                phase: FlushPhase::Publishing,
-                                error,
-                            };
-                            return Err(windows.settle_and_stop(
-                                &mut sender,
-                                failure,
-                                outcome,
-                                index,
-                                &messages,
-                            ));
-                        }
-                    };
-
-                    windows.note_rejection(&mut outcome, context, message, &reason);
-                    if mode.at_least_once {
-                        if buffer.row_count() > 0 {
-                            windows.publish_window(
-                                &mut sender,
-                                &mut buffer,
-                                window_start..index,
-                                &mut outcome,
-                                &rows,
-                                &mut scratch,
-                            )?;
-                        }
-                        return Err(windows.reject(
-                            &mut sender,
-                            outcome,
-                            context,
-                            &messages,
-                            index,
-                            reason,
-                        ));
-                    }
-                    outcome.last_rejection = Some(reason);
-                    windows.skipped.push(index);
-                }
-
-                mapping.note_header_keys(&mut scratch);
-                if buffer.row_count() > 0 {
-                    windows.publish_window(
-                        &mut sender,
-                        &mut buffer,
-                        window_start..messages.len(),
-                        &mut outcome,
-                        &rows,
-                        &mut scratch,
-                    )?;
-                }
-                if let Err(failure) =
-                    windows.await_all(&mut sender, &mut outcome, context, &messages)
-                {
-                    return Err(windows.stop(failure, outcome, messages.len(), &messages));
-                }
-                Ok(outcome)
-            })();
+                windows.write_rows(db, &mut buffer, &mut scratch, &rows)
+            };
             scratch.forget_header_keys();
             (result, scratch)
         });
 
         match handle.await {
-            Ok((result, spare)) => {
+            Ok((result, recycled)) => {
                 self.spare_scratch
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(spare);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(recycled);
                 result
             }
             // The blocking task panicked, so nothing about the chunk is known,
@@ -779,6 +641,127 @@ impl QuestDbSink {
         }
     }
 
+    async fn write_chunks(
+        &self,
+        db: &Arc<QuestDb>,
+        topic_metadata: &TopicMetadata,
+        partition_id: u32,
+        messages: Vec<ConsumedMessage>,
+    ) -> (BatchOutcome, usize, Option<Error>) {
+        let mut total = BatchOutcome::default();
+        let mut failure: Option<Error> = None;
+        // Messages the chunk loop appended or individually rejected, which is
+        // what `messages_processed` means. A chunk that stopped early and the
+        // chunks behind a failed chunk were never processed.
+        let mut attempted = 0usize;
+        let mut mode = ChunkMode {
+            id: self.id,
+            at_least_once: self.at_least_once,
+            wait: true,
+            log_payload: self.log_rejected_payload,
+        };
+        let mut messages = messages.into_iter();
+        loop {
+            // The last chunk takes the iterator itself. Collecting an owned
+            // `vec::IntoIter` reuses its allocation, so a batch no larger than
+            // `batch_size`, the common case, is not copied into a second vector.
+            let chunk: Vec<ConsumedMessage> = if messages.len() <= self.batch_size {
+                std::mem::take(&mut messages).collect()
+            } else {
+                messages.by_ref().take(self.batch_size).collect()
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_len = chunk.len();
+            match self
+                .write_batch(
+                    Arc::clone(db),
+                    chunk,
+                    topic_metadata,
+                    partition_id,
+                    total.rejected_rows,
+                    mode,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    // At least once, a pending acknowledgement fails the chunk,
+                    // so only an at-most-once chunk gets here with one.
+                    mode.wait &= outcome.pending_acks == 0;
+                    total.merge(outcome);
+                    attempted += chunk_len;
+                }
+                Err(chunk_failure) => {
+                    let ChunkFailure {
+                        error,
+                        server_rejection,
+                        undelivered,
+                        attempted: chunk_attempted,
+                        outcome,
+                    } = *chunk_failure;
+                    // The chunk's confirmed rows and its individual rejections
+                    // count, so the summary and the log cap see them.
+                    total.merge(outcome);
+                    attempted += chunk_attempted;
+                    // The chunk reported its server rejection through its own
+                    // error, and the handler counts the same event on the
+                    // client's thread. Retire it now, so that a concurrent
+                    // batch of another topic cannot claim it as unreported.
+                    // Only these are retired, so a transport failure never
+                    // retires a rejection that it had nothing to do with. The
+                    // handler's count can land after this point: the balance
+                    // then dips below zero and nets to zero when it does.
+                    if server_rejection {
+                        let _: i64 = self.server_rejections.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    // At least once, the runtime delivers the whole batch
+                    // again, or stops at a permanent error, so the line says
+                    // which follows. A record that the sink rejected never
+                    // reached QuestDB, so its line says that instead.
+                    let what = match (self.at_least_once, &error) {
+                        (false, _) => "QuestDB did not confirm writing",
+                        (true, Error::InvalidRecordValue(_)) => {
+                            "the sink rejected a record, and the runtime stops the delivery at this batch"
+                        }
+                        (true, error) if error.is_permanent() => {
+                            "QuestDB did not confirm writing, and the runtime stops the delivery at this batch"
+                        }
+                        (true, _) => {
+                            "QuestDB did not confirm writing, and the runtime delivers the batch again"
+                        }
+                    };
+                    self.log_undelivered(topic_metadata, partition_id, what, undelivered, &error);
+                    // A failed chunk ends the batch. At least once, the runtime
+                    // delivers the whole batch again, so the chunks behind
+                    // this one would only be written twice. At most once, the
+                    // sink makes one attempt and does not try to save the rest
+                    // of the batch. Whether a later chunk can succeed depends
+                    // on the state in which the failure left the connection,
+                    // and the runtime never replays, so a rescue that misjudges
+                    // that state only moves the loss. The two lines name
+                    // every message from the first unconfirmed one to the end
+                    // of the batch, which is where an operator rewinds to. A
+                    // deployment that cannot lose rows sets
+                    // `guarantee = "at_least_once"`.
+                    if !self.at_least_once {
+                        self.log_undelivered(
+                            topic_metadata,
+                            partition_id,
+                            "not attempted, because an earlier chunk of this batch failed",
+                            MessageRange::of(messages.as_slice()),
+                            &error,
+                        );
+                    }
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+
+        (total, attempted, failure)
+    }
+
     /// A rejection the handler reported that no failed chunk accounted for,
     /// or a sign that one went unreported, for the batch-level check.
     ///
@@ -793,7 +776,7 @@ impl QuestDbSink {
     /// that a timed-out chunk left queued on a connection that then latched
     /// idle in the pool, which the next borrow retires. The error is transient
     /// then: a permanent one would stop the delivery, and the runtime's retry
-    /// of this batch costs only a second copy of rows that QuestDB already
+    /// of this batch costs only a second copy of rows that `QuestDB` already
     /// took, which DEDUP keys on the message identity remove.
     fn unclaimed_rejection(&self, db: &QuestDb) -> Option<Error> {
         let message = match settle_rejections(
@@ -873,7 +856,7 @@ impl QuestDbSink {
         let mut handlers = ConnectHandlers::default();
         let rejections = Arc::clone(&self.server_rejections);
         handlers.error_handler = Some(QwpWsErrorHandler::new(move |error| {
-            report_server_rejection(id, &rejections, error)
+            report_server_rejection(id, &rejections, error);
         }));
 
         // `QuestDb::connect_with_handlers` dials the server, so this doubles as
@@ -883,7 +866,7 @@ impl QuestDbSink {
         })
         .await
         .map_err(|error| Error::InitError(format!("connect task failed: {error}")))?
-        .map_err(|error| Error::InitError(format!("cannot connect to QuestDB: {}", error)))?;
+        .map_err(|error| Error::InitError(format!("cannot connect to QuestDB: {error}")))?;
         self.db = Some(Arc::new(db));
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, table: {}, ack_level: {}, numbers_as_double: {}, symbol_columns: {:?}, uuid_columns: {:?}, integer_columns: {:?}",
@@ -956,123 +939,9 @@ impl Sink for QuestDbSink {
             );
         }
 
-        let mut total = BatchOutcome::default();
-        let mut failure: Option<Error> = None;
-        // Messages the chunk loop appended or individually rejected, which is
-        // what `messages_processed` means. A chunk that stopped early and the
-        // chunks behind a failed chunk were never processed.
-        let mut attempted = 0usize;
-        let mut mode = ChunkMode {
-            id: self.id,
-            at_least_once: self.at_least_once,
-            wait: true,
-            log_payload: self.log_rejected_payload,
-        };
-        let mut messages = messages.into_iter();
-        loop {
-            // The last chunk takes the iterator itself. Collecting an owned
-            // `vec::IntoIter` reuses its allocation, so a batch no larger than
-            // `batch_size`, the common case, is not copied into a second vector.
-            let chunk: Vec<ConsumedMessage> = if messages.len() <= self.batch_size {
-                std::mem::take(&mut messages).collect()
-            } else {
-                messages.by_ref().take(self.batch_size).collect()
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            let chunk_len = chunk.len();
-            match self
-                .write_batch(
-                    Arc::clone(db),
-                    chunk,
-                    topic_metadata,
-                    messages_metadata.partition_id,
-                    total.rejected_rows,
-                    mode,
-                )
-                .await
-            {
-                Ok(outcome) => {
-                    // At least once, a pending acknowledgement fails the chunk,
-                    // so only an at-most-once chunk gets here with one.
-                    mode.wait &= outcome.pending_acks == 0;
-                    total.merge(outcome);
-                    attempted += chunk_len;
-                }
-                Err(chunk_failure) => {
-                    let ChunkFailure {
-                        error,
-                        server_rejection,
-                        undelivered,
-                        attempted: chunk_attempted,
-                        outcome,
-                    } = *chunk_failure;
-                    // The chunk's confirmed rows and its individual rejections
-                    // count, so the summary and the log cap see them.
-                    total.merge(outcome);
-                    attempted += chunk_attempted;
-                    // The chunk reported its server rejection through its own
-                    // error, and the handler counts the same event on the
-                    // client's thread. Retire it now, so that a concurrent
-                    // batch of another topic cannot claim it as unreported.
-                    // Only these are retired, so a transport failure never
-                    // retires a rejection that it had nothing to do with. The
-                    // handler's count can land after this point: the balance
-                    // then dips below zero and nets to zero when it does.
-                    if server_rejection {
-                        self.server_rejections.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    // At least once, the runtime delivers the whole batch
-                    // again, or stops at a permanent error, so the line says
-                    // which follows. A record that the sink rejected never
-                    // reached QuestDB, so its line says that instead.
-                    let what = match (self.at_least_once, &error) {
-                        (false, _) => "QuestDB did not confirm writing",
-                        (true, Error::InvalidRecordValue(_)) => {
-                            "the sink rejected a record, and the runtime stops the delivery at this batch"
-                        }
-                        (true, error) if error.is_permanent() => {
-                            "QuestDB did not confirm writing, and the runtime stops the delivery at this batch"
-                        }
-                        (true, _) => {
-                            "QuestDB did not confirm writing, and the runtime delivers the batch again"
-                        }
-                    };
-                    self.log_undelivered(
-                        topic_metadata,
-                        messages_metadata.partition_id,
-                        what,
-                        undelivered,
-                        &error,
-                    );
-                    // A failed chunk ends the batch. At least once, the runtime
-                    // delivers the whole batch again, so the chunks behind
-                    // this one would only be written twice. At most once, the
-                    // sink makes one attempt and does not try to save the rest
-                    // of the batch. Whether a later chunk can succeed depends
-                    // on the state in which the failure left the connection,
-                    // and the runtime never replays, so a rescue that misjudges
-                    // that state only moves the loss. The two lines name
-                    // every message from the first unconfirmed one to the end
-                    // of the batch, which is where an operator rewinds to. A
-                    // deployment that cannot lose rows sets
-                    // `guarantee = "at_least_once"`.
-                    if !self.at_least_once {
-                        self.log_undelivered(
-                            topic_metadata,
-                            messages_metadata.partition_id,
-                            "not attempted, because an earlier chunk of this batch failed",
-                            MessageRange::of(messages.as_slice()),
-                            &error,
-                        );
-                    }
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-
+        let (total, attempted, failure) = self
+            .write_chunks(db, topic_metadata, messages_metadata.partition_id, messages)
+            .await;
         if total.rejected_rows > 0 {
             warn!(
                 "{CONNECTOR_NAME} ID: {} rejected {} of {received} messages, last reason: {}",
@@ -1136,7 +1005,7 @@ impl Sink for QuestDbSink {
     }
 
     /// Writes happen inside `consume`, so the default flush holds: a
-    /// successful call already waited for QuestDB to acknowledge each chunk.
+    /// successful call already waited for `QuestDB` to acknowledge each chunk.
     /// Fire and forget never waits, so it cannot keep that promise.
     fn enable_at_least_once(&mut self) -> Result<(), Error> {
         if self.flush_timeout.is_zero() {
@@ -1200,6 +1069,7 @@ impl Sink for QuestDbSink {
             state.rejected_rows,
             state.pending_acks
         );
+        drop(state);
         Ok(())
     }
 }
@@ -1219,7 +1089,7 @@ struct BatchOutcome {
 }
 
 impl BatchOutcome {
-    fn merge(&mut self, other: BatchOutcome) {
+    fn merge(&mut self, other: Self) {
         self.rows_published += other.rows_published;
         self.rejected_rows += other.rejected_rows;
         self.pending_acks += other.pending_acks;
@@ -1227,7 +1097,7 @@ impl BatchOutcome {
             self.last_rejection = other.last_rejection;
         }
         if let Some(error) = other.window_failure {
-            self.window_failure.get_or_insert(error);
+            let _: &mut _ = self.window_failure.get_or_insert(error);
         }
     }
 }
@@ -1236,10 +1106,10 @@ impl BatchOutcome {
 /// large or binary message cannot blow up the log line.
 fn payload_preview(payload: &Payload) -> String {
     match payload {
-        Payload::Json(value) => match simd_json::to_string(value) {
-            Ok(text) => truncate_preview(&text),
-            Err(_) => "<unrenderable>".to_owned(),
-        },
+        Payload::Json(value) => simd_json::to_string(value).map_or_else(
+            |_| "<unrenderable>".to_owned(),
+            |text| truncate_preview(&text),
+        ),
         Payload::Text(text) | Payload::Proto(text) => truncate_preview(text),
         Payload::Raw(bytes) | Payload::FlatBuffer(bytes) | Payload::Avro(bytes) => {
             format!("<{} bytes>", bytes.len())
@@ -1490,7 +1360,7 @@ struct ChunkMode {
     id: u32,
     /// The runtime delivers at least once. A record that the sink cannot
     /// write then fails the call instead of being skipped, and a chunk counts
-    /// as written only once QuestDB acknowledged it.
+    /// as written only once `QuestDB` acknowledged it.
     at_least_once: bool,
     /// Wait for the acknowledgement. An at-most-once batch stops waiting after
     /// its first chunk whose acknowledgement did not arrive, because each chunk
@@ -1505,7 +1375,7 @@ struct ChunkMode {
 /// Why a chunk stopped.
 enum StopCause {
     Flush(FlushError),
-    /// At least once, QuestDB terminally rejected only frames that an earlier
+    /// At least once, `QuestDB` terminally rejected only frames that an earlier
     /// lease left queued on the borrowed connection, so the rows of this
     /// chunk are not at fault. See [`ChunkWindows::cause`].
     Inherited(FlushError),
@@ -1661,7 +1531,7 @@ fn lose_window(
         mode.id,
         WindowLabel(window)
     );
-    outcome.window_failure.get_or_insert(error);
+    let _: &mut _ = outcome.window_failure.get_or_insert(error);
 }
 
 /// A failed chunk, classified for `consume`.
@@ -1670,7 +1540,7 @@ struct ChunkFailure {
     /// The failure was a terminal server rejection, which the handler counts
     /// as well, so one token has to be retired for it.
     server_rejection: bool,
-    /// The messages of this chunk that QuestDB did not confirm.
+    /// The messages of this chunk that `QuestDB` did not confirm.
     undelivered: Option<MessageRange>,
     /// How many messages of this chunk were appended or individually rejected.
     attempted: usize,
@@ -1726,7 +1596,7 @@ fn settle_rejections(
     if drops_seen.load(Ordering::Relaxed) < dropped_now
         && drops_seen.fetch_max(dropped_now, Ordering::Relaxed) < dropped_now
     {
-        let _ = balance.try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
+        let _previous_balance = balance.try_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
             (debt < 0).then_some(0)
         });
         return Some(Unclaimed::EventsDropped(dropped_now));
@@ -1739,12 +1609,12 @@ fn settle_rejections(
         .then_some(Unclaimed::Rejection)
 }
 
-/// The windows a chunk published, and how far QuestDB confirmed them.
+/// The windows a chunk published, and how far `QuestDB` confirmed them.
 ///
 /// The acknowledged watermark is read after every publish and kept. The
 /// client refuses to report it once the connection latched a terminal error,
 /// and without the kept value a latch would confirm nothing. A window that
-/// QuestDB acknowledged after the last read still counts as unconfirmed.
+/// `QuestDB` acknowledged after the last read still counts as unconfirmed.
 /// Reading more often takes a lock that the client's I/O thread also takes,
 /// so once per window is the bound.
 #[derive(Debug)]
@@ -1767,7 +1637,197 @@ struct ChunkWindows<'a> {
 }
 
 impl<'a> ChunkWindows<'a> {
-    fn new(
+    fn write_rows(
+        &mut self,
+        db: &QuestDb,
+        buffer: &mut questdb::ingress::Buffer,
+        scratch: &mut RowScratch,
+        rows: &ChunkRows<'_>,
+    ) -> Result<BatchOutcome, Box<ChunkFailure>> {
+        let messages = rows.messages;
+        let mode = self.mode;
+
+        let mut sender = match db.borrow_sender() {
+            Ok(sender) => sender,
+            Err(error) => {
+                let failure = StopCause::Flush(FlushError {
+                    phase: FlushPhase::Borrowing,
+                    error,
+                });
+                return Err(chunk_stop(
+                    failure,
+                    BatchOutcome::default(),
+                    (0, 0),
+                    0,
+                    messages,
+                    mode,
+                ));
+            }
+        };
+        self.fill_windows(&mut sender, buffer, scratch, rows)
+    }
+
+    fn fill_windows(
+        &mut self,
+        sender: &mut questdb::BorrowedSender<'_>,
+        buffer: &mut questdb::ingress::Buffer,
+        scratch: &mut RowScratch,
+        rows: &ChunkRows<'_>,
+    ) -> Result<BatchOutcome, Box<ChunkFailure>> {
+        let ChunkRows {
+            mapping,
+            context,
+            messages,
+        } = *rows;
+        let mut window_start = 0usize;
+        let mut outcome = BatchOutcome::default();
+        // Read once here and again after a publish, which is the one
+        // place where this chunk lowers the bound. A load for every row
+        // would read the cache line that every chunk writes.
+        let mut flush_bytes = self.max_flush_bytes.load(Ordering::Relaxed);
+        // The buffer size after the last written row, and the size of
+        // that row.
+        let mut buffered = buffer.len();
+        let mut last_row = 0usize;
+        for (index, message) in messages.iter().enumerate() {
+            // Publish before the buffer can outgrow the QWP per-frame
+            // cap. `batch_size` bounds rows, not bytes, so a batch of
+            // wide rows would otherwise be rejected whole and lose
+            // every row in it. The window is only published here:
+            // waiting for each one would cost a server round trip per
+            // window, while the final `wait` covers every frame of the
+            // lease.
+            //
+            // The window is published first when a row as large as the
+            // last one would take the buffer to `max_flush_bytes`, so
+            // that rows of a steady size are built once.
+            if buffer.row_count() > 0 && buffered.saturating_add(last_row) >= flush_bytes {
+                self.publish_window(
+                    sender,
+                    buffer,
+                    window_start..index,
+                    &mut outcome,
+                    rows,
+                    scratch,
+                )?;
+                flush_bytes = self.max_flush_bytes.load(Ordering::Relaxed);
+                buffered = buffer.len();
+            }
+            // A window starts at its first written row, so that a
+            // window of one row names that row's message.
+            if buffer.row_count() == 0 {
+                window_start = index;
+            }
+            // A row that is larger than the last one can still take the
+            // buffer to the bound. It is rolled back to the marker, the
+            // rows in front of it are published, and the row is built
+            // again as the start of the next window. A message wider
+            // than a frame then fails in a window of its own, which
+            // names it by offset and costs no other row. The size read
+            // takes an uncontended lock and sums cheap counters over
+            // the columns of the table, so its cost grows with the
+            // column count, not with the rows buffered. A marker that is
+            // not rewound stays set: the next one replaces it and
+            // reuses its storage, while clearing it would free that
+            // storage and cost an allocation per row.
+            let marked = buffer.row_count() > 0 && buffer.set_marker().is_ok();
+            // The row, and the buffer size after it. A row that was
+            // not written leaves the size where it was.
+            let append = |target: &mut questdb::ingress::Buffer, workspace: &mut RowScratch| {
+                mapping
+                    .append_row_with(target, message, context, workspace)
+                    .map(|()| target.len())
+            };
+            let mut appended = append(buffer, scratch);
+            if marked
+                && appended.as_ref().is_ok_and(|size| *size >= flush_bytes)
+                && buffer.rewind_to_marker().is_ok()
+            {
+                self.publish_window(
+                    sender,
+                    buffer,
+                    window_start..index,
+                    &mut outcome,
+                    rows,
+                    scratch,
+                )?;
+                flush_bytes = self.max_flush_bytes.load(Ordering::Relaxed);
+                buffered = buffer.len();
+                window_start = index;
+                appended = append(buffer, scratch);
+            }
+
+            let reason = match appended {
+                Ok(size) => {
+                    last_row = size.saturating_sub(buffered);
+                    buffered = size;
+                    continue;
+                }
+                Err(RowError::Invalid(reason)) => reason,
+                // The record reached the buffer and was refused there, by
+                // a rule only the buffer knows: a column's type is pinned by
+                // whichever row defined it first, so a later row disagreeing
+                // with it cannot be judged from that row alone. The client
+                // rolls the half-written row back before returning the error,
+                // on every column and symbol setter, so the buffer is still
+                // usable and only this record is lost. At least once, the
+                // record stops the delivery like any other rejection. A
+                // transient error would not help: the runtime delivers the
+                // batch again from its first message, so the row that
+                // pinned the column usually shares the chunk again, and
+                // the retries would repeat the conflict until they ran out.
+                Err(RowError::Client(error)) => error.to_string(),
+                // `Buffer::at` refused the row, and for a negative
+                // timestamp it leaves the row half written.
+                // `Mapping::prepare_timestamp` rejects every value that
+                // `at` refuses, so this is unreachable. If it happens
+                // anyway, the buffer cannot be trusted, so the chunk
+                // stops and publishes nothing that the buffer holds.
+                Err(RowError::Unrecoverable(error)) => {
+                    let failure = FlushError {
+                        phase: FlushPhase::Publishing,
+                        error,
+                    };
+                    return Err(self.settle_and_stop(sender, failure, outcome, index, messages));
+                }
+            };
+
+            self.note_rejection(&mut outcome, context, message, &reason);
+            if self.mode.at_least_once {
+                if buffer.row_count() > 0 {
+                    self.publish_window(
+                        sender,
+                        buffer,
+                        window_start..index,
+                        &mut outcome,
+                        rows,
+                        scratch,
+                    )?;
+                }
+                return Err(self.reject(sender, outcome, context, messages, index, reason));
+            }
+            outcome.last_rejection = Some(reason);
+            self.skipped.push(index);
+        }
+
+        mapping.note_header_keys(scratch);
+        if buffer.row_count() > 0 {
+            self.publish_window(
+                sender,
+                buffer,
+                window_start..messages.len(),
+                &mut outcome,
+                rows,
+                scratch,
+            )?;
+        }
+        if let Err(failure) = self.await_all(sender, &mut outcome, context, messages) {
+            return Err(self.stop(failure, outcome, messages.len(), messages));
+        }
+        Ok(outcome)
+    }
+
+    const fn new(
         ack_level: AckLevelSetting,
         flush_timeout: Duration,
         mode: ChunkMode,
@@ -1992,7 +2052,7 @@ impl<'a> ChunkWindows<'a> {
         window.filter(move |index| skipped.binary_search(index).is_err())
     }
 
-    /// Fails the chunk at the record at `index` once QuestDB confirmed every
+    /// Fails the chunk at the record at `index` once `QuestDB` confirmed every
     /// window in front of it. At least once, the runtime stores no offset for
     /// the batch, so an operator skips the record by its offset, and that skip
     /// must not take unwritten rows along with it.
@@ -2069,7 +2129,7 @@ impl<'a> ChunkWindows<'a> {
     /// so the sink treats it as fire and forget and never calls `wait`, where
     /// it would block without bound. `QuestDbSink::new` refuses a zero timeout
     /// with a durable ack level, so only the default level gets here.
-    fn fire_and_forget(&self) -> bool {
+    const fn fire_and_forget(&self) -> bool {
         self.flush_timeout.is_zero()
     }
 
@@ -2267,7 +2327,7 @@ fn rejects_an_earlier_lease(first_fsn: Option<u64>, rejected_from: u64) -> bool 
     first_fsn.is_none_or(|first| rejected_from < first)
 }
 
-/// Re-emits a QuestDB server rejection through `tracing`.
+/// Re-emits a `QuestDB` server rejection through `tracing`.
 ///
 /// A terminal rejection reaches the sink as an error code with none of this
 /// detail attached, and the client's own log lines do not name the connector.
@@ -2296,7 +2356,7 @@ fn report_server_rejection(id: u32, rejections: &AtomicI64, error: &QwpWsSenderE
             "{CONNECTOR_NAME} ID: {id} QuestDB connection ended on a terminal error, category: {:?}, status: {status}, frames: [{}, {}], sequence: {sequence}, message: {message}",
             error.category, error.from_fsn, error.to_fsn
         );
-        rejections.fetch_add(1, Ordering::Relaxed);
+        let _: i64 = rejections.fetch_add(1, Ordering::Relaxed);
     } else {
         // The client replays these itself, so they are back-pressure rather
         // than loss. Still worth seeing: a stream of them is the only warning
@@ -2344,7 +2404,7 @@ fn is_transient(error: &questdb::Error) -> bool {
 /// Split from [`is_transient`] so the rule can be exercised directly: the
 /// client keeps `with_in_doubt` crate-private, so a test cannot build an
 /// in-doubt `questdb::Error`.
-fn is_retryable(code: ErrorCode, in_doubt: bool) -> bool {
+const fn is_retryable(code: ErrorCode, in_doubt: bool) -> bool {
     if in_doubt {
         return false;
     }
@@ -2366,6 +2426,11 @@ fn is_retryable(code: ErrorCode, in_doubt: bool) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "Cases reuse fixture names and check the final rejection count"
+)]
 mod tests {
     use super::*;
 

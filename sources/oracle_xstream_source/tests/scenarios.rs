@@ -15,7 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Behavior of the source against a real XStream outbound server that the smoke test does not cover. Every test is
+#![expect(
+    clippy::panic,
+    clippy::expect_used,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "Live tests stop on failed setup or an unexpected Oracle response"
+)]
+
+//! Behavior of the source against a real `XStream` outbound server that the smoke test does not cover. Every test is
 //! ignored by default: it needs a licensed Oracle database, Instant Client, an outbound server created for that test
 //! alone, and SQL run in another session while the test waits. The SQL and the settings each test needs are in its
 //! doc comment. Connection settings are the `ORACLE_XSTREAM_*` variables of the smoke test.
@@ -87,7 +95,7 @@ async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
         let batch = source.poll().await.expect("poll");
         let nothing = batch.messages.is_empty() && batch.state.is_none();
         quiet = if nothing { quiet + 1 } else { 0 };
-        *state = batch.state.or(state.take());
+        *state = batch.state.or_else(|| state.take());
         acknowledge(source).await;
     }
 }

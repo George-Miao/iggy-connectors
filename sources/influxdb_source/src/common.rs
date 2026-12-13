@@ -23,14 +23,14 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tracing::warn;
 
-pub(crate) use crate::row::{Row, parse_csv_rows, parse_jsonl_rows};
+pub use crate::row::{Row, parse_csv_rows, parse_jsonl_rows};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// Default cursor column for V2 (Flux annotated-CSV timestamp annotation).
-pub(crate) const DEFAULT_V2_CURSOR_FIELD: &str = "_time";
+pub const DEFAULT_V2_CURSOR_FIELD: &str = "_time";
 /// Default cursor column for V3 (SQL timestamp column name).
-pub(crate) const DEFAULT_V3_CURSOR_FIELD: &str = "time";
+pub const DEFAULT_V3_CURSOR_FIELD: &str = "time";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 //
@@ -91,7 +91,7 @@ impl<'de> serde::Deserialize<'de> for InfluxDbSourceConfig {
 /// the inner config structs, which use `#[serde(deny_unknown_fields)]`.
 fn strip_version_key(mut raw: serde_json::Value) -> serde_json::Value {
     if let serde_json::Value::Object(ref mut m) = raw {
-        m.remove("version");
+        let _: Option<_> = m.remove("version");
     }
     raw
 }
@@ -197,12 +197,13 @@ impl InfluxDbSourceConfig {
     pub fn url(&self) -> &str {
         delegate!(ref    self.url)
     }
-    pub fn token_secret(&self) -> &SecretString {
+    pub const fn token_secret(&self) -> &SecretString {
         delegate!(ref    self.token)
     }
     pub fn poll_interval(&self) -> Option<&str> {
         delegate!(opt    self.poll_interval)
     }
+    #[cfg(test)]
     pub fn batch_size(&self) -> u32 {
         // LIMIT 0 would stall polling.
         delegate!(unwrap self.batch_size, 500).max(1)
@@ -210,6 +211,7 @@ impl InfluxDbSourceConfig {
     pub fn initial_offset(&self) -> Option<&str> {
         delegate!(opt    self.initial_offset)
     }
+    #[cfg(test)]
     pub fn payload_column(&self) -> Option<&str> {
         delegate!(opt    self.payload_column)
     }
@@ -262,7 +264,7 @@ impl InfluxDbSourceConfig {
         }
     }
 
-    pub fn version_label(&self) -> &'static str {
+    pub const fn version_label(&self) -> &'static str {
         match self {
             Self::V2(_) => "v2",
             Self::V3(_) => "v3",
@@ -280,7 +282,7 @@ impl InfluxDbSourceConfig {
 /// Per-poll fields that are constant across all rows in a batch.
 /// Passed by reference to `process_rows` so the function signature stays at ≤ 3 parameters.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RowContext<'a> {
+pub struct RowContext<'a> {
     pub cursor_field: &'a str,
     pub current_cursor: &'a str,
     pub include_metadata: bool,
@@ -322,9 +324,9 @@ pub struct V3State {
     /// so that siblings at the same timestamp are not silently dropped.
     pub last_timestamp_row_offset: u64,
     /// Max timestamp seen during the current stuck-batch sequence. Set when
-    /// rows_at_max_cursor >= effective_batch; cleared when the cursor advances.
+    /// `rows_at_max_cursor` >= `effective_batch`; cleared when the cursor advances.
     /// When an empty follow-up poll confirms no more rows exist at this timestamp,
-    /// the cursor is advanced here rather than staying at last_timestamp (T0).
+    /// the cursor is advanced here rather than staying at `last_timestamp` (T0).
     pub stuck_cursor: Option<String>,
 }
 
@@ -340,10 +342,10 @@ pub enum PayloadFormat {
 
 impl PayloadFormat {
     pub fn from_config(value: Option<&str>) -> Self {
-        match value.map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("text") | Some("utf8") => PayloadFormat::Text,
-            Some("raw") | Some("base64") => PayloadFormat::Raw,
-            _ => PayloadFormat::Json,
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            Some("text" | "utf8") => Self::Text,
+            Some("raw" | "base64") => Self::Raw,
+            _ => Self::Json,
         }
     }
 
@@ -359,11 +361,11 @@ impl PayloadFormat {
         }
     }
 
-    pub fn schema(self) -> Schema {
+    pub const fn schema(self) -> Schema {
         match self {
-            PayloadFormat::Json => Schema::Json,
-            PayloadFormat::Text => Schema::Text,
-            PayloadFormat::Raw => Schema::Raw,
+            Self::Json => Schema::Json,
+            Self::Text => Schema::Text,
+            Self::Raw => Schema::Raw,
         }
     }
 }
@@ -372,6 +374,10 @@ impl PayloadFormat {
 
 static CURSOR_RE: OnceLock<regex::Regex> = OnceLock::new();
 
+#[expect(
+    clippy::expect_used,
+    reason = "The cursor pattern is a fixed, tested regex literal"
+)]
 pub fn cursor_re() -> &'static regex::Regex {
     CURSOR_RE.get_or_init(|| {
         // Validates RFC 3339 timestamp structure with proper field ranges:
@@ -396,7 +402,7 @@ pub fn validate_cursor(cursor: &str) -> Result<(), Error> {
         )));
     }
     // Chain chrono parse to catch calendar-invalid dates (e.g. Feb 30)
-    chrono::DateTime::parse_from_rfc3339(cursor).map_err(|e| {
+    let _: chrono::DateTime<_> = chrono::DateTime::parse_from_rfc3339(cursor).map_err(|e| {
         Error::InvalidConfigValue(format!(
             "cursor value {cursor:?} failed chrono validation: {e}"
         ))
@@ -409,7 +415,7 @@ pub fn validate_cursor(cursor: &str) -> Result<(), Error> {
 /// `version` should be `"v2"` or `"v3"`. The function is version-strict: `"_time"`
 /// is only valid for V2 (Flux annotation column) and `"time"` is only valid for V3
 /// (SQL timestamp column). Swapping them silently would produce empty result sets
-/// or query errors at the InfluxDB level.
+/// or query errors at the `InfluxDB` level.
 pub fn validate_cursor_field(field: &str, version: &str) -> Result<(), Error> {
     if field.is_empty() {
         return Err(Error::InvalidConfigValue(format!(
@@ -444,21 +450,19 @@ pub fn validate_cursor_field(field: &str, version: &str) -> Result<(), Error> {
 /// comparison is incorrect for timestamps with different timezone offsets
 /// (e.g. `+05:30` vs `Z`) and would silently produce wrong cursor advancement.
 pub fn is_timestamp_after(a: &str, b_parsed: DateTime<Utc>) -> bool {
-    match a.parse::<DateTime<Utc>>() {
-        Ok(dt_a) => dt_a > b_parsed,
-        Err(_) => {
-            warn!(
-                "is_timestamp_after: could not parse {a:?} as RFC 3339; \
-                 refusing to advance cursor"
-            );
-            false
-        }
-    }
+    let Ok(dt_a) = a.parse::<DateTime<Utc>>() else {
+        warn!(
+            "is_timestamp_after: could not parse {a:?} as RFC 3339; \
+             refusing to advance cursor"
+        );
+        return false;
+    };
+    dt_a > b_parsed
 }
 
 // ── Scalar parsing ────────────────────────────────────────────────────────────
 
-/// Parse a string value from InfluxDB into the most specific JSON scalar type.
+/// Parse a string value from `InfluxDB` into the most specific JSON scalar type.
 ///
 /// Tries `bool`, then `i64`, then `f64`; falls back to `String`. An empty
 /// string becomes `null`. `NaN` and `±Infinity` are emitted as strings because
@@ -486,7 +490,7 @@ pub fn parse_scalar(value: &str) -> serde_json::Value {
 
 /// Strip `/* ... */` block comments from `s`. Handles multi-line blocks.
 /// Unterminated `/*` treats the rest of the string as a comment.
-pub(crate) fn strip_block_comments(s: &str) -> std::borrow::Cow<'_, str> {
+pub fn strip_block_comments(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains("/*") {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -521,10 +525,7 @@ fn matches_placeholder(s: &str, placeholder: &str) -> bool {
 fn scan_placeholder(query: &str, placeholder: &str, line_comment: &str) -> bool {
     let q = strip_block_comments(query);
     q.lines().any(|line| {
-        let code = match line.find(line_comment) {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
+        let code = line.split_once(line_comment).map_or(line, |(code, _)| code);
         let mut rest = code;
         while let Some(pos) = rest.find(placeholder) {
             if matches_placeholder(&rest[pos..], placeholder) {
@@ -541,7 +542,7 @@ fn scan_placeholder(query: &str, placeholder: &str, line_comment: &str) -> bool 
 ///
 /// Uses the same boundary rule as `apply_query_params` so `open()` and
 /// `poll()` agree on whether substitution will occur.
-pub(crate) fn query_has_cursor_placeholder(query: &str) -> bool {
+pub fn query_has_cursor_placeholder(query: &str) -> bool {
     scan_placeholder(query, "$cursor", "--")
 }
 
@@ -551,25 +552,20 @@ pub(crate) fn query_has_cursor_placeholder(query: &str) -> bool {
 /// Flux uses `//` for line comments, not `--`. Using the SQL variant for Flux
 /// queries would miss `$cursor` inside a `//` comment, allowing a query that
 /// never substitutes the cursor to pass validation.
-pub(crate) fn query_has_cursor_placeholder_flux(query: &str) -> bool {
+pub fn query_has_cursor_placeholder_flux(query: &str) -> bool {
     scan_placeholder(query, "$cursor", "//")
 }
 
 /// Returns `true` if `query` contains a bare `$offset` placeholder outside of
 /// SQL-style comments. Used for V3 SQL queries only.
-pub(crate) fn query_has_offset_placeholder(query: &str) -> bool {
+pub fn query_has_offset_placeholder(query: &str) -> bool {
     scan_placeholder(query, "$offset", "--")
 }
 
 /// Substitute `$cursor`, `$limit`, and `$offset` placeholders in a query
 /// template in a single pass, avoiding the intermediate `String` allocations
 /// that chained `replace()` calls would produce.
-pub(crate) fn apply_query_params(
-    template: &str,
-    cursor: &str,
-    limit: &str,
-    offset: &str,
-) -> String {
+pub fn apply_query_params(template: &str, cursor: &str, limit: &str, offset: &str) -> String {
     let capacity = template.len() + cursor.len() + limit.len() + offset.len();
     let mut result = String::with_capacity(capacity);
     let mut remaining = template;

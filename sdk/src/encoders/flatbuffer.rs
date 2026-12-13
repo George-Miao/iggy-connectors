@@ -22,13 +22,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Encoding options for `FlatBuffers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlatBufferEncoderConfig {
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Name of the root table in the schema.
     pub root_table_name: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Requested policy for fields absent from the schema.
     pub preserve_unknown_fields: bool,
+    /// Directories to search for schema imports.
     pub include_paths: Vec<PathBuf>,
+    /// Initial builder capacity in bytes.
     pub table_size_hint: usize,
 }
 
@@ -45,19 +52,28 @@ impl Default for FlatBufferEncoderConfig {
     }
 }
 
+/// Encodes messages as `FlatBuffers`.
 pub struct FlatBufferStreamEncoder {
     config: FlatBufferEncoderConfig,
 }
 
 impl FlatBufferStreamEncoder {
-    pub fn new(config: FlatBufferEncoderConfig) -> Self {
+    /// Use the supplied format settings.
+    #[must_use]
+    pub const fn new(config: FlatBufferEncoderConfig) -> Self {
         Self { config }
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(FlatBufferEncoderConfig::default())
     }
 
+    /// Replace the codec settings.
+    ///
+    /// # Errors
+    /// This implementation accepts every configuration.
     pub fn update_config(&mut self, config: FlatBufferEncoderConfig) -> Result<(), Error> {
         self.config = config;
         Ok(())
@@ -88,7 +104,9 @@ impl FlatBufferStreamEncoder {
 
                     let value_string = match value {
                         simd_json::OwnedValue::String(s) => s.clone(),
-                        other => {
+                        other @ (simd_json::OwnedValue::Static(_)
+                        | simd_json::OwnedValue::Array(_)
+                        | simd_json::OwnedValue::Object(_)) => {
                             simd_json::to_string(other).map_err(|_| Error::InvalidJsonPayload)?
                         }
                     };
@@ -113,7 +131,7 @@ impl FlatBufferStreamEncoder {
                 let string_offset = builder.create_string(&json_string);
                 builder.finish_minimal(string_offset);
             }
-            other => {
+            other @ (simd_json::OwnedValue::Static(_) | simd_json::OwnedValue::String(_)) => {
                 let json_string =
                     simd_json::to_string(&other).map_err(|_| Error::InvalidJsonPayload)?;
                 let string_offset = builder.create_string(&json_string);
@@ -124,28 +142,32 @@ impl FlatBufferStreamEncoder {
         Ok(builder.finished_data().to_vec())
     }
 
-    fn encode_text_to_flatbuffer(&self, text: String) -> Result<Vec<u8>, Error> {
-        let mut json_bytes = text.clone().into_bytes();
+    fn encode_text_to_flatbuffer(&self, text: &str) -> Result<Vec<u8>, Error> {
+        let mut json_bytes = text.as_bytes().to_vec();
         if let Ok(json_value) = crate::json::to_owned_value(&mut json_bytes) {
             return self.encode_json_to_flatbuffer(json_value);
         }
 
         let mut builder = FlatBufferBuilder::with_capacity(self.config.table_size_hint);
-        let string_offset = builder.create_string(&text);
+        let string_offset = builder.create_string(text);
         builder.finish_minimal(string_offset);
 
         Ok(builder.finished_data().to_vec())
     }
 
-    fn encode_raw_to_flatbuffer(&self, data: Vec<u8>) -> Result<Vec<u8>, Error> {
+    fn encode_raw_to_flatbuffer(&self, data: &[u8]) -> Vec<u8> {
         let mut builder = FlatBufferBuilder::with_capacity(self.config.table_size_hint);
 
-        let vector = builder.create_vector(&data);
+        let vector = builder.create_vector(data);
         builder.finish_minimal(vector);
 
-        Ok(builder.finished_data().to_vec())
+        builder.finished_data().to_vec()
     }
 
+    /// Convert supported format pairs and return the input unchanged for other pairs.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization, JSON parsing or UTF-8 decoding fails.
     pub fn convert_format(
         &self,
         payload: Payload,
@@ -201,11 +223,9 @@ impl StreamEncoder for FlatBufferStreamEncoder {
 
         match transformed_payload {
             Payload::Json(json_value) => self.encode_json_to_flatbuffer(json_value),
-            Payload::Text(text) => self.encode_text_to_flatbuffer(text),
-            Payload::Raw(data) => self.encode_raw_to_flatbuffer(data),
+            Payload::Text(text) | Payload::Proto(text) => self.encode_text_to_flatbuffer(&text),
+            Payload::Raw(data) | Payload::Avro(data) => Ok(self.encode_raw_to_flatbuffer(&data)),
             Payload::FlatBuffer(data) => Ok(data),
-            Payload::Proto(text) => self.encode_text_to_flatbuffer(text),
-            Payload::Avro(data) => self.encode_raw_to_flatbuffer(data),
         }
     }
 }
@@ -233,7 +253,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
     }
 
     #[test]
@@ -245,7 +265,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
     }
 
     #[test]
@@ -258,7 +278,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
     }
 
     #[test]
@@ -277,7 +297,7 @@ mod tests {
     #[test]
     fn encode_should_apply_field_mappings_when_configured() {
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("old_field".to_string(), "new_field".to_string());
+        let _: Option<_> = field_mappings.insert("old_field".to_string(), "new_field".to_string());
 
         let config = FlatBufferEncoderConfig {
             field_mappings: Some(field_mappings),
@@ -294,7 +314,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
 
         // No `.fbs` schema to decode typed fields, but keys are plain UTF-8 strings inline, so the rename is checkable byte-wise.
         assert!(contains_bytes(&encoded_data, b"new_field"));
@@ -316,8 +336,7 @@ mod tests {
         let encoder = FlatBufferStreamEncoder::default();
 
         let flatbuffer_data = vec![1, 2, 3, 4, 5];
-        let result =
-            encoder.convert_format(Payload::FlatBuffer(flatbuffer_data.clone()), Schema::Json);
+        let result = encoder.convert_format(Payload::FlatBuffer(flatbuffer_data), Schema::Json);
 
         assert!(result.is_ok());
         if let Ok(Payload::Json(json_value)) = result {
@@ -341,7 +360,7 @@ mod tests {
 
         assert!(result.is_ok());
         if let Ok(Payload::Text(text)) = result {
-            assert!(!text.is_empty());
+            assert_ne!(text, "");
         } else {
             panic!("Expected Text payload");
         }

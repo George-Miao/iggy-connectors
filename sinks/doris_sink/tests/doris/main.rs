@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises Stream Load, label deduplication and column mapping against Doris.
+
+#![expect(
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod doris_sink;
 mod doris_stream_load_format_bench;
 mod fixtures;

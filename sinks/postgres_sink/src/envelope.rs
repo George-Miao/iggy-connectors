@@ -26,7 +26,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(crate) struct EnvelopeWriter {
+pub struct EnvelopeWriter {
     sql: Arc<str>,
     format: PayloadFormat,
     metadata: bool,
@@ -128,19 +128,19 @@ impl EnvelopeWriter {
         } else {
             0
         });
-        let mut text = Vec::with_capacity(if self.format != PayloadFormat::Bytea {
-            count
-        } else {
+        let mut text = Vec::with_capacity(if self.format == PayloadFormat::Bytea {
             0
+        } else {
+            count
         });
         for message in messages {
             ids.push(message.id.to_string());
             if self.metadata {
-                offsets.push(message.offset as i64);
+                offsets.push(message.offset.cast_signed());
                 timestamps.push(parse_timestamp(message.timestamp));
             }
             if self.checksum {
-                checksums.push(message.checksum as i64);
+                checksums.push(message.checksum.cast_signed());
             }
             if self.origin {
                 origins.push(parse_timestamp(message.origin_timestamp));
@@ -152,8 +152,9 @@ impl EnvelopeWriter {
                 binary.push(bytes);
             } else {
                 if self.format == PayloadFormat::Json && !json {
-                    serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)
-                        .map_err(|_| Error::InvalidJsonPayload)?;
+                    let _: serde::de::IgnoredAny =
+                        serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)
+                            .map_err(|_| Error::InvalidJsonPayload)?;
                 }
                 text.push(String::from_utf8(bytes).map_err(|_| Error::InvalidTextPayload)?);
             }
@@ -178,7 +179,7 @@ impl EnvelopeWriter {
                 query = query
                     .bind(&topic.stream)
                     .bind(&topic.topic)
-                    .bind(metadata.partition_id as i32);
+                    .bind(metadata.partition_id.cast_signed());
             }
             execute_write(query, pool).await
         })

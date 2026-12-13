@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Coerces JSON messages to the target Delta schema and commits each batch.
+
 use deltalake::DeltaTable;
 use deltalake::writer::RecordBatchWriter;
 use iggy_connector_sdk::sink_connector;
@@ -24,7 +26,7 @@ use tokio::sync::Mutex;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum StorageBackendType {
+enum StorageBackendType {
     S3,
     Azure,
     Gcs,
@@ -39,7 +41,7 @@ use crate::coercions::CoercionTree;
 sink_connector!(DeltaSink);
 
 #[derive(Debug)]
-pub struct DeltaSink {
+struct DeltaSink {
     id: u32,
     config: DeltaSinkConfig,
     state: Mutex<Option<SinkState>>,
@@ -54,7 +56,7 @@ struct SinkState {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DeltaSinkConfig {
+struct DeltaSinkConfig {
     pub table_uri: String,
     #[serde(default)]
     pub storage_backend_type: Option<StorageBackendType>,
@@ -87,8 +89,9 @@ pub struct DeltaSinkConfig {
 }
 
 impl DeltaSink {
-    pub fn new(id: u32, config: DeltaSinkConfig) -> Self {
-        DeltaSink {
+    #[cfg(not(test))]
+    fn new(id: u32, config: DeltaSinkConfig) -> Self {
+        Self {
             id,
             config,
             state: Mutex::new(None),

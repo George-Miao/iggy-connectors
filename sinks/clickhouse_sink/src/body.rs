@@ -18,15 +18,15 @@
 //! HTTP request body builders for each INSERT format.
 //!
 //! Each function accepts a slice of [`ConsumedMessage`]s and returns the raw
-//! bytes that will be sent to ClickHouse. A payload whose type does not match
+//! bytes that will be sent to `ClickHouse`. A payload whose type does not match
 //! the chosen format is always skipped with a warning, never an error.
 //!
 //! The JSON and string builders can only skip, so a mixed batch never fails as
-//! a whole. The RowBinary builder is different: turning a row into binary can
+//! a whole. The `RowBinary` builder is different: turning a row into binary can
 //! fail on its own (a value that does not fit the table column), and it writes
 //! each row straight into the shared output buffer. A failure halfway through a
-//! row would leave broken bytes that ClickHouse rejects anyway, so there is
-//! nothing safe to skip to. RowBinary therefore fails the whole batch on the
+//! row would leave broken bytes that `ClickHouse` rejects anyway, so there is
+//! nothing safe to skip to. `RowBinary` therefore fails the whole batch on the
 //! first bad row instead. See the README "Reliability" section.
 
 use crate::StringFormat;
@@ -42,8 +42,8 @@ use tracing::{error, warn};
 ///
 /// Proto text is re-serialised rather than copied through: a `proto_convert`
 /// transform with `pretty_json` set hands over a multi-line document, and
-/// JSONEachRow needs one document per line.
-pub(crate) fn build_json_body(messages: &[ConsumedMessage]) -> Vec<u8> {
+/// `JSONEachRow` needs one document per line.
+pub fn build_json_body(messages: &[ConsumedMessage]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(messages.len() * 64);
     for msg in messages {
         let Some(value) = msg.payload.json_document() else {
@@ -62,7 +62,7 @@ pub(crate) fn build_json_body(messages: &[ConsumedMessage]) -> Vec<u8> {
     buf
 }
 
-/// Build a RowBinaryWithDefaults body.
+/// Build a `RowBinaryWithDefaults` body.
 /// Each message holding a JSON document (`Payload::Json`, or `Payload::Proto`
 /// text that parses as JSON) is serialised to binary using the table schema.
 ///
@@ -70,7 +70,7 @@ pub(crate) fn build_json_body(messages: &[ConsumedMessage]) -> Vec<u8> {
 /// string builders this cannot skip the bad row: rows are written directly into
 /// the shared buffer, so a partial row would corrupt every following row. The
 /// whole batch is rejected so the caller can retry or drop it as a unit.
-pub(crate) fn build_row_binary_body(
+pub fn build_row_binary_body(
     messages: &[ConsumedMessage],
     schema: &[Column],
 ) -> Result<Vec<u8>, Error> {
@@ -88,16 +88,13 @@ pub(crate) fn build_row_binary_body(
     Ok(buf)
 }
 
-/// Build a raw string body for CSV / TSV / JSONEachRow string passthrough.
+/// Build a raw string body for CSV / TSV / `JSONEachRow` string passthrough.
 /// Each `Payload::Text` or `Payload::Proto` message is written as-is with a
 /// trailing newline appended if not already present. Nothing is re-serialised
 /// here, so a `proto_convert` transform with `pretty_json` set combined with
 /// the `json_each_row` string format is a misconfiguration: the multi-line
 /// document is written as several lines.
-pub(crate) fn build_string_body(
-    messages: &[ConsumedMessage],
-    string_format: StringFormat,
-) -> Vec<u8> {
+pub fn build_string_body(messages: &[ConsumedMessage], string_format: StringFormat) -> Vec<u8> {
     let mut buf = Vec::with_capacity(messages.len() * 64);
     for msg in messages {
         match &msg.payload {
@@ -107,7 +104,7 @@ pub(crate) fn build_string_body(
                     buf.push(b'\n');
                 }
             }
-            _ => {
+            Payload::Json(_) | Payload::Raw(_) | Payload::FlatBuffer(_) | Payload::Avro(_) => {
                 error!(
                     "String passthrough mode: skipping unsupported payload type at offset {}",
                     msg.offset
@@ -157,7 +154,7 @@ mod tests {
     /// Expects each line to be a valid JSON object
     #[test]
     fn json_body_empty_input_returns_empty_buf() {
-        assert!(build_json_body(&[]).is_empty());
+        assert_eq!(build_json_body(&[]), [] as [u8; 0]);
     }
 
     #[test]
@@ -178,7 +175,7 @@ mod tests {
     #[test]
     fn json_body_non_json_payload_is_skipped() {
         let messages = vec![msg(Payload::Text("hello".into()))];
-        assert!(build_json_body(&messages).is_empty());
+        assert_eq!(build_json_body(&messages), [] as [u8; 0]);
     }
 
     #[test]
@@ -196,7 +193,7 @@ mod tests {
 
     #[test]
     fn string_body_empty_input_returns_empty_buf() {
-        assert!(build_string_body(&[], StringFormat::Csv).is_empty());
+        assert_eq!(build_string_body(&[], StringFormat::Csv), [] as [u8; 0]);
     }
 
     #[test]
@@ -280,7 +277,10 @@ mod tests {
             msg(Payload::Raw(vec![1, 2, 3])),
             msg(Payload::Json(json_null())),
         ];
-        assert!(build_string_body(&messages, StringFormat::Csv).is_empty());
+        assert_eq!(
+            build_string_body(&messages, StringFormat::Csv),
+            [] as [u8; 0]
+        );
     }
 
     /// A `proto_convert` transform that cannot encode falls back to proto text,
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(build_json_body(&messages), b"{\"name\":\"alice\"}\n");
     }
 
-    /// `pretty_json` puts newlines in the proto text and JSONEachRow needs one
+    /// `pretty_json` puts newlines in the proto text and `JSONEachRow` needs one
     /// document per line, so the document is re-serialised rather than copied.
     #[test]
     fn json_body_pretty_proto_json_is_written_as_one_line() {
@@ -312,14 +312,14 @@ mod tests {
     #[test]
     fn json_body_non_json_proto_payload_is_skipped() {
         let messages = vec![msg(Payload::Proto("name: \"alice\"".into()))];
-        assert!(build_json_body(&messages).is_empty());
+        assert_eq!(build_json_body(&messages), [] as [u8; 0]);
     }
 
     // ── build_row_binary_body ────────────────────────────────────────────────
 
     #[test]
     fn row_binary_body_empty_input_returns_empty_buf() {
-        assert!(build_row_binary_body(&[], &[]).unwrap().is_empty());
+        assert_eq!(build_row_binary_body(&[], &[]).unwrap(), [] as [u8; 0]);
     }
 
     #[test]
@@ -329,7 +329,7 @@ mod tests {
             msg(Payload::Raw(vec![0xFF])),
         ];
         let body = build_row_binary_body(&messages, &[col("x", ChType::String)]).unwrap();
-        assert!(body.is_empty());
+        assert_eq!(body, [] as [u8; 0]);
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
         // Schema: one non-nullable String column named "name".
         // JSON: {"name": "alice"}
         let mut obj = simd_json::owned::Object::with_capacity(1);
-        obj.insert("name".to_string(), OwnedValue::String("alice".into()));
+        let _: Option<_> = obj.insert("name".to_string(), OwnedValue::String("alice".into()));
         let messages = vec![msg(Payload::Json(OwnedValue::Object(Box::new(obj))))];
         let schema = vec![col("name", ChType::String)];
         let body = build_row_binary_body(&messages, &schema).unwrap();
@@ -357,15 +357,15 @@ mod tests {
     fn row_binary_body_non_json_proto_payload_is_skipped() {
         let messages = vec![msg(Payload::Proto("name: \"alice\"".into()))];
         let body = build_row_binary_body(&messages, &[col("name", ChType::String)]).unwrap();
-        assert!(body.is_empty());
+        assert_eq!(body, [] as [u8; 0]);
     }
 
     #[test]
     fn row_binary_body_multiple_rows_concatenated() {
         let mut obj1 = simd_json::owned::Object::with_capacity(1);
-        obj1.insert("n".to_string(), OwnedValue::String("x".into()));
+        let _: Option<_> = obj1.insert("n".to_string(), OwnedValue::String("x".into()));
         let mut obj2 = simd_json::owned::Object::with_capacity(1);
-        obj2.insert("n".to_string(), OwnedValue::String("y".into()));
+        let _: Option<_> = obj2.insert("n".to_string(), OwnedValue::String("y".into()));
         let messages = vec![
             msg(Payload::Json(OwnedValue::Object(Box::new(obj1)))),
             msg(Payload::Json(OwnedValue::Object(Box::new(obj2)))),

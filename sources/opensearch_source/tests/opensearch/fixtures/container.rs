@@ -446,6 +446,11 @@ pub trait OpenSearchOps: Sync {
         &self,
         index_name: &str,
     ) -> impl std::future::Future<Output = Result<usize, TestBinaryError>> + Send {
+        #[derive(Deserialize)]
+        struct CountResponse {
+            count: usize,
+        }
+
         async move {
             let url = format!("{}/{}/_count", self.container().base_url, index_name);
 
@@ -461,11 +466,6 @@ pub trait OpenSearchOps: Sync {
                 return Err(TestBinaryError::InvalidState {
                     message: format!("Failed to count documents: status={status}, body={body}"),
                 });
-            }
-
-            #[derive(Deserialize)]
-            struct CountResponse {
-                count: usize,
             }
 
             let count_response = response.json::<CountResponse>().await.map_err(|e| {

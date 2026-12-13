@@ -134,7 +134,7 @@ impl TestFixture for InfluxDb3SinkFixture {
         );
         envs.insert(
             ENV_V3_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC_V3),
+            format!("[{DEFAULT_TEST_TOPIC_V3}]"),
         );
         envs.insert(ENV_V3_SINK_STREAMS_0_SCHEMA.to_string(), "json".to_string());
         envs.insert(ENV_V3_SINK_PAYLOAD_FORMAT.to_string(), "json".to_string());

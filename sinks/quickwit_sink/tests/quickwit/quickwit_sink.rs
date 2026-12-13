@@ -198,6 +198,11 @@ async fn given_bulk_message_send_should_store(
     seed = seeds::connector_stream
 )]
 async fn given_invalid_messages_should_not_store(harness: &TestHarness, fixture: QuickwitFixture) {
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    struct NotTestMessage {
+        not_a_test_message_field: f64,
+    }
+
     let client = harness.root_client().await.unwrap();
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
@@ -207,10 +212,6 @@ async fn given_invalid_messages_should_not_store(harness: &TestHarness, fixture:
     let second_valid =
         Bytes::from(serde_json::to_vec(&create_test_messages(1)[0]).expect("serialize"));
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    struct NotTestMessage {
-        not_a_test_message_field: f64,
-    }
     let first_invalid = Bytes::from(
         serde_json::to_vec(&NotTestMessage {
             not_a_test_message_field: 17.,

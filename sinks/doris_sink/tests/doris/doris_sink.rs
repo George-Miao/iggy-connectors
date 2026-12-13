@@ -27,8 +27,15 @@ use iggy_connector_testing::create_test_messages;
 use integration::harness::seeds;
 use integration::iggy_harness;
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
 const TEST_TABLE: &str = "test_topic";
+const MAX_REDIRECTS: u8 = 5;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WrongShape {
+    unrelated: f64,
+}
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/doris/sink.toml")),
@@ -43,6 +50,7 @@ async fn given_existent_doris_table_should_store(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 10;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let test_messages = create_test_messages(message_count);
     let payloads: Vec<Bytes> = test_messages
         .iter()
@@ -72,10 +80,10 @@ async fn given_existent_doris_table_should_store(
         .expect("send messages");
 
     let count = fixture
-        .wait_for_rows(fixture.database(), TEST_TABLE, message_count as i64)
+        .wait_for_rows(fixture.database(), TEST_TABLE, expected_rows)
         .await
         .expect("rows");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 }
 
 #[iggy_harness(
@@ -91,6 +99,7 @@ async fn given_bulk_message_send_should_store(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 1000;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let test_messages = create_test_messages(message_count);
 
     let mut messages: Vec<IggyMessage> = test_messages
@@ -117,10 +126,10 @@ async fn given_bulk_message_send_should_store(
         .expect("send messages");
 
     let count = fixture
-        .wait_for_rows(fixture.database(), TEST_TABLE, message_count as i64)
+        .wait_for_rows(fixture.database(), TEST_TABLE, expected_rows)
         .await
         .expect("rows");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 }
 
 #[iggy_harness(
@@ -144,10 +153,6 @@ async fn given_invalid_messages_should_skip_via_max_filter_ratio(
     // One message whose JSON does not match the table columns. Doris will
     // reject it as a "filtered" row; max_filter_ratio = 0.5 covers up to
     // half the batch, so the load still succeeds and the two valid rows land.
-    #[derive(Debug, Serialize, Deserialize)]
-    struct WrongShape {
-        unrelated: f64,
-    }
     let invalid =
         Bytes::from(serde_json::to_vec(&WrongShape { unrelated: 1.0 }).expect("serialize"));
 
@@ -200,6 +205,7 @@ async fn given_replayed_label_should_dedupe(harness: &TestHarness, fixture: Dori
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 5;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let test_messages = create_test_messages(message_count);
 
     // Round 1: send and observe rows land.
@@ -226,10 +232,10 @@ async fn given_replayed_label_should_dedupe(harness: &TestHarness, fixture: Dori
         .expect("send messages round 1");
 
     let count = fixture
-        .wait_for_rows(db, TEST_TABLE, message_count as i64)
+        .wait_for_rows(db, TEST_TABLE, expected_rows)
         .await
         .expect("rows after round 1");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 
     // Round 2: send the same payloads again with the same Iggy IDs. The
     // connector generates a deterministic Stream Load label per (target table,
@@ -249,7 +255,7 @@ async fn given_replayed_label_should_dedupe(harness: &TestHarness, fixture: Dori
         .count_rows(db, TEST_TABLE)
         .await
         .expect("count before");
-    assert_eq!(row_before, message_count as i64);
+    assert_eq!(row_before, expected_rows);
 
     let client_http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -311,7 +317,6 @@ async fn given_replayed_label_should_dedupe(harness: &TestHarness, fixture: Dori
 
     // Manually follow the FE -> BE 307 once. Cap iterations so a misbehaving
     // cluster can't hang the test process indefinitely.
-    const MAX_REDIRECTS: u8 = 5;
     let mut current_url = url.clone();
     let mut redirects = 0u8;
     let response = loop {
@@ -364,7 +369,7 @@ async fn given_replayed_label_should_dedupe(harness: &TestHarness, fixture: Dori
         .await
         .expect("count after");
     assert_eq!(
-        row_after, message_count as i64,
+        row_after, expected_rows,
         "label dedupe must not produce duplicates"
     );
 }
@@ -435,7 +440,6 @@ async fn given_missing_target_table_should_not_create_or_corrupt(
     // rogue tables — proves we didn't write anywhere unexpected and that the
     // connector's HTTP failures didn't take Doris down.
     let pool = fixture.pool().await.expect("pool after failed loads");
-    use sqlx::Row;
     let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SELECT TABLE_NAME FROM information_schema.tables \
          WHERE TABLE_SCHEMA = '{db}'"
@@ -471,6 +475,7 @@ async fn given_columns_config_should_apply_derived_expression(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 5;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let test_messages = create_test_messages(message_count);
     let mut messages: Vec<IggyMessage> = test_messages
         .iter()
@@ -497,17 +502,16 @@ async fn given_columns_config_should_apply_derived_expression(
 
     let db = fixture.database();
     let count = fixture
-        .wait_for_rows(db, TEST_TABLE, message_count as i64)
+        .wait_for_rows(db, TEST_TABLE, expected_rows)
         .await
         .expect("rows");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 
     // `create_test_messages` produces count = (i - 1) * 10 for i in 1..=N,
     // so SUM(count) = 0 + 10 + 20 + 30 + 40 = 100 and with the derived
     // expression `calculated = count + 1` we expect SUM(calculated - count)
     // to equal exactly the row count (one per row).
     let pool = fixture.pool().await.expect("pool");
-    use sqlx::Row;
     let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SELECT SUM(calculated - `count`) AS delta FROM {db}.{TEST_TABLE}"
     )))
@@ -518,7 +522,7 @@ async fn given_columns_config_should_apply_derived_expression(
         .try_get::<i64, _>("delta")
         .expect("delta column decodes as i64");
     assert_eq!(
-        delta, message_count as i64,
+        delta, expected_rows,
         "expected calculated = count + 1 per row (delta sum = {message_count}), got {delta}"
     );
 }
@@ -544,6 +548,7 @@ async fn given_csv_format_should_store_with_values(
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
     let message_count = 10;
+    let expected_rows = i64::try_from(message_count).expect("fixture size fits i64");
     let mut test_messages = create_test_messages(message_count);
     // Make the id=1 row's name a CSV hazard: separator-adjacent comma, an
     // enclose char, and an escape char. After round-trip it must come back byte
@@ -576,15 +581,14 @@ async fn given_csv_format_should_store_with_values(
 
     let db = fixture.database();
     let count = fixture
-        .wait_for_rows(db, TEST_TABLE, message_count as i64)
+        .wait_for_rows(db, TEST_TABLE, expected_rows)
         .await
         .expect("rows");
-    assert_eq!(count, message_count as i64);
+    assert_eq!(count, expected_rows);
 
     // Values must round-trip, not just the count: a column-order or escaping bug
     // would land rows with the wrong/garbled fields.
     let pool = fixture.pool().await.expect("pool");
-    use sqlx::Row;
     let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SELECT name, `count`, amount, active FROM {db}.{TEST_TABLE} WHERE id = 1"
     )))

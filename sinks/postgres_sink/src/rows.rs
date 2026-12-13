@@ -31,7 +31,7 @@ use crate::{
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
 
 #[derive(Debug)]
-pub(crate) struct RowWriter {
+pub struct RowWriter {
     insert: Arc<str>,
     cdc: Option<CdcWriter>,
     json_columns: HashSet<String>,
@@ -141,7 +141,7 @@ impl WalPosition {
     }
 
     fn lsn_text(self) -> String {
-        format!("{:X}/{:X}", self.lsn >> 32, self.lsn as u32)
+        format!("{:X}/{:X}", self.lsn >> 32, self.lsn & u64::from(u32::MAX))
     }
 }
 
@@ -165,8 +165,8 @@ impl RowWriter {
                 "key_columns applies to ignore, upsert and cdc writes".into(),
             ));
         }
-        quoted(&config.columns)?;
-        quoted(keys)?;
+        let _: Vec<String> = quoted(&config.columns)?;
+        let _: Vec<String> = quoted(keys)?;
         if mode == WriteMode::Cdc {
             let ledger_name = config
                 .checkpoint_table
@@ -177,7 +177,7 @@ impl RowWriter {
                     "checkpoint_table and target_table must be distinct".into(),
                 ));
             }
-            config.table(ledger_name)?;
+            let _: String = config.table(ledger_name)?;
         }
         Ok(())
     }
@@ -200,25 +200,7 @@ impl RowWriter {
         if !keys.is_empty() {
             validate_unique_index(pool, table, keys, mode != WriteMode::Ignore).await?;
         }
-        let conflict = if keys.is_empty() {
-            String::new()
-        } else {
-            let updates = config
-                .columns
-                .iter()
-                .zip(&columns)
-                .filter(|(name, _)| !keys.contains(name))
-                .map(|(_, column)| format!("{column} = EXCLUDED.{column}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let action = if mode == WriteMode::Ignore || updates.is_empty() {
-                "NOTHING".into()
-            } else {
-                format!("UPDATE SET {updates}")
-            };
-            format!(" ON CONFLICT ({}) DO {action}", key_names.join(", "))
-        };
-
+        let conflict = conflict_clause(config, &columns, &key_names);
         let selected = columns
             .iter()
             .zip(&column_types)
@@ -231,18 +213,10 @@ impl RowWriter {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let input_for = |fields: &str| {
-            format!(
-                "FROM unnest($1::text[]) WITH ORDINALITY AS input(doc, ord) CROSS JOIN LATERAL jsonb_to_record(input.doc::jsonb) AS r({fields})"
-            )
-        };
+
         let input = input_for(&row_definition);
-        let typed_keys = key_names
-            .iter()
-            .map(|name| format!("r.{name}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let select = if mode == WriteMode::Upsert {
+            let typed_keys = typed_keys(&key_names);
             format!(
                 "SELECT DISTINCT ON ({typed_keys}) {selected} {input} ORDER BY {typed_keys}, input.ord DESC"
             )
@@ -255,93 +229,18 @@ impl RowWriter {
         )
         .into();
         let cdc = if mode == WriteMode::Cdc {
-            let ledger = config.table(
-                config
-                    .checkpoint_table
-                    .as_deref()
-                    .ok_or(Error::InvalidConfig)?,
-            )?;
-            validate_unique_index(
-                pool,
-                &ledger,
-                &["stream", "topic", "partition_id", "target_table"],
-                true,
-            )
-            .await?;
-            let key_definition = definitions
-                .iter()
-                .zip(&config.columns)
-                .filter(|(_, name)| keys.contains(name))
-                .map(|(definition, _)| *definition)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let key_input = input_for(&key_definition);
-            let matches_key = key_names
-                .iter()
-                .map(|key| format!("__iggy_dest.{key} = prior.{key}"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let mut ordinary = Vec::new();
-            let mut assignments = Vec::with_capacity(columns.len());
-            for (column, field) in columns.iter().zip(&column_types) {
-                let literal = field.name.replace('\'', "''").replace('\\', "\\\\");
-                let definition = &field.declaration;
-                let value = if field.domain && !field.raw_json {
-                    format!(
-                        "(SELECT d.{column} FROM jsonb_to_record(patch.doc) AS d({definition}))"
-                    )
-                } else {
-                    ordinary.push(definition.as_str());
-                    if field.raw_json {
-                        format!("patched.{column}::json")
-                    } else {
-                        format!("patched.{column}")
-                    }
-                };
-                assignments.push(format!("{column} = CASE WHEN patch.doc ? E'{literal}' THEN {value} ELSE __iggy_dest.{column} END"));
-            }
-            let patch_row = if ordinary.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " CROSS JOIN LATERAL jsonb_to_record(patch.doc) AS patched({})",
-                    ordinary.join(", ")
+            Some(
+                CdcWriter::open(
+                    config,
+                    pool,
+                    table,
+                    &columns,
+                    &key_names,
+                    &column_types,
+                    insert.clone(),
                 )
-            };
-            let update = format!(
-                "UPDATE {table} AS __iggy_dest SET {} FROM (SELECT $1::text::jsonb AS doc) AS patch{patch_row}, jsonb_to_record($2::text::jsonb) AS prior({key_definition}) WHERE {matches_key}",
-                assignments.join(", ")
-            );
-            let target = sqlx::query_scalar(
-                "SELECT pg_catalog.format('%I.%I', ns.nspname, rel.relname)
-                 FROM pg_catalog.pg_class rel JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
-                 WHERE rel.oid = pg_catalog.to_regclass($1)",
-            ).bind(table).fetch_one(pool).await.map_err(|error| Error::InitError(error.to_string()))?;
-            Some(CdcWriter {
-                insert: insert.clone(),
-                target,
-                repeated_keys: format!(
-                    "SELECT ord, previous FROM (SELECT input.ord, lag(input.ord) OVER (PARTITION BY {typed_keys} ORDER BY input.ord) AS previous {key_input}) AS keys WHERE previous IS NOT NULL ORDER BY ord"
-                ).into(),
-                update: update.into(),
-                delete: format!(
-                    "DELETE FROM {table} AS __iggy_dest USING unnest($1::text[]) AS input(doc) CROSS JOIN LATERAL jsonb_to_record(input.doc::jsonb) AS prior({key_definition}) WHERE {matches_key}"
-                ).into(),
-                reserve: format!(
-                    "WITH existing AS (
-                       SELECT last_offset, last_commit_lsn::text, last_event_index FROM {ledger}
-                       WHERE stream = $1 AND topic = $2 AND partition_id = $3 AND target_table = $4 FOR UPDATE
-                     ), inserted AS (
-                       INSERT INTO {ledger} (stream, topic, partition_id, target_table, last_offset)
-                       SELECT $1, $2, $3, $4, -1 WHERE NOT EXISTS (SELECT FROM existing)
-                       ON CONFLICT (stream, topic, partition_id, target_table) DO NOTHING
-                       RETURNING last_offset, last_commit_lsn::text, last_event_index
-                     ) SELECT * FROM existing UNION ALL SELECT * FROM inserted"
-                ).into(),
-                checkpoint: format!(
-                    "UPDATE {ledger} SET last_offset = $4, last_commit_lsn = $5::text::pg_lsn, last_event_index = $6 WHERE stream = $1 AND topic = $2 AND partition_id = $3 AND target_table = $7"
-                ).into(),
-            })
+                .await?,
+            )
         } else {
             None
         };
@@ -375,7 +274,7 @@ impl RowWriter {
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
         for sql in statements {
-            connection
+            let _: sqlx::postgres::PgStatement = connection
                 .prepare(sqlx::AssertSqlSafe(sql).into_sql_str())
                 .await
                 .map_err(|error| {
@@ -495,6 +394,76 @@ impl RowWriter {
 }
 
 impl CdcWriter {
+    async fn open(
+        config: &PostgresSinkConfig,
+        pool: &Pool<Postgres>,
+        table: &str,
+        columns: &[String],
+        key_names: &[String],
+        column_types: &[ColumnDefinition],
+        insert: Arc<str>,
+    ) -> Result<Self, Error> {
+        let keys = &config.key_columns;
+        let typed_keys = typed_keys(key_names);
+        let ledger = config.table(
+            config
+                .checkpoint_table
+                .as_deref()
+                .ok_or(Error::InvalidConfig)?,
+        )?;
+        validate_unique_index(
+            pool,
+            &ledger,
+            &["stream", "topic", "partition_id", "target_table"],
+            true,
+        )
+        .await?;
+        let key_definition = column_types
+            .iter()
+            .zip(&config.columns)
+            .filter(|(_, name)| keys.contains(name))
+            .map(|(column, _)| column.declaration.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key_input = input_for(&key_definition);
+        let matches_key = key_names
+            .iter()
+            .map(|key| format!("__iggy_dest.{key} = prior.{key}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let update = update_statement(table, columns, column_types, &key_definition, &matches_key);
+        let target = sqlx::query_scalar(
+                "SELECT pg_catalog.format('%I.%I', ns.nspname, rel.relname)
+                 FROM pg_catalog.pg_class rel JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+                 WHERE rel.oid = pg_catalog.to_regclass($1)",
+            ).bind(table).fetch_one(pool).await.map_err(|error| Error::InitError(error.to_string()))?;
+        Ok(Self {
+                insert,
+                target,
+                repeated_keys: format!(
+                    "SELECT ord, previous FROM (SELECT input.ord, lag(input.ord) OVER (PARTITION BY {typed_keys} ORDER BY input.ord) AS previous {key_input}) AS keys WHERE previous IS NOT NULL ORDER BY ord"
+                ).into(),
+                update: update.into(),
+                delete: format!(
+                    "DELETE FROM {table} AS __iggy_dest USING unnest($1::text[]) AS input(doc) CROSS JOIN LATERAL jsonb_to_record(input.doc::jsonb) AS prior({key_definition}) WHERE {matches_key}"
+                ).into(),
+                reserve: format!(
+                    "WITH existing AS (
+                       SELECT last_offset, last_commit_lsn::text, last_event_index FROM {ledger}
+                       WHERE stream = $1 AND topic = $2 AND partition_id = $3 AND target_table = $4 FOR UPDATE
+                     ), inserted AS (
+                       INSERT INTO {ledger} (stream, topic, partition_id, target_table, last_offset)
+                       SELECT $1, $2, $3, $4, -1 WHERE NOT EXISTS (SELECT FROM existing)
+                       ON CONFLICT (stream, topic, partition_id, target_table) DO NOTHING
+                       RETURNING last_offset, last_commit_lsn::text, last_event_index
+                     ) SELECT * FROM existing UNION ALL SELECT * FROM inserted"
+                ).into(),
+                checkpoint: format!(
+                    "UPDATE {ledger} SET last_offset = $4, last_commit_lsn = $5::text::pg_lsn, last_event_index = $6 WHERE stream = $1 AND topic = $2 AND partition_id = $3 AND target_table = $7"
+                ).into(),
+            })
+    }
+
     async fn apply(
         &self,
         connection: &mut PgConnection,
@@ -503,7 +472,7 @@ impl CdcWriter {
         changes: &[CdcRow],
     ) -> Result<(), sqlx::Error> {
         let mut tx = connection.begin().await?;
-        sqlx::raw_sql(
+        let _: sqlx::postgres::PgQueryResult = sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s'; SET LOCAL idle_in_transaction_session_timeout = '30s'",
         )
         .execute(&mut *tx)
@@ -558,22 +527,48 @@ impl CdcWriter {
                 "Skipped previously applied PostgreSQL WAL positions"
             );
         }
+        self.apply_runs(&mut tx, &fresh).await?;
+        if let Some(change) = changes
+            .last()
+            .filter(|change| !fresh.is_empty() || change.offset > last)
+        {
+            let _: sqlx::postgres::PgQueryResult =
+                sqlx::query(sqlx::AssertSqlSafe(self.checkpoint.clone()))
+                    .bind(&topic.stream)
+                    .bind(&topic.topic)
+                    .bind(partition)
+                    .bind(change.offset)
+                    .bind(applied.map(WalPosition::lsn_text))
+                    .bind(applied.map(|position| position.index))
+                    .bind(&self.target)
+                    .execute(&mut *tx)
+                    .await?;
+        }
+        tx.commit().await
+    }
+
+    async fn apply_runs(
+        &self,
+        connection: &mut PgConnection,
+        fresh: &[&CdcRow],
+    ) -> Result<(), sqlx::Error> {
         for run in fresh.chunk_by(|a, b| a.action == b.action) {
             match run[0].action {
-                Operation::Select | Operation::Insert => self.insert_run(&mut tx, run).await?,
+                Operation::Select | Operation::Insert => self.insert_run(connection, run).await?,
                 Operation::Delete => {
                     let keys: Vec<_> = run.iter().map(|change| change.key.as_str()).collect();
-                    sqlx::query(sqlx::AssertSqlSafe(self.delete.clone()))
-                        .bind(keys)
-                        .execute(&mut *tx)
-                        .await?;
+                    let _: sqlx::postgres::PgQueryResult =
+                        sqlx::query(sqlx::AssertSqlSafe(self.delete.clone()))
+                            .bind(keys)
+                            .execute(&mut *connection)
+                            .await?;
                 }
                 Operation::Update => {
                     for change in run {
                         let result = sqlx::query(sqlx::AssertSqlSafe(self.update.clone()))
                             .bind(&change.data)
                             .bind(&change.key)
-                            .execute(&mut *tx)
+                            .execute(&mut *connection)
                             .await?;
                         if result.rows_affected() != 1 {
                             return Err(sqlx::Error::Protocol(format!(
@@ -585,22 +580,7 @@ impl CdcWriter {
                 }
             }
         }
-        if let Some(change) = changes
-            .last()
-            .filter(|change| !fresh.is_empty() || change.offset > last)
-        {
-            sqlx::query(sqlx::AssertSqlSafe(self.checkpoint.clone()))
-                .bind(&topic.stream)
-                .bind(&topic.topic)
-                .bind(partition)
-                .bind(change.offset)
-                .bind(applied.map(WalPosition::lsn_text))
-                .bind(applied.map(|position| position.index))
-                .bind(&self.target)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await
+        Ok(())
     }
 
     async fn insert_run(
@@ -626,28 +606,114 @@ impl CdcWriter {
         };
         let mut start = 0;
         for (ordinal, previous) in repeated {
-            if previous as usize <= start {
+            if usize::try_from(previous)
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+                <= start
+            {
                 continue;
             }
-            let end = ordinal as usize - 1;
-            sqlx::query(sqlx::AssertSqlSafe(self.insert.clone()))
-                .bind(&rows[start..end])
-                .execute(&mut *connection)
-                .await?;
+            let end = usize::try_from(ordinal)
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+                - 1;
+            let _: sqlx::postgres::PgQueryResult =
+                sqlx::query(sqlx::AssertSqlSafe(self.insert.clone()))
+                    .bind(&rows[start..end])
+                    .execute(&mut *connection)
+                    .await?;
             start = end;
         }
-        sqlx::query(sqlx::AssertSqlSafe(self.insert.clone()))
-            .bind(&rows[start..])
-            .execute(&mut *connection)
-            .await?;
+        let _: sqlx::postgres::PgQueryResult =
+            sqlx::query(sqlx::AssertSqlSafe(self.insert.clone()))
+                .bind(&rows[start..])
+                .execute(&mut *connection)
+                .await?;
         Ok(())
     }
+}
+
+fn typed_keys(key_names: &[String]) -> String {
+    key_names
+        .iter()
+        .map(|name| format!("r.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn input_for(fields: &str) -> String {
+    format!(
+        "FROM unnest($1::text[]) WITH ORDINALITY AS input(doc, ord) CROSS JOIN LATERAL jsonb_to_record(input.doc::jsonb) AS r({fields})"
+    )
+}
+
+fn conflict_clause(
+    config: &PostgresSinkConfig,
+    columns: &[String],
+    key_names: &[String],
+) -> String {
+    let keys = &config.key_columns;
+    let mode = config.write_mode;
+    if keys.is_empty() {
+        String::new()
+    } else {
+        let updates = config
+            .columns
+            .iter()
+            .zip(columns)
+            .filter(|(name, _)| !keys.contains(name))
+            .map(|(_, column)| format!("{column} = EXCLUDED.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let action = if mode == WriteMode::Ignore || updates.is_empty() {
+            "NOTHING".into()
+        } else {
+            format!("UPDATE SET {updates}")
+        };
+        format!(" ON CONFLICT ({}) DO {action}", key_names.join(", "))
+    }
+}
+
+fn update_statement(
+    table: &str,
+    columns: &[String],
+    column_types: &[ColumnDefinition],
+    key_definition: &str,
+    matches_key: &str,
+) -> String {
+    let mut ordinary = Vec::new();
+    let mut assignments = Vec::with_capacity(columns.len());
+    for (column, field) in columns.iter().zip(column_types) {
+        let literal = field.name.replace('\'', "''").replace('\\', "\\\\");
+        let definition = &field.declaration;
+        let value = if field.domain && !field.raw_json {
+            format!("(SELECT d.{column} FROM jsonb_to_record(patch.doc) AS d({definition}))")
+        } else {
+            ordinary.push(definition.as_str());
+            if field.raw_json {
+                format!("patched.{column}::json")
+            } else {
+                format!("patched.{column}")
+            }
+        };
+        assignments.push(format!("{column} = CASE WHEN patch.doc ? E'{literal}' THEN {value} ELSE __iggy_dest.{column} END"));
+    }
+    let patch_row = if ordinary.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " CROSS JOIN LATERAL jsonb_to_record(patch.doc) AS patched({})",
+            ordinary.join(", ")
+        )
+    };
+    format!(
+        "UPDATE {table} AS __iggy_dest SET {} FROM (SELECT $1::text::jsonb AS doc) AS patch{patch_row}, jsonb_to_record($2::text::jsonb) AS prior({key_definition}) WHERE {matches_key}",
+        assignments.join(", ")
+    )
 }
 
 async fn validate_unique_index(
     pool: &Pool<Postgres>,
     table: &str,
-    keys: &[impl AsRef<str>],
+    keys: &[impl AsRef<str> + Sync],
     compare_keys: bool,
 ) -> Result<(), Error> {
     let keys: Vec<_> = keys.iter().map(AsRef::as_ref).collect();

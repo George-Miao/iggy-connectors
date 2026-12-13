@@ -16,7 +16,7 @@
 // under the License.
 
 //! Integration tests that exercise every `payload_format` / `payload_column`
-//! branch of the InfluxDB source connector, plus `parse_scalar` type coverage,
+//! branch of the `InfluxDB` source connector, plus `parse_scalar` type coverage,
 //! cursor advancement, and the include-metadata flag.
 //!
 //! Coverage targets per source path:
@@ -44,7 +44,7 @@ use tracing::info;
 /// Source configured with `payload_format = "text"` and `payload_column =
 /// "_value"` reads the raw string value from each CSV row and emits it
 /// unchanged as the Iggy message payload.
-/// Covers: `PayloadFormat::Text` branch in `build_payload` (payload_column
+/// Covers: `PayloadFormat::Text` branch in `build_payload` (`payload_column`
 /// path), `schema()` → `Schema::Text`.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/influxdb/source_text.toml")),
@@ -54,7 +54,7 @@ async fn influxdb_source_text_payload_column(
     harness: &TestHarness,
     fixture: InfluxDbSourceTextFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     let lines: Vec<String> = (0..TEST_MESSAGE_COUNT)
         .map(|i| {
             format!(
@@ -116,7 +116,7 @@ async fn influxdb_source_text_whitespace_value(
     harness: &TestHarness,
     fixture: InfluxDbSourceTextFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     // InfluxDB string field value — will be the raw text payload received by Iggy.
     fixture
         .write_lines(&[&format!(
@@ -181,7 +181,7 @@ async fn influxdb_source_raw_payload_column(
     harness: &TestHarness,
     fixture: InfluxDbSourceRawFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
 
     // Encode arbitrary bytes as base64 and store them as the _value field.
     let raw_bytes: &[u8] = &[0x01, 0x02, 0x03, 0xFF];
@@ -241,11 +241,12 @@ async fn influxdb_source_raw_multiple_rows(
     harness: &TestHarness,
     fixture: InfluxDbSourceRawFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
 
     let lines: Vec<String> = (0..TEST_MESSAGE_COUNT)
         .map(|i| {
-            let encoded = general_purpose::STANDARD.encode([i as u8, (i + 10) as u8]);
+            let encoded = general_purpose::STANDARD
+                .encode([u8::try_from(i).unwrap(), u8::try_from(i + 10).unwrap()]);
             format!(
                 r#"readings,host=srv v="{encoded}" {ts}"#,
                 ts = base_ts + i as u64 * 1_000
@@ -305,7 +306,7 @@ async fn influxdb_source_scalar_type_integer(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     // InfluxDB integer field literal uses the `i` suffix.
     fixture
         .write_lines(&[&format!("counters,host=srv total=42i {base_ts}")])
@@ -365,7 +366,7 @@ async fn influxdb_source_scalar_type_integer(
     seed = seeds::connector_stream
 )]
 async fn influxdb_source_scalar_type_float(harness: &TestHarness, fixture: InfluxDbSourceFixture) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[&format!("temperatures,host=srv v=98.6 {base_ts}")])
         .await
@@ -419,7 +420,7 @@ async fn influxdb_source_scalar_type_float(harness: &TestHarness, fixture: Influ
     seed = seeds::connector_stream
 )]
 async fn influxdb_source_scalar_type_bool(harness: &TestHarness, fixture: InfluxDbSourceFixture) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[&format!("flags,host=srv active=true {base_ts}")])
         .await
@@ -478,7 +479,7 @@ async fn influxdb_source_scalar_type_bool(harness: &TestHarness, fixture: Influx
 /// exactly once and not mixed with re-delivered first-batch rows.
 ///
 /// Design notes:
-/// - Both batches are written to InfluxDB *before* the test starts polling,
+/// - Both batches are written to `InfluxDB` *before* the test starts polling,
 ///   with the second batch timestamped 60 seconds after the first.  This
 ///   avoids a race between the test writing the second batch and the connector
 ///   updating its in-memory cursor state.
@@ -498,7 +499,7 @@ async fn influxdb_source_cursor_advances_between_batches(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let now_ns: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let now_ns: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
 
     // First batch: 120 seconds in the past — safely within range(start: -1h)
     // and old enough that the cursor set after consuming it will be behind
@@ -581,7 +582,7 @@ async fn influxdb_source_cursor_advances_between_batches(
 
 /// When `include_metadata = false` the JSON wrapper should still contain the
 /// core fields (`measurement`, `timestamp`, `value`, `field`) but omit other
-/// InfluxDB metadata columns from the `row` map.
+/// `InfluxDB` metadata columns from the `row` map.
 /// Covers: the `include_metadata || key == "_value" || …` filter in
 /// `build_payload` (whole-row path).
 #[iggy_harness(
@@ -592,7 +593,7 @@ async fn influxdb_source_no_metadata_core_fields_present(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[&format!("sensors,location=roof humidity=78.5 {base_ts}")])
         .await

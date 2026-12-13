@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-/// Default RESTful URL templates for connector operations
+/// Default `RESTful` URL templates for connector operations
 pub struct DefaultUrls;
 
 impl DefaultUrls {
@@ -37,7 +37,7 @@ impl DefaultUrls {
     pub const DELETE_SOURCE_CONFIG: &'static str = "/sources/{key}/configs";
 }
 
-/// Template operation names used as keys in the url_templates configuration
+/// Template operation names used as keys in the `url_templates` configuration
 pub struct TemplateKeys;
 
 impl TemplateKeys {
@@ -64,73 +64,73 @@ pub struct UrlBuilder {
 }
 
 impl UrlBuilder {
-    /// Creates a new UrlBuilder with optional custom templates
+    /// Creates a new `UrlBuilder` with optional custom templates
     ///
-    /// If templates are not provided, uses RESTful defaults
+    /// If templates are not provided, uses `RESTful` defaults
     pub fn new(base_url: &str, custom_templates: &HashMap<String, String>) -> Self {
         let mut templates = HashMap::new();
 
         // Initialize with defaults
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::CREATE_SINK.to_string(),
             DefaultUrls::CREATE_SINK.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::CREATE_SOURCE.to_string(),
             DefaultUrls::CREATE_SOURCE.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_ACTIVE_CONFIGS.to_string(),
             DefaultUrls::GET_ACTIVE_CONFIGS.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_ACTIVE_VERSIONS.to_string(),
             DefaultUrls::GET_ACTIVE_VERSIONS.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::SET_ACTIVE_SINK.to_string(),
             DefaultUrls::SET_ACTIVE_SINK.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::SET_ACTIVE_SOURCE.to_string(),
             DefaultUrls::SET_ACTIVE_SOURCE.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_SINK_CONFIGS.to_string(),
             DefaultUrls::GET_SINK_CONFIGS.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_SINK_CONFIG.to_string(),
             DefaultUrls::GET_SINK_CONFIG_BY_VERSION.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_ACTIVE_SINK_CONFIG.to_string(),
             DefaultUrls::GET_ACTIVE_SINK_CONFIG.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_SOURCE_CONFIGS.to_string(),
             DefaultUrls::GET_SOURCE_CONFIGS.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_SOURCE_CONFIG.to_string(),
             DefaultUrls::GET_SOURCE_CONFIG_BY_VERSION.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::GET_ACTIVE_SOURCE_CONFIG.to_string(),
             DefaultUrls::GET_ACTIVE_SOURCE_CONFIG.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::DELETE_SINK_CONFIG.to_string(),
             DefaultUrls::DELETE_SINK_CONFIG.to_string(),
         );
-        templates.insert(
+        let _: Option<_> = templates.insert(
             TemplateKeys::DELETE_SOURCE_CONFIG.to_string(),
             DefaultUrls::DELETE_SOURCE_CONFIG.to_string(),
         );
 
         // Override with custom templates if provided
-        for (key, value) in custom_templates.clone().into_iter() {
-            templates.insert(key, value);
+        for (key, value) in custom_templates.clone() {
+            let _: Option<_> = templates.insert(key, value);
         }
 
         Self {
@@ -144,14 +144,13 @@ impl UrlBuilder {
         let template = self
             .templates
             .get(operation)
-            .map(|s| s.as_str())
-            .unwrap_or("");
+            .map_or("", std::string::String::as_str);
 
         let mut url = template.to_string();
 
         // Replace template variables: {key}, {version}, {type}
         for (var_name, var_value) in vars {
-            let placeholder = format!("{{{}}}", var_name);
+            let placeholder = format!("{{{var_name}}}");
             url = url.replace(&placeholder, var_value);
         }
 
@@ -173,7 +172,7 @@ impl UrlBuilder {
 
         let query_string: Vec<String> = query_params
             .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
+            .map(|(k, v)| format!("{k}={v}"))
             .collect();
 
         format!("{}?{}", base, query_string.join("&"))
@@ -181,6 +180,10 @@ impl UrlBuilder {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
 

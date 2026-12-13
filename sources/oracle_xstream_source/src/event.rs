@@ -25,8 +25,8 @@ use crate::stream::{Change, Column, DdlChange, Operation, RowChange, Value};
 const MESSAGE_ID_BYTES: usize = 16;
 pub const OP_DDL: &str = "ddl";
 
-/// A serialized event, kept so that a NACKed batch can be sent again without touching Oracle.
-#[derive(Debug, Clone, PartialEq)]
+/// A serialized event, kept so that a `NACKed` batch can be sent again without touching Oracle.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedMessage {
     pub id: u128,
     pub table: String,
@@ -135,9 +135,9 @@ fn value_to_json(value: Value) -> Json {
         Value::Null | Value::Unsupported => Json::Null,
         Value::Text(text) | Value::Timestamp(text) => Json::String(text),
         Value::Number(text) => number_to_json(text),
-        Value::Float(number) => Number::from_f64(number)
-            .map(Json::Number)
-            .unwrap_or_else(|| Json::String(number.to_string())),
+        Value::Float(number) => {
+            Number::from_f64(number).map_or_else(|| Json::String(number.to_string()), Json::Number)
+        }
         Value::Binary(bytes) => Json::String(STANDARD.encode(bytes)),
     }
 }
@@ -227,12 +227,9 @@ mod tests {
         assert!(insert["before"].is_null());
         assert!(!insert["after"].is_null());
         row.operation = Operation::Delete;
-        let delete: Json = serde_json::from_slice(
-            &build_message(Change::Row(row.clone()))
-                .expect("message")
-                .payload,
-        )
-        .expect("json");
+        let delete: Json =
+            serde_json::from_slice(&build_message(Change::Row(row)).expect("message").payload)
+                .expect("json");
         assert!(delete["after"].is_null());
         assert!(!delete["before"].is_null());
     }

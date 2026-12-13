@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks the runtime control API against running connectors.
+
+#![expect(
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "Test setup fails fast and assertions check the final runtime state"
+)]
+
 mod endpoints;
 
 integration::install_log_capture!();

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes batches to a SQLite table in transactions with a configured message limit.
+
 mod config;
 mod schema;
 mod write;
@@ -38,6 +40,7 @@ use tracing::{debug, error, info};
 
 sink_connector!(SqliteSink);
 
+/// Writes message batches to a persistent SQLite database.
 #[derive(Debug)]
 pub struct SqliteSink {
     id: u32,
@@ -48,9 +51,21 @@ pub struct SqliteSink {
 }
 
 impl SqliteSink {
+    /// Creates a sink that opens the database on [`Sink::open`].
+    ///
+    /// ```
+    /// use iggy_connector_sqlite_sink::{CreationPolicy, SqliteSink, SqliteSinkConfig};
+    ///
+    /// let config: SqliteSinkConfig = serde_json::from_str(
+    ///     r#"{"database_path":"events.db","target_table":"events"}"#,
+    /// )?;
+    /// assert_eq!(config.creation, CreationPolicy::ExistingOnly);
+    /// let sink = SqliteSink::new(1, config);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
     #[must_use]
-    pub fn new(id: u32, config: SqliteSinkConfig) -> Self {
-        SqliteSink {
+    pub const fn new(id: u32, config: SqliteSinkConfig) -> Self {
+        Self {
             id,
             config,
             database: None,
@@ -256,9 +271,11 @@ impl SqliteSink {
     }
 
     fn record_totals(&self, report: &WriteReport) {
-        self.messages_processed
+        let _: u64 = self
+            .messages_processed
             .fetch_add(report.written() as u64, Ordering::Relaxed);
-        self.insertion_errors
+        let _: u64 = self
+            .insertion_errors
             .fetch_add(report.failed() as u64, Ordering::Relaxed);
 
         let table = self.config.target_table.as_str();
@@ -317,7 +334,13 @@ fn sqlite_error(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "Tests repeat setup with fresh connections and inspect the resulting rows"
+)]
 mod tests {
+    use super::config::{BusyTimeout, CreationPolicy, PayloadFormat};
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
@@ -1067,7 +1090,7 @@ mod tests {
             test_messages(&[(1, b"first"), (2, b"rejected"), (3, b"later")]),
         );
 
-        assert!(read_rows(&path).is_empty());
+        assert_eq!(read_rows(&path), Vec::<(String, Vec<u8>)>::new());
         let failures = chunks.next().expect("first chunk");
         assert!(matches!(
             failures.as_slice(),

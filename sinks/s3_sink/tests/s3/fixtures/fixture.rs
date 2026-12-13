@@ -51,8 +51,6 @@ const POLL_INTERVAL_MS: u64 = 500;
 
 pub trait S3SinkOps: Sync {
     fn bucket(&self) -> &Bucket;
-    #[allow(dead_code)]
-    fn endpoint(&self) -> &str;
 
     fn list_objects(
         &self,
@@ -123,8 +121,7 @@ pub trait S3SinkOps: Sync {
 }
 
 pub struct S3SinkFixture {
-    #[allow(dead_code)]
-    floci: FlociContainer,
+    _floci: FlociContainer,
     bucket: Box<Bucket>,
     endpoint: String,
 }
@@ -132,10 +129,6 @@ pub struct S3SinkFixture {
 impl S3SinkOps for S3SinkFixture {
     fn bucket(&self) -> &Bucket {
         &self.bucket
-    }
-
-    fn endpoint(&self) -> &str {
-        &self.endpoint
     }
 }
 
@@ -147,7 +140,7 @@ impl TestFixture for S3SinkFixture {
         let bucket = floci::create_bucket(&endpoint, TEST_BUCKET).await?;
 
         Ok(Self {
-            floci,
+            _floci: floci,
             bucket,
             endpoint,
         })
@@ -200,10 +193,6 @@ impl S3SinkOps for S3SinkRotationFixture {
     fn bucket(&self) -> &Bucket {
         self.inner.bucket()
     }
-
-    fn endpoint(&self) -> &str {
-        self.inner.endpoint()
-    }
 }
 
 #[async_trait]
@@ -232,10 +221,6 @@ impl S3SinkOps for S3SinkGzipFixture {
     fn bucket(&self) -> &Bucket {
         self.inner.bucket()
     }
-
-    fn endpoint(&self) -> &str {
-        self.inner.endpoint()
-    }
 }
 
 #[async_trait]
@@ -260,10 +245,6 @@ pub struct S3SinkZstdFixture {
 impl S3SinkOps for S3SinkZstdFixture {
     fn bucket(&self) -> &Bucket {
         self.inner.bucket()
-    }
-
-    fn endpoint(&self) -> &str {
-        self.inner.endpoint()
     }
 }
 

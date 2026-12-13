@@ -25,20 +25,31 @@ use crate::encoders::avro::{AvroEncoderConfig, AvroStreamEncoder};
 use crate::{DecodedMessage, Error, Payload, Schema, TopicMetadata, convert::apply_field_mappings};
 use crate::{StreamDecoder, StreamEncoder};
 
+/// Format conversion settings for Avro.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvroConvertConfig {
+    /// Expected input schema.
     pub source_format: Schema,
+    /// Requested output schema.
     pub target_format: Schema,
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Inline Avro schema, preferred over the file path.
     pub schema_json: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Options for the conversion.
     pub conversion_options: AvroConversionOptions,
 }
 
+/// Output preferences for Avro.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AvroConversionOptions {
+    /// Preference for indented JSON output.
     pub pretty_json: bool,
+    /// Request schema metadata in the output.
     pub include_metadata: bool,
+    /// Preference for strict conversion checks.
     pub strict_mode: bool,
 }
 
@@ -55,21 +66,25 @@ impl Default for AvroConvertConfig {
     }
 }
 
+/// Converts messages to or from Avro.
 pub struct AvroConvert {
     config: AvroConvertConfig,
 }
 
 impl AvroConvert {
-    pub fn new(config: AvroConvertConfig) -> Self {
+    /// Use the supplied format settings.
+    #[must_use]
+    pub const fn new(config: AvroConvertConfig) -> Self {
         Self { config }
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(AvroConvertConfig::default())
     }
 
     fn apply_field_transformations(
-        &self,
         payload: Payload,
         field_mappings: &HashMap<String, String>,
     ) -> Payload {
@@ -90,7 +105,7 @@ impl Transform for AvroConvert {
         mut message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
         if let Some(field_mappings) = &self.config.field_mappings {
-            message.payload = self.apply_field_transformations(message.payload, field_mappings);
+            message.payload = Self::apply_field_transformations(message.payload, field_mappings);
         }
 
         message.payload = match (&self.config.source_format, &self.config.target_format) {
@@ -174,8 +189,8 @@ mod tests {
             id: Some(123),
             offset: Some(456),
             checksum: Some(789),
-            timestamp: Some(1234567890),
-            origin_timestamp: Some(1234567890),
+            timestamp: Some(1_234_567_890),
+            origin_timestamp: Some(1_234_567_890),
             headers: None,
             payload,
         }
@@ -254,7 +269,7 @@ mod tests {
                 ("age".to_string(), AvroValue::Int(30)),
             ])
         );
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, &[] as &[u8]);
     }
 
     #[test]
@@ -317,7 +332,7 @@ mod tests {
         assert!(result.is_ok());
         if let Ok(Some(transformed_message)) = result {
             if let Payload::Avro(data) = transformed_message.payload {
-                assert!(!data.is_empty());
+                assert_ne!(data, [] as [u8; 0]);
             } else {
                 panic!("Expected Avro payload");
             }
@@ -346,7 +361,7 @@ mod tests {
         assert!(result.is_ok());
         if let Ok(Some(transformed_message)) = result {
             if let Payload::Text(text) = transformed_message.payload {
-                assert!(!text.is_empty());
+                assert_ne!(text, "");
             } else {
                 panic!("Expected Text payload");
             }
@@ -358,7 +373,7 @@ mod tests {
     #[test]
     fn transform_should_apply_field_mappings_during_conversion() {
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("name".to_string(), "full_name".to_string());
+        let _: Option<_> = field_mappings.insert("name".to_string(), "full_name".to_string());
 
         let schema_json = create_test_schema_json();
         let avro_data = encode_test_avro_data(&schema_json);

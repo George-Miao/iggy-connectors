@@ -17,19 +17,15 @@
 
 use super::compute_value;
 use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata,
+    DecodedMessage, Payload,
     transforms::{AddFields, FieldValue},
 };
 use simd_json::OwnedValue;
 
 impl AddFields {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
-            return Ok(Some(message));
+            return message;
         };
 
         for field in &self.fields {
@@ -37,10 +33,10 @@ impl AddFields {
                 FieldValue::Static(v) => v.clone(),
                 FieldValue::Computed(c) => compute_value(c),
             };
-            map.insert(field.key.clone(), new_val);
+            let _: Option<_> = map.insert(field.key.clone(), new_val);
         }
 
-        Ok(Some(message))
+        message
     }
 }
 
@@ -62,7 +58,7 @@ mod tests {
         let transform = AddFields { fields: vec![] };
         let msg = create_test_message(r#"{"existing": "field"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -80,7 +76,7 @@ mod tests {
         };
         let msg = create_test_message(r#"{"existing": "field"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -109,7 +105,7 @@ mod tests {
         };
         let msg = create_test_message(r#"{"existing": "field"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -136,7 +132,7 @@ mod tests {
         };
         let msg = create_test_message(r#"{"existing": "field"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -156,7 +152,7 @@ mod tests {
         };
         let msg = create_test_message(r#"{"existing": "field"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

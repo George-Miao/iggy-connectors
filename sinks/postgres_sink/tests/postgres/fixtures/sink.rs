@@ -130,7 +130,7 @@ impl TestFixture for PostgresSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(
             ENV_SINK_STREAMS_0_CONSUMER_GROUP.to_string(),

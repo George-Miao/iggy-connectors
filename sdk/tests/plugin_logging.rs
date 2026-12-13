@@ -17,6 +17,15 @@
 
 //! The logging of a plugin is process-wide, so it is tested in a binary of its own.
 
+#![expect(
+    unsafe_code,
+    reason = "Tests call the plugin entry points with live buffers and copy callback strings before returning"
+)]
+#![expect(
+    clippy::expect_used,
+    reason = "A poisoned log recorder invalidates the test"
+)]
+
 use async_trait::async_trait;
 use iggy_connector_sdk::sink::SinkContainer;
 use iggy_connector_sdk::source::SourceContainer;
@@ -94,7 +103,7 @@ fn given_an_open_plugin_when_a_dependency_logs_through_the_log_crate_should_forw
     // How OpenDAL's retry layer reports a retry.
     tracing_log::log::warn!(target: "opendal::layers::retry", "will retry Write after 1s");
 
-    let forwarded = FORWARDED.lock().expect("recorder was poisoned");
+    let forwarded = FORWARDED.lock().expect("recorder was poisoned").clone();
     assert!(
         forwarded
             .iter()
@@ -210,8 +219,8 @@ fn given_a_source_whose_open_fails_when_opening_should_forward_the_reason() {
 /// A configuration that `{}` cannot satisfy, like a plugin's with a required field.
 #[derive(Deserialize)]
 struct RequiredConfig {
-    #[allow(dead_code)]
-    connection_string: String,
+    #[serde(rename = "connection_string")]
+    _connection_string: String,
 }
 
 #[test]

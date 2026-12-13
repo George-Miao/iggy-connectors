@@ -238,7 +238,28 @@ zstd = "0.14.5"
 [workspace.metadata.cargo-machete]
 ignored = ["ctor", "dtor", "serial_test"]
 
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+mutex_atomic = "deny"
+panic = "deny"
+rc_buffer = "deny"
+shadow_unrelated = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+
 [workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
 warnings = "deny"
 
 [profile.release]

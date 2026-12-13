@@ -17,7 +17,7 @@
 
 use crate::configs::connectors::ConfigFormat;
 use crate::error::RuntimeError;
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderName, HeaderValue, Method};
 use configs_derive::ConfigEnv;
 use iggy_common::serde_secret::serialize_secret;
 use secrecy::SecretString;
@@ -74,28 +74,15 @@ pub struct HttpCorsConfig {
 }
 
 impl HttpCorsConfig {
-    /// Whether `configure_cors` will turn this into `AllowOrigin::any()`.
-    ///
-    /// Only the first entry decides, because that is what the mapping below
-    /// reads. A `"*"` in any later position never reaches a served request:
-    /// `AllowOrigin::list` panics on a wildcard, so such a config takes the
-    /// process down at startup rather than allowing anything.
-    ///
-    /// Compared untrimmed, because `configure_cors` compares untrimmed: `" *"`
-    /// becomes a list entry no `Origin` matches, so it allows nothing and there
-    /// is nothing to warn about. `core/server/src/http.rs` trims before the same
-    /// comparison; porting that here means trimming in both places at once,
-    /// since trimming only this one would warn about a closed config and
-    /// trimming only the mapping would open one silently.
+    /// Only a literal leading wildcard selects `AllowOrigin::any()`. Trimming
+    /// whitespace here would silently widen an existing policy.
     pub fn allows_any_origin(&self) -> bool {
         self.allowed_origins
             .first()
             .is_some_and(|origin| origin == "*")
     }
 
-    /// Whether the resulting policy admits an origin nobody owns, assuming one
-    /// gets built: a wildcard past the first position panics `configure_cors`,
-    /// so that shape warns and then dies.
+    /// Whether the policy admits an origin nobody owns.
     ///
     /// `*` is one. `null` is the other: a browser sends it from a sandboxed
     /// iframe, a `data:` URL and a `file://` page, so listing it hands the
@@ -146,52 +133,77 @@ pub fn map_connector_config(
     }
 }
 
-pub fn configure_cors(config: &HttpCorsConfig) -> CorsLayer {
+pub fn configure_cors(config: &HttpCorsConfig) -> Result<CorsLayer, RuntimeError> {
+    let allowed_headers = cors_headers(&config.allowed_headers)?;
+    let exposed_headers = cors_headers(&config.exposed_headers)?;
+    if config.allow_credentials
+        && (config.allows_any_origin()
+            || allowed_headers.as_slice() == ["*"]
+            || exposed_headers.as_slice() == ["*"])
+    {
+        return Err(RuntimeError::InvalidConfiguration(
+            "CORS credentials require explicit origins, allowed headers and exposed headers".into(),
+        ));
+    }
+
     let allowed_origins = match &config.allowed_origins {
         origins if origins.is_empty() => AllowOrigin::default(),
         _ if config.allows_any_origin() => AllowOrigin::any(),
-        origins => AllowOrigin::list(origins.iter().map(|s| s.parse().unwrap())),
+        origins if origins.iter().any(|origin| origin == "*") => {
+            return Err(RuntimeError::InvalidConfiguration(
+                "The CORS wildcard must be the first entry in allowed_origins".into(),
+            ));
+        }
+        origins => AllowOrigin::list(
+            origins
+                .iter()
+                .map(|s| s.parse::<HeaderValue>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    RuntimeError::InvalidConfiguration(format!("Invalid CORS origin: {e}"))
+                })?,
+        ),
     };
-
-    let allowed_headers = config
-        .allowed_headers
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().unwrap())
-        .collect::<Vec<_>>();
-
-    let exposed_headers = config
-        .exposed_headers
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().unwrap())
-        .collect::<Vec<_>>();
 
     let allowed_methods = config
         .allowed_methods
         .iter()
         .filter(|s| !s.is_empty())
         .map(|s| match s.to_uppercase().as_str() {
-            "GET" => Method::GET,
-            "POST" => Method::POST,
-            "PUT" => Method::PUT,
-            "DELETE" => Method::DELETE,
-            "HEAD" => Method::HEAD,
-            "OPTIONS" => Method::OPTIONS,
-            "CONNECT" => Method::CONNECT,
-            "PATCH" => Method::PATCH,
-            "TRACE" => Method::TRACE,
-            _ => panic!("Invalid HTTP method: {s}"),
+            "GET" => Ok(Method::GET),
+            "POST" => Ok(Method::POST),
+            "PUT" => Ok(Method::PUT),
+            "DELETE" => Ok(Method::DELETE),
+            "HEAD" => Ok(Method::HEAD),
+            "OPTIONS" => Ok(Method::OPTIONS),
+            "CONNECT" => Ok(Method::CONNECT),
+            "PATCH" => Ok(Method::PATCH),
+            "TRACE" => Ok(Method::TRACE),
+            _ => Err(RuntimeError::InvalidConfiguration(format!(
+                "Invalid HTTP method: {s}"
+            ))),
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
 
-    CorsLayer::new()
+    Ok(CorsLayer::new()
         .allow_methods(allowed_methods)
         .allow_origin(allowed_origins)
         .allow_headers(allowed_headers)
         .expose_headers(exposed_headers)
         .allow_credentials(config.allow_credentials)
-        .allow_private_network(config.allow_private_network)
+        .allow_private_network(config.allow_private_network))
+}
+
+fn cors_headers(names: &[String]) -> Result<Vec<HeaderName>, RuntimeError> {
+    names
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            name.parse().map_err(|error| {
+                RuntimeError::InvalidConfiguration(format!("Invalid CORS header: {error}"))
+            })
+        })
+        .collect()
 }
 
 impl Default for HttpMetricsConfig {
@@ -274,6 +286,45 @@ mod tests {
     }
 
     #[test]
+    fn given_invalid_cors_settings_when_built_should_return_configuration_errors() {
+        for config in [
+            cors(&["bad\norigin"]),
+            cors(&["https://console.example", "*"]),
+            HttpCorsConfig {
+                allow_credentials: true,
+                ..cors(&["*"])
+            },
+            HttpCorsConfig {
+                allowed_headers: vec!["*".into()],
+                allow_credentials: true,
+                ..HttpCorsConfig::default()
+            },
+            HttpCorsConfig {
+                exposed_headers: vec!["*".into()],
+                allow_credentials: true,
+                ..HttpCorsConfig::default()
+            },
+            HttpCorsConfig {
+                allowed_headers: vec!["bad header".into()],
+                ..HttpCorsConfig::default()
+            },
+            HttpCorsConfig {
+                exposed_headers: vec!["bad header".into()],
+                ..HttpCorsConfig::default()
+            },
+            HttpCorsConfig {
+                allowed_methods: vec!["UNKNOWN".into()],
+                ..HttpCorsConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                configure_cors(&config),
+                Err(RuntimeError::InvalidConfiguration(_))
+            ));
+        }
+    }
+
+    #[test]
     fn given_a_leading_wildcard_when_classified_should_allow_any_origin() {
         assert!(cors(&["*"]).allows_any_origin());
         assert!(cors(&["*"]).allows_unowned_origin());
@@ -290,30 +341,26 @@ mod tests {
         assert!(!cors(&["https://console.example"]).allows_unowned_origin());
         assert!(
             !cors(&["https://console.example", "*"]).allows_any_origin(),
-            "only the first entry reaches `AllowOrigin::any`; a later `*` makes \
-             `AllowOrigin::list` panic, so that config never serves a request"
+            "only the first entry selects `AllowOrigin::any`"
         );
     }
 
     #[test]
     fn given_the_classified_origin_shapes_when_built_should_produce_a_layer() {
-        // The predicates above describe what `configure_cors` does with each
-        // shape, so a shape that cannot build would make the warning the last
-        // line an operator sees before the process dies.
-        for origins in [
-            &["*"][..],
-            &[][..],
-            &["https://console.example"][..],
-            &["null"][..],
+        for config in [
+            cors(&["*"]),
+            cors(&[]),
+            cors(&["https://console.example"]),
+            cors(&["null"]),
+            HttpCorsConfig {
+                allow_credentials: true,
+                allowed_headers: vec!["content-type".into()],
+                exposed_headers: vec!["x-request-id".into()],
+                ..cors(&["https://console.example"])
+            },
         ] {
-            let _layer = configure_cors(&cors(origins));
+            let _layer = configure_cors(&config).expect("valid CORS settings");
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "Wildcard origin")]
-    fn given_a_trailing_wildcard_when_built_should_panic_rather_than_allow_nothing() {
-        let _layer = configure_cors(&cors(&["https://console.example", "*"]));
     }
 
     #[test]

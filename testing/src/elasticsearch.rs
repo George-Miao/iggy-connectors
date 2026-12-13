@@ -65,64 +65,88 @@ const RECOVERY_LOCK_POLL_MS: u64 = 50;
 const STALE_INDEX_MAX_AGE_MS: u128 = 30 * 60 * 1000;
 const STALE_INDEX_PATTERNS: &str = "iggy_messages_*,test_documents_*";
 
+/// Iggy stream shared by the fixture and its connector.
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
+/// Topic where the fixture exchanges messages with the connector.
 pub const DEFAULT_TEST_TOPIC: &str = "test_topic";
 
+/// Runtime override for the source HTTP endpoint.
 pub const ENV_SOURCE_URL: &str = "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PLUGIN_CONFIG_URL";
+/// Runtime override for the source index under test.
 pub const ENV_SOURCE_INDEX: &str = "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PLUGIN_CONFIG_INDEX";
+/// Runtime override for the source delay between queries.
 pub const ENV_SOURCE_POLLING_INTERVAL: &str =
     "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PLUGIN_CONFIG_POLLING_INTERVAL";
+/// Runtime override for the source maximum batch size.
 pub const ENV_SOURCE_BATCH_SIZE: &str =
     "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PLUGIN_CONFIG_BATCH_SIZE";
+/// Runtime override for the source timestamp used for incremental reads.
 pub const ENV_SOURCE_TIMESTAMP_FIELD: &str =
     "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PLUGIN_CONFIG_TIMESTAMP_FIELD";
+/// Runtime override for the source first Iggy stream name.
 pub const ENV_SOURCE_STREAMS_0_STREAM: &str =
     "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_STREAMS_0_STREAM";
+/// Runtime override for the source output topic on the first stream.
 pub const ENV_SOURCE_STREAMS_0_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_STREAMS_0_TOPIC";
+/// Runtime override for the source message schema for the first stream.
 pub const ENV_SOURCE_STREAMS_0_SCHEMA: &str =
     "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_STREAMS_0_SCHEMA";
+/// Runtime override for the source shared library path.
 pub const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_ELASTICSEARCH_PATH";
 
+/// Runtime override for the sink HTTP endpoint.
 pub const ENV_SINK_URL: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_PLUGIN_CONFIG_URL";
+/// Runtime override for the sink index under test.
 pub const ENV_SINK_INDEX: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_PLUGIN_CONFIG_INDEX";
+/// Runtime override for the sink first Iggy stream name.
 pub const ENV_SINK_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_STREAMS_0_STREAM";
+/// Runtime override for the sink input topics on the first stream.
 pub const ENV_SINK_STREAMS_0_TOPICS: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_STREAMS_0_TOPICS";
+/// Runtime override for the sink message schema for the first stream.
 pub const ENV_SINK_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_STREAMS_0_SCHEMA";
+/// Runtime override for the sink consumer group for the first stream.
 pub const ENV_SINK_STREAMS_0_CONSUMER_GROUP: &str =
     "IGGY_CONNECTORS_SINK_ELASTICSEARCH_STREAMS_0_CONSUMER_GROUP";
+/// Runtime override for the sink shared library path.
 pub const ENV_SINK_PATH: &str = "IGGY_CONNECTORS_SINK_ELASTICSEARCH_PATH";
 
-#[allow(dead_code)]
+/// Subset of the search response used to verify indexed records.
 #[derive(Debug, Deserialize)]
 pub struct ElasticsearchSearchResponse {
+    /// Matching documents and the total reported by the index.
     pub hits: ElasticsearchHits,
 }
 
-#[allow(dead_code)]
+/// Search page with a count across all pages.
 #[derive(Debug, Deserialize)]
 pub struct ElasticsearchHits {
+    /// Number of matching documents before pagination.
     pub total: ElasticsearchTotal,
+    /// Documents returned on this page.
     pub hits: Vec<ElasticsearchHit>,
 }
 
-#[allow(dead_code)]
+/// Match count from the search response.
 #[derive(Debug, Deserialize)]
 pub struct ElasticsearchTotal {
+    /// Number of documents matched by the query.
     pub value: usize,
 }
 
-#[allow(dead_code)]
+/// A document returned by a search.
 #[derive(Debug, Deserialize)]
 pub struct ElasticsearchHit {
+    /// Original JSON document stored in the index.
     #[serde(rename = "_source")]
     pub source: serde_json::Value,
 }
 
+/// Keeps the Elasticsearch service available to the fixture.
 pub struct ElasticsearchContainer {
     // Held so testcontainers' Drop runs on test exit; ReuseDirective::Always
     // makes that Drop leave the container running for the next test to attach.
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
+    /// HTTP endpoint reachable from the host.
     pub base_url: String,
 }
 
@@ -188,6 +212,10 @@ async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBi
 }
 
 impl ElasticsearchContainer {
+    /// Bring up Elasticsearch for connector tests.
+    ///
+    /// # Errors
+    /// Returns an error if the container cannot start or become ready.
     pub async fn start() -> Result<Self, TestBinaryError> {
         match Self::try_start().await {
             Ok(started) => Ok(started),
@@ -256,7 +284,7 @@ impl ElasticsearchContainer {
         info!("Elasticsearch container available at {base_url}");
 
         let started = Self {
-            container,
+            _container: container,
             base_url,
         };
         // ReuseDirective::Always can attach to a days-old container without
@@ -399,8 +427,7 @@ impl ElasticsearchContainer {
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or(0);
+            .map_or(0, |duration| duration.as_millis());
 
         let stale: Vec<String> = entries
             .into_iter()
@@ -512,7 +539,7 @@ async fn container_is_removable_wedged() -> bool {
 
 async fn docker_command_stdout(args: &[&str], timeout_secs: u64) -> Option<String> {
     let mut command = tokio::process::Command::new("docker");
-    command
+    let _: &mut _ = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -541,7 +568,7 @@ async fn docker_command_stdout(args: &[&str], timeout_secs: u64) -> Option<Strin
 /// [`container_is_removable_wedged`].
 async fn force_remove_container() {
     let mut command = tokio::process::Command::new("docker");
-    command
+    let _: &mut _ = command
         .args(["rm", "-f", ELASTICSEARCH_CONTAINER_NAME])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -574,6 +601,11 @@ async fn force_remove_container() {
     }
 }
 
+/// Build the HTTP client used by fixture requests.
+///
+/// # Panics
+/// Panics if the HTTP transport cannot initialize.
+#[must_use]
 pub fn create_http_client() -> HttpClient {
     let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
     let client = reqwest::Client::builder()
@@ -585,10 +617,19 @@ pub fn create_http_client() -> HttpClient {
         .build()
 }
 
+#[derive(Deserialize)]
+struct CountResponse {
+    count: usize,
+}
+
+/// Shared setup and verification queries for Elasticsearch fixtures.
 pub trait ElasticsearchOps: Sync {
+    /// Access the service backing this fixture.
     fn container(&self) -> &ElasticsearchContainer;
+    /// Borrow the client used for setup and verification requests.
     fn http_client(&self) -> &HttpClient;
 
+    /// Prepare an index for fixture documents.
     fn create_index(
         &self,
         index_name: &str,
@@ -632,6 +673,7 @@ pub trait ElasticsearchOps: Sync {
         }
     }
 
+    /// Write one document to the specified index.
     fn index_document(
         &self,
         index_name: &str,
@@ -671,6 +713,7 @@ pub trait ElasticsearchOps: Sync {
         }
     }
 
+    /// Make prior writes visible to search requests.
     fn refresh_index(
         &self,
         index_name: &str,
@@ -697,7 +740,7 @@ pub trait ElasticsearchOps: Sync {
         }
     }
 
-    #[allow(dead_code)]
+    /// Fetch up to 1000 documents using a match-all query.
     fn search_all(
         &self,
         index_name: &str,
@@ -747,6 +790,7 @@ pub trait ElasticsearchOps: Sync {
         }
     }
 
+    /// Count documents visible in the specified index.
     fn count_documents(
         &self,
         index_name: &str,
@@ -766,11 +810,6 @@ pub trait ElasticsearchOps: Sync {
                 return Err(TestBinaryError::InvalidState {
                     message: format!("Failed to count documents: status={status}, body={body}"),
                 });
-            }
-
-            #[derive(Deserialize)]
-            struct CountResponse {
-                count: usize,
             }
 
             let count_response = response.json::<CountResponse>().await.map_err(|e| {

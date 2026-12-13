@@ -28,15 +28,24 @@ use std::fs;
 use std::path::PathBuf;
 use tracing::{error, info};
 
+/// Decoding options for protobuf.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtoConfig {
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Fully qualified protobuf message name.
     pub message_type: Option<String>,
+    /// Use `google.protobuf.Any` when no message descriptor is available.
     pub use_any_wrapper: bool,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Reserved URL for a remote schema registry.
     pub schema_registry_url: Option<String>,
+    /// Precompiled protobuf file descriptors.
     pub descriptor_set: Option<Vec<u8>>,
+    /// Directories to search for schema imports.
     pub include_paths: Vec<PathBuf>,
+    /// Requested policy for fields absent from the schema.
     pub preserve_unknown_fields: bool,
 }
 
@@ -55,6 +64,7 @@ impl Default for ProtoConfig {
     }
 }
 
+/// Reads messages encoded as protobuf.
 pub struct ProtoStreamDecoder {
     config: ProtoConfig,
     message_descriptor: Option<prost_types::DescriptorProto>,
@@ -62,6 +72,7 @@ pub struct ProtoStreamDecoder {
 }
 
 impl ProtoStreamDecoder {
+    /// Load the configured schema and log any loading failure.
     pub fn new(config: ProtoConfig) -> Self {
         let mut decoder = Self {
             config,
@@ -78,10 +89,16 @@ impl ProtoStreamDecoder {
         decoder
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(ProtoConfig::default())
     }
 
+    /// Replace the codec settings.
+    ///
+    /// # Errors
+    /// Returns an error if the new configuration or schema is invalid.
     pub fn update_config(&mut self, config: ProtoConfig, reload_schema: bool) -> Result<(), Error> {
         let old_config = std::mem::replace(&mut self.config, config);
         if reload_schema && let Err(error) = self.load_schema() {
@@ -91,6 +108,10 @@ impl ProtoStreamDecoder {
         Ok(())
     }
 
+    /// Load the configured protobuf descriptors and resolve the message type.
+    ///
+    /// # Errors
+    /// Returns an error if the schema cannot be compiled or the descriptors are invalid.
     pub fn load_schema(&mut self) -> Result<(), Error> {
         let schema_path = self.config.schema_path.clone();
         let descriptor_set = self.config.descriptor_set.clone();
@@ -142,7 +163,7 @@ impl ProtoStreamDecoder {
 
                 if let Some(message_type) = &self.config.message_type {
                     self.message_descriptor =
-                        self.find_message_descriptor_by_name(&file_descriptor_set, message_type)?;
+                        Self::find_message_descriptor_by_name(&file_descriptor_set, message_type);
                     info!("Found message descriptor for type: {}", message_type);
                 }
 
@@ -156,10 +177,9 @@ impl ProtoStreamDecoder {
     }
 
     fn find_message_descriptor_by_name(
-        &self,
         file_descriptor_set: &prost_types::FileDescriptorSet,
         message_type: &str,
-    ) -> Result<Option<prost_types::DescriptorProto>, Error> {
+    ) -> Option<prost_types::DescriptorProto> {
         for file_desc in &file_descriptor_set.file {
             let package = file_desc.package.as_deref().unwrap_or("");
 
@@ -172,23 +192,21 @@ impl ProtoStreamDecoder {
 
                 if full_name == message_type {
                     info!("Found message descriptor: {}", full_name);
-                    return Ok(Some(message_desc.clone()));
+                    return Some(message_desc.clone());
                 }
 
-                if let Some(nested) = self.find_nested_message(message_desc, message_type, package)
+                if let Some(nested) = Self::find_nested_message(message_desc, message_type, package)
                 {
-                    return Ok(Some(nested));
+                    return Some(nested);
                 }
             }
         }
 
         error!("Message type '{}' not found in schema", message_type);
-        Ok(None)
+        None
     }
 
-    #[allow(clippy::only_used_in_recursion)]
     fn find_nested_message(
-        &self,
         parent_message: &prost_types::DescriptorProto,
         target_type: &str,
         package: &str,
@@ -210,7 +228,7 @@ impl ProtoStreamDecoder {
             }
 
             if let Some(deeper) =
-                self.find_nested_message(nested_message, target_type, &parent_prefix)
+                Self::find_nested_message(nested_message, target_type, &parent_prefix)
             {
                 return Some(deeper);
             }
@@ -225,7 +243,7 @@ impl ProtoStreamDecoder {
 
         if let Some(message_type) = &self.config.message_type {
             self.message_descriptor =
-                self.find_message_descriptor_by_name(&file_descriptor_set, message_type)?;
+                Self::find_message_descriptor_by_name(&file_descriptor_set, message_type);
             if self.message_descriptor.is_some() {
                 info!("Found message descriptor for type: {}", message_type);
             }
@@ -256,13 +274,13 @@ impl ProtoStreamDecoder {
                         "Schema-based decoding failed: {}, falling back to Any wrapper",
                         e
                     );
-                    self.decode_as_any(payload)
+                    Self::decode_as_any(&payload)
                 }
             }
         } else if self.config.use_any_wrapper {
-            self.decode_as_any(payload)
+            Self::decode_as_any(&payload)
         } else {
-            self.decode_as_raw(payload)
+            Ok(Payload::Raw(payload))
         }
     }
 
@@ -276,20 +294,21 @@ impl ProtoStreamDecoder {
         let mut cursor = 0;
 
         while cursor < payload.len() {
-            let (tag, wire_type, new_cursor) = self.parse_varint(payload, cursor)?;
-            cursor = new_cursor;
+            let (tag, after_tag) = Self::parse_simple_varint(payload, cursor)?;
+            let wire_type = (tag & 0x7) as u8;
+            cursor = after_tag;
 
             let field_number = tag >> 3;
 
             if let Some(field_desc) = message_descriptor
                 .field
                 .iter()
-                .find(|f| f.number() as u64 == field_number)
+                .find(|f| i64::from(f.number()).cast_unsigned() == field_number)
             {
                 let default_field_name = format!("field_{field_number}");
                 let field_name = field_desc.name.as_deref().unwrap_or(&default_field_name);
 
-                let (value, new_cursor) = self.decode_field_value(
+                let (value, new_cursor) = Self::decode_field_value(
                     payload,
                     cursor,
                     wire_type,
@@ -301,18 +320,18 @@ impl ProtoStreamDecoder {
                 json_fields.push((field_name.to_string(), value));
             } else if self.config.preserve_unknown_fields {
                 let field_name = format!("unknown_field_{field_number}");
-                let (value, new_cursor) = self.decode_unknown_field(payload, cursor, wire_type)?;
+                let (value, new_cursor) = Self::decode_unknown_field(payload, cursor, wire_type)?;
                 cursor = new_cursor;
                 json_fields.push((field_name, value));
             } else {
-                cursor = self.skip_field_value(payload, cursor, wire_type)?;
+                cursor = Self::skip_field_value(payload, cursor, wire_type)?;
             }
         }
 
         let mut json_obj = simd_json::json!({});
         if let simd_json::OwnedValue::Object(ref mut map) = json_obj {
             for (key, value) in json_fields {
-                map.insert(key, value);
+                let _: Option<_> = map.insert(key, value);
             }
             Ok(Payload::Json(json_obj))
         } else {
@@ -320,7 +339,7 @@ impl ProtoStreamDecoder {
         }
     }
 
-    fn parse_varint(&self, data: &[u8], mut cursor: usize) -> Result<(u64, u8, usize), Error> {
+    fn parse_simple_varint(data: &[u8], mut cursor: usize) -> Result<(u64, usize), Error> {
         let mut result = 0u64;
         let mut shift = 0;
 
@@ -328,31 +347,7 @@ impl ProtoStreamDecoder {
             let byte = data[cursor];
             cursor += 1;
 
-            result |= ((byte & 0x7F) as u64) << shift;
-
-            if byte & 0x80 == 0 {
-                let wire_type = (result & 0x7) as u8;
-                return Ok((result, wire_type, cursor));
-            }
-
-            shift += 7;
-            if shift >= 64 {
-                return Err(Error::InvalidProtobufPayload);
-            }
-        }
-
-        Err(Error::InvalidProtobufPayload)
-    }
-
-    fn parse_simple_varint(&self, data: &[u8], mut cursor: usize) -> Result<(u64, usize), Error> {
-        let mut result = 0u64;
-        let mut shift = 0;
-
-        while cursor < data.len() {
-            let byte = data[cursor];
-            cursor += 1;
-
-            result |= ((byte & 0x7F) as u64) << shift;
+            result |= u64::from(byte & 0x7F) << shift;
 
             if byte & 0x80 == 0 {
                 return Ok((result, cursor));
@@ -383,8 +378,11 @@ impl ProtoStreamDecoder {
         Ok((u64::from_le_bytes(bytes), end_cursor))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Protobuf int32 fields use the low 32 bits of a varint and wire type 5 reads four bytes"
+    )]
     fn decode_field_value(
-        &self,
         data: &[u8],
         cursor: usize,
         wire_type: u8,
@@ -393,23 +391,34 @@ impl ProtoStreamDecoder {
     ) -> Result<(simd_json::OwnedValue, usize), Error> {
         match wire_type {
             0 => {
-                let (value, new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (value, new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 let json_value = match field_desc.r#type() {
                     Type::Bool => {
                         simd_json::OwnedValue::Static(simd_json::StaticNode::Bool(value != 0))
                     }
                     Type::Int32 | Type::Sfixed32 => simd_json::OwnedValue::from(value as i32),
-                    Type::Int64 | Type::Sfixed64 => simd_json::OwnedValue::from(value as i64),
+                    Type::Int64 | Type::Sfixed64 => {
+                        simd_json::OwnedValue::from(value.cast_signed())
+                    }
                     Type::Sint32 => {
                         let value = value as u32;
-                        simd_json::OwnedValue::from(((value >> 1) as i32) ^ -((value & 1) as i32))
+                        simd_json::OwnedValue::from(
+                            ((value >> 1).cast_signed()) ^ -((value & 1).cast_signed()),
+                        )
                     }
-                    Type::Sint64 => {
-                        simd_json::OwnedValue::from(((value >> 1) as i64) ^ -((value & 1) as i64))
-                    }
+                    Type::Sint64 => simd_json::OwnedValue::from(
+                        ((value >> 1).cast_signed()) ^ -((value & 1).cast_signed()),
+                    ),
                     Type::Uint32 | Type::Fixed32 => simd_json::OwnedValue::from(value as u32),
-                    Type::Uint64 | Type::Fixed64 => simd_json::OwnedValue::from(value),
-                    _ => simd_json::OwnedValue::from(value),
+                    Type::Uint64
+                    | Type::Fixed64
+                    | Type::Double
+                    | Type::Float
+                    | Type::String
+                    | Type::Group
+                    | Type::Message
+                    | Type::Bytes
+                    | Type::Enum => simd_json::OwnedValue::from(value),
                 };
                 Ok((json_value, new_cursor))
             }
@@ -418,16 +427,18 @@ impl ProtoStreamDecoder {
                 let json_value = match (wire_type, field_desc.r#type()) {
                     (1, Type::Double) => simd_json::OwnedValue::from(f64::from_bits(value)),
                     (1, Type::Fixed64) => simd_json::OwnedValue::from(value),
-                    (1, Type::Sfixed64) => simd_json::OwnedValue::from(value as i64),
+                    (1, Type::Sfixed64) => simd_json::OwnedValue::from(value.cast_signed()),
                     (5, Type::Float) => simd_json::OwnedValue::from(f32::from_bits(value as u32)),
                     (5, Type::Fixed32) => simd_json::OwnedValue::from(value as u32),
-                    (5, Type::Sfixed32) => simd_json::OwnedValue::from(value as u32 as i32),
+                    (5, Type::Sfixed32) => {
+                        simd_json::OwnedValue::from((value as u32).cast_signed())
+                    }
                     _ => simd_json::OwnedValue::String("unsupported_wire_type".into()),
                 };
                 Ok((json_value, new_cursor))
             }
             2 => {
-                let (length, mut new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (length, mut new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 let end_cursor = Self::length_delimited_end(new_cursor, length, data.len())?;
 
                 let field_data = &data[new_cursor..end_cursor];
@@ -439,7 +450,22 @@ impl ProtoStreamDecoder {
                             .map_err(|_| Error::InvalidProtobufPayload)?;
                         simd_json::OwnedValue::String(text)
                     }
-                    Type::Bytes => {
+                    Type::Bytes
+                    | Type::Double
+                    | Type::Float
+                    | Type::Int64
+                    | Type::Uint64
+                    | Type::Int32
+                    | Type::Fixed64
+                    | Type::Fixed32
+                    | Type::Bool
+                    | Type::Group
+                    | Type::Uint32
+                    | Type::Enum
+                    | Type::Sfixed32
+                    | Type::Sfixed64
+                    | Type::Sint32
+                    | Type::Sint64 => {
                         let encoded = base64::engine::general_purpose::STANDARD.encode(field_data);
                         simd_json::OwnedValue::String(encoded)
                     }
@@ -449,10 +475,6 @@ impl ProtoStreamDecoder {
                             "type": "nested_message",
                             "data": encoded
                         })
-                    }
-                    _ => {
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(field_data);
-                        simd_json::OwnedValue::String(encoded)
                     }
                 };
                 Ok((json_value, new_cursor))
@@ -465,14 +487,13 @@ impl ProtoStreamDecoder {
     }
 
     fn decode_unknown_field(
-        &self,
         data: &[u8],
         cursor: usize,
         wire_type: u8,
     ) -> Result<(simd_json::OwnedValue, usize), Error> {
         match wire_type {
             0 => {
-                let (value, new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (value, new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 Ok((simd_json::OwnedValue::from(value), new_cursor))
             }
             1 | 5 => {
@@ -480,7 +501,7 @@ impl ProtoStreamDecoder {
                 Ok((simd_json::OwnedValue::String("unknown".into()), new_cursor))
             }
             2 => {
-                let (length, mut new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (length, mut new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 let end_cursor = Self::length_delimited_end(new_cursor, length, data.len())?;
 
                 let field_data = &data[new_cursor..end_cursor];
@@ -493,10 +514,10 @@ impl ProtoStreamDecoder {
         }
     }
 
-    fn skip_field_value(&self, data: &[u8], cursor: usize, wire_type: u8) -> Result<usize, Error> {
+    fn skip_field_value(data: &[u8], cursor: usize, wire_type: u8) -> Result<usize, Error> {
         match wire_type {
             0 => {
-                let (_, new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (_, new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 Ok(new_cursor)
             }
             1 | 5 => {
@@ -504,7 +525,7 @@ impl ProtoStreamDecoder {
                 Ok(new_cursor)
             }
             2 => {
-                let (length, new_cursor) = self.parse_simple_varint(data, cursor)?;
+                let (length, new_cursor) = Self::parse_simple_varint(data, cursor)?;
                 let end_cursor = Self::length_delimited_end(new_cursor, length, data.len())?;
 
                 Ok(end_cursor)
@@ -529,8 +550,8 @@ impl ProtoStreamDecoder {
         }
     }
 
-    fn decode_as_any(&self, payload: Vec<u8>) -> Result<Payload, Error> {
-        match Any::decode(payload.as_slice()) {
+    fn decode_as_any(payload: &[u8]) -> Result<Payload, Error> {
+        match Any::decode(payload) {
             Ok(any) => {
                 let json_value = simd_json::json!({
                     "type_url": any.type_url,
@@ -543,10 +564,6 @@ impl ProtoStreamDecoder {
                 Err(Error::CannotDecode(Schema::Proto))
             }
         }
-    }
-
-    fn decode_as_raw(&self, payload: Vec<u8>) -> Result<Payload, Error> {
-        Ok(Payload::Raw(payload))
     }
 }
 
@@ -633,7 +650,7 @@ mod tests {
     fn decode_should_apply_field_mappings_when_configured() {
         // use_any_wrapper alone always emits literal type_url/value keys, making a mapping unobservable, so decode via a real schema instead.
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("id".to_string(), "user_id".to_string());
+        let _: Option<_> = field_mappings.insert("id".to_string(), "user_id".to_string());
 
         let config = ProtoConfig {
             schema_path: Some(PathBuf::from("examples/user.proto")),
@@ -747,13 +764,13 @@ mod tests {
         decoder
             .update_config(new_config, true)
             .expect("reload user schema");
-        let Payload::Json(decoded) = decoder
+        let Payload::Json(document) = decoder
             .decode(42i32.encode_to_vec())
             .expect("decode user id")
         else {
             panic!("expected reloaded schema");
         };
-        assert_eq!(decoded, simd_json::json!({"id": 42}));
+        assert_eq!(document, simd_json::json!({"id": 42}));
     }
 
     #[test]
@@ -800,10 +817,10 @@ mod tests {
                 simd_json::to_string_pretty(&json_value).unwrap()
             );
 
-            match &json_value {
-                simd_json::OwnedValue::Object(_) => {}
-                _ => panic!("Should decode to JSON object, got: {json_value:?}"),
-            }
+            assert!(
+                matches!(&json_value, simd_json::OwnedValue::Object(_)),
+                "Should decode to JSON object, got: {json_value:?}"
+            );
         }
     }
 

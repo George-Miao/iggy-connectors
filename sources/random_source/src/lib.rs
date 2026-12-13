@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Produces random JSON records in batches and checkpoints the acknowledged count.
+
 use async_trait::async_trait;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
@@ -25,7 +27,7 @@ use rand::{
     distr::{Alphanumeric, Uniform},
 };
 use serde::{Deserialize, Serialize};
-use std::{str::FromStr, time::Duration};
+use std::time::Duration;
 use tokio::{sync::Mutex, time::sleep};
 use tracing::{error, info};
 use uuid::Uuid;
@@ -34,6 +36,9 @@ source_connector!(RandomSource);
 
 const CONNECTOR_NAME: &str = "Random source";
 
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Resumes generation from the last acknowledged batch after a restart.
 #[derive(Debug)]
 pub struct RandomSource {
     id: u32,
@@ -45,6 +50,7 @@ pub struct RandomSource {
     pending_state: Mutex<Option<State>>,
 }
 
+/// Controls the polling interval, batch size range, payload size and message limit.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RandomSourceConfig {
     interval: Option<String>,
@@ -59,10 +65,13 @@ struct State {
 }
 
 impl RandomSource {
+    /// Restores the produced count, starting at zero if the saved state is absent or invalid.
+    #[must_use]
     pub fn new(id: u32, config: RandomSourceConfig, state: Option<ConnectorState>) -> Self {
-        let interval = config.interval.unwrap_or("1s".to_string());
-        let interval = humantime::Duration::from_str(&interval)
-            .unwrap_or(humantime::Duration::from_str("1s").expect("Failed to parse interval"));
+        let interval = config
+            .interval
+            .and_then(|value| humantime::parse_duration(&value).ok())
+            .unwrap_or(DEFAULT_INTERVAL);
 
         let restored_state = state
             .and_then(|s| s.deserialize::<State>(CONNECTOR_NAME, id))
@@ -74,10 +83,10 @@ impl RandomSource {
                 );
             });
 
-        RandomSource {
+        Self {
             id,
             max_count: config.max_count,
-            interval: *interval,
+            interval,
             messages_range: config.messages_range.unwrap_or((10, 50)),
             payload_size: config.payload_size.unwrap_or(100),
             state: Mutex::new(restored_state.unwrap_or(State {
@@ -209,6 +218,7 @@ impl Source for RandomSource {
             "{CONNECTOR_NAME} connector with ID: {} closed. Total messages produced: {}",
             self.id, state.messages_produced
         );
+        drop(state);
         Ok(())
     }
 }

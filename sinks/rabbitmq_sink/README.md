@@ -14,7 +14,7 @@ The RabbitMQ sink connector publishes messages from Iggy streams to RabbitMQ exc
 | `delivery_mode` | string | `persistent` | AMQP delivery mode: `persistent` (2) or `non_persistent` (1). Persistent messages survive broker restarts when the exchange and queue are durable; it forces an fsync on publish, so non-durable topologies may prefer `non_persistent`. |
 | `include_metadata` | bool | `true` | Add `iggy_stream`, `iggy_topic`, `iggy_partition_id`, `iggy_offset` message headers. User headers are forwarded regardless of this flag, but a user header with one of these names is replaced by the metadata value. |
 | `verbose_logging` | bool | `false` | Log each published batch at `info` level instead of `debug`. |
-| `max_retries` | u32 | `3` | Maximum transient publish retries before failing the batch. |
+| `max_retries` | u32 | `3` | Total publish attempts per batch. Both `0` and `1` allow one attempt. Reconnection does not count as an attempt. |
 | `retry_delay_secs` | u64 | `1` | Base retry delay in seconds. |
 | `max_retry_delay_secs` | u64 | `5` | Upper bound for exponential backoff. |
 | `timeout_secs` | u64 | `30` | Timeout for connection, publish, and publisher-confirmation operations. |
@@ -34,7 +34,7 @@ timeouts) are retried within a single `consume()` call up to `max_retries`, resu
 message. Publishes are pipelined (all messages sent, then confirmed in order), so a failure mid-batch can already
 have delivered the in-flight tail; resuming re-publishes those, so delivery is **at-least-once within a batch**.
 Because lapin does not attribute a `Basic.Return` to a specific in-flight publish, any returned message fails the
-whole batch and the connection is re-established before the next poll, so a channel with unresolved confirms is
+whole batch and the sink reconnects before the next batch's first publish, so a channel with unresolved confirms is
 never reused. The connectors runtime commits the consumer offset at poll time and discards `consume()`'s return
 value, so there is no cross-poll redrive or DLQ: a failure that outlives the retry budget, or a crash mid-batch, is
 **at-most-once** across polls.

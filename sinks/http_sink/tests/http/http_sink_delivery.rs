@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! At-least-once delivery of the HTTP sink against a WireMock receiver: a rejected message is
+//! At-least-once delivery of the HTTP sink against a `WireMock` receiver: a rejected message is
 //! delivered once the receiver accepts it again, before any later message.
 
 use crate::fixtures::{
@@ -157,7 +157,7 @@ async fn send(client: &IggyClient, text: &str) {
 /// `condition`, and returns them.
 async fn wait_for_messages(
     receiver: &HttpSinkWireMockContainer,
-    condition: impl Fn(&[String]) -> bool,
+    condition: impl Fn(&[String]) -> bool + Send + Sync,
 ) -> Vec<String> {
     timeout(DELIVERY_TIMEOUT, async {
         loop {
@@ -201,7 +201,7 @@ async fn sink_info(harness: &TestHarness) -> SinkInfoResponse {
 
 async fn wait_for_sink(
     harness: &TestHarness,
-    condition: impl Fn(&SinkInfoResponse) -> bool,
+    condition: impl Fn(&SinkInfoResponse) -> bool + Send + Sync,
 ) -> SinkInfoResponse {
     timeout(DELIVERY_TIMEOUT, async {
         loop {

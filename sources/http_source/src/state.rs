@@ -129,7 +129,7 @@ impl EndpointRegistry {
                     "Started {CONNECTOR_NAME} connector ID: {connector_id} with no persisted registry, static endpoints: {static_count}"
                 );
             }
-            return Ok(EndpointRegistry { endpoints });
+            return Ok(Self { endpoints });
         };
 
         // The SDK logs this when `open` returns it. It is not logged here as
@@ -179,7 +179,7 @@ impl EndpointRegistry {
                 && !endpoint.is_expired(now_seconds)
                 && let Err(reason) = admit_endpoint(
                     endpoint.auth_type,
-                    &endpoint.auth_secret,
+                    endpoint.auth_secret.as_ref(),
                     &endpoint.hmac_header,
                     &endpoint.hmac_prefix,
                     endpoint.expires_at,
@@ -202,7 +202,7 @@ impl EndpointRegistry {
                     // served that endpoint and its secret again. Reclamation is
                     // only safe because a static tombstone is never eligible.
                     endpoint.origin = EndpointOrigin::Static;
-                    occupied.insert(endpoint);
+                    let _: Endpoint = occupied.insert(endpoint);
                     tombstones += 1;
                 }
                 Entry::Occupied(_) => {}
@@ -218,7 +218,7 @@ impl EndpointRegistry {
                         dropped_static += 1;
                         continue;
                     }
-                    vacant.insert(endpoint);
+                    let _: &mut _ = vacant.insert(endpoint);
                     if revoked {
                         tombstones += 1;
                     } else {
@@ -294,7 +294,7 @@ impl EndpointRegistry {
             );
         }
 
-        Ok(EndpointRegistry { endpoints })
+        Ok(Self { endpoints })
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = &Endpoint> {
@@ -346,10 +346,11 @@ impl EndpointRegistry {
             }
             reclaimable.truncate(wanted);
             for endpoint_id in reclaimable {
-                self.endpoints.remove(&endpoint_id);
+                let _: Option<_> = self.endpoints.remove(&endpoint_id);
             }
         }
-        self.endpoints
+        let _: Option<_> = self
+            .endpoints
             .insert(endpoint.endpoint_id.clone(), endpoint);
         InsertOutcome::Inserted
     }
@@ -365,7 +366,7 @@ impl EndpointRegistry {
                 {
                     Some((*revoked_at, endpoint_id.clone()))
                 }
-                _ => None,
+                EndpointState::Active | EndpointState::Revoked { .. } => None,
             })
             .collect();
         tombstones.sort_unstable();
@@ -437,7 +438,7 @@ impl EndpointRegistry {
     pub fn to_connector_state(&self, connector_id: u32) -> Option<ConnectorState> {
         let frame = StateFrame {
             version: STATE_VERSION,
-            endpoint_count: self.endpoints.len() as u32,
+            endpoint_count: u32::try_from(self.endpoints.len()).ok()?,
             endpoints: &self.endpoints,
         };
         ConnectorState::serialize(&frame, CONNECTOR_NAME, connector_id)
@@ -448,7 +449,7 @@ impl EndpointRegistry {
 ///
 /// Generic over the endpoint map so the write side can borrow the live one
 /// while the read side owns what it decoded, which keeps a flush from copying
-/// the whole registry. MessagePack writes a struct positionally, so both sides
+/// the whole registry. `MessagePack` writes a struct positionally, so both sides
 /// agree on a three element shape without the field names reaching the wire.
 ///
 /// `endpoint_count` is redundant with `endpoints.len()` on purpose. It is the
@@ -578,6 +579,10 @@ fn decode_state_frame(blob: &[u8]) -> Result<BTreeMap<EndpointId, Endpoint>, Fra
 /// place in this crate that deliberately writes a secret is greppable and
 /// cannot be reached by accident: `HttpSourceConfig` does not implement
 /// `Serialize` at all, precisely so a credential cannot leak that way.
+#[expect(
+    clippy::ref_option,
+    reason = "Serde passes a reference to the complete optional field"
+)]
 pub fn serialize_secret_to_state<S>(
     secret: &Option<SecretString>,
     serializer: S,
@@ -592,6 +597,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Fixtures exercise state transitions and check the resulting routes and responses"
+)]
 mod tests {
     use super::*;
     use crate::EndpointAuthType;
@@ -659,7 +668,7 @@ mod tests {
             endpoint
                 .auth_secret
                 .as_ref()
-                .map(|secret| secret.expose_secret()),
+                .map(secrecy::ExposeSecret::expose_secret),
             Some("whsec_dynamic"),
             "a redacted secret would reject every request the sender signs"
         );
@@ -977,7 +986,10 @@ mod tests {
     /// `Endpoint` plus one appended, defaulted field: what a FUTURE version
     /// looks like reading today's bytes.
     #[derive(Deserialize)]
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "The test checks deserialization of an extended schema without reading the fields"
+    )]
     struct EndpointWithAddedField {
         endpoint_id: String,
         auth_type: String,

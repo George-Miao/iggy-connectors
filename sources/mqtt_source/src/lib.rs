@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Forwards MQTT publishes to Iggy and defers broker acknowledgements until delivery.
+
 mod driver;
 
 use async_trait::async_trait;
@@ -54,7 +56,7 @@ const DEFAULT_SESSION_EXPIRY_INTERVAL: u32 = 3600;
 /// MQTT wire protocol selected for the broker connection.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum MqttProtocol {
+enum MqttProtocol {
     #[serde(rename = "mqtt311")]
     Mqtt311,
     #[serde(rename = "mqtt5")]
@@ -64,7 +66,7 @@ pub enum MqttProtocol {
 
 /// Subscription delivery level requested from the broker.
 ///
-/// QoS 0 has no acknowledgement token. QoS 1 and QoS 2 produce a token that
+/// `QoS` 0 has no acknowledgement token. `QoS` 1 and `QoS` 2 produce a token that
 /// remains pending until the corresponding Iggy batch is acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Qos {
@@ -89,12 +91,12 @@ impl TryFrom<u8> for Qos {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct MqttSourceConfig {
+struct MqttSourceConfig {
     /// MQTT broker URL, using `mqtt://`, `mqtts://`, or `ssl://`.
     pub broker_url: String,
     /// Topic filters subscribed to by this connector instance.
     pub subscriptions: Vec<String>,
-    /// Exact topic-filter QoS overrides applied on top of `qos`.
+    /// Exact topic-filter `QoS` overrides applied on top of `qos`.
     #[serde(default)]
     pub subscription_qos: BTreeMap<String, u8>,
     /// MQTT protocol version used for the connection.
@@ -103,7 +105,7 @@ pub struct MqttSourceConfig {
     /// Preserves MQTT 5 extended properties in a JSON payload envelope.
     #[serde(default)]
     pub include_metadata: bool,
-    /// Default subscription QoS when no per-filter override exists.
+    /// Default subscription `QoS` when no per-filter override exists.
     #[serde(default = "default_qos")]
     pub qos: u8,
     /// Optional CA and client-authentication material for TLS connections.
@@ -141,7 +143,11 @@ pub struct MqttSourceConfig {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct MqttTlsConfig {
+#[expect(
+    clippy::struct_field_names,
+    reason = "The file suffixes are part of the serialized TLS configuration"
+)]
+struct MqttTlsConfig {
     /// Optional custom CA bundle. System roots are used when this is absent.
     pub ca_file: Option<String>,
     /// Client certificate for mutual TLS, paired with `client_key_file`.
@@ -150,7 +156,7 @@ pub struct MqttTlsConfig {
     pub client_key_file: Option<String>,
 }
 
-pub struct MqttSource {
+struct MqttSource {
     id: u32,
     config: MqttSourceConfig,
     poll_timeout: Duration,
@@ -216,7 +222,7 @@ impl PendingBatch {
 }
 
 impl MqttSource {
-    pub fn new(id: u32, config: MqttSourceConfig, _state: Option<ConnectorState>) -> Self {
+    fn new(id: u32, config: MqttSourceConfig, _state: Option<ConnectorState>) -> Self {
         Self {
             id,
             config,
@@ -228,19 +234,7 @@ impl MqttSource {
         }
     }
 
-    fn validate_config(&self) -> Result<(Qos, Duration, Duration, usize, usize, Duration), Error> {
-        // Validate static values before opening the network connection so an
-        // operator sees configuration errors during initialization.
-        if self.config.broker_url.trim().is_empty() {
-            return Err(Error::InvalidConfigValue(
-                "broker_url must not be empty".to_string(),
-            ));
-        }
-        if self.config.include_metadata && self.config.protocol == MqttProtocol::Mqtt311 {
-            return Err(Error::InvalidConfigValue(
-                "include_metadata is only supported with protocol = \"mqtt5\"".to_string(),
-            ));
-        }
+    fn validate_subscriptions(&self) -> Result<(), Error> {
         if self.config.subscriptions.is_empty()
             || self
                 .config
@@ -274,6 +268,23 @@ impl MqttSource {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn validate_config(&self) -> Result<(Qos, Duration, Duration, usize, usize, Duration), Error> {
+        // Validate static values before opening the network connection so an
+        // operator sees configuration errors during initialization.
+        if self.config.broker_url.trim().is_empty() {
+            return Err(Error::InvalidConfigValue(
+                "broker_url must not be empty".to_string(),
+            ));
+        }
+        if self.config.include_metadata && self.config.protocol == MqttProtocol::Mqtt311 {
+            return Err(Error::InvalidConfigValue(
+                "include_metadata is only supported with protocol = \"mqtt5\"".to_string(),
+            ));
+        }
+        self.validate_subscriptions()?;
         if self.config.username.is_some() != self.config.password.is_some() {
             return Err(Error::InvalidConfigValue(
                 "username and password must be configured together".to_string(),
@@ -288,7 +299,7 @@ impl MqttSource {
 
         let qos = Qos::try_from(self.config.qos)?;
         for subscription in &self.config.subscriptions {
-            qos_for_subscription(&self.config, subscription, qos)?;
+            let _: Qos = qos_for_subscription(&self.config, subscription, qos)?;
         }
         let keep_alive = parse_duration(
             self.config.keep_alive.as_deref(),
@@ -389,10 +400,11 @@ pub(crate) fn qos_for_subscription(
     default_qos: Qos,
 ) -> Result<Qos, Error> {
     // The global QoS is the fallback; an exact filter override wins when present.
-    match config.subscription_qos.get(subscription).copied() {
-        Some(value) => Qos::try_from(value),
-        None => Ok(default_qos),
-    }
+    config
+        .subscription_qos
+        .get(subscription)
+        .copied()
+        .map_or(Ok(default_qos), Qos::try_from)
 }
 
 #[async_trait]
@@ -481,16 +493,16 @@ impl Source for MqttSource {
         }
         // Move the driver out while polling so network I/O does not occur while
         // holding the source mutex. Restore it before returning.
-        let received = self.collect_batch(&mut driver).await;
+        let batch = self.collect_batch(&mut driver).await;
         *self.driver.lock().await = Some(driver);
-        let received = received?;
-        if received.is_empty() {
+        let batch = batch?;
+        if batch.is_empty() {
             return Ok(empty_messages());
         }
 
-        let mut replay_messages = Vec::with_capacity(received.len());
-        let mut ack_tokens = Vec::with_capacity(received.len());
-        for received in received {
+        let mut replay_messages = Vec::with_capacity(batch.len());
+        let mut ack_tokens = Vec::with_capacity(batch.len());
+        for received in batch {
             if self.config.verbose_logging.unwrap_or(false) {
                 debug!(
                     "Received MQTT message for {CONNECTOR_NAME} connector with ID {}: topic={}, qos={:?}, packet_id={:?}, retain={}",
@@ -510,8 +522,8 @@ impl Source for MqttSource {
                 received.message.payload
             };
             replay_messages.push(ReplayMessage {
-                headers: Some(received.message.headers.clone()),
-                payload: payload.clone(),
+                headers: Some(received.message.headers),
+                payload,
             });
         }
         let schema = if self.config.include_metadata {
@@ -533,11 +545,11 @@ impl Source for MqttSource {
 
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
         let mut pending_batches = self.pending_batch.lock().await;
-        let Some(pending_batch) = pending_batches.as_mut() else {
+        let Some(current) = pending_batches.as_mut() else {
             return Ok(());
         };
         if result == SourceBatchResult::Nack {
-            pending_batch.in_flight = false;
+            current.in_flight = false;
             warn!(
                 "NACK received for MQTT source connector with ID {}; replaying the batch before reading new messages",
                 self.id
@@ -581,18 +593,22 @@ impl Source for MqttSource {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        self.pending_batch.lock().await.take();
-        self.driver.lock().await.take();
+        drop(self.pending_batch.lock().await.take());
+        drop(self.driver.lock().await.take());
         info!("Closed {CONNECTOR_NAME} connector with ID {}", self.id);
         Ok(())
     }
 }
 
-fn default_qos() -> u8 {
+const fn default_qos() -> u8 {
     1
 }
 
-fn default_session_expiry_interval() -> Option<u32> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the default to match the optional session expiry field"
+)]
+const fn default_session_expiry_interval() -> Option<u32> {
     Some(DEFAULT_SESSION_EXPIRY_INTERVAL)
 }
 
@@ -616,7 +632,7 @@ fn serialize_mqtt5_envelope(message: &MqttMessage) -> Result<Vec<u8>, Error> {
     })
 }
 
-fn empty_messages() -> ProducedMessages {
+const fn empty_messages() -> ProducedMessages {
     ProducedMessages {
         schema: Schema::Raw,
         messages: Vec::new(),
@@ -707,8 +723,7 @@ fn validate_keep_alive(
     };
     if invalid {
         return Err(Error::InvalidConfigValue(format!(
-            "{field} must be at least {:?} for {:?}",
-            minimum_keep_alive, protocol
+            "{field} must be at least {minimum_keep_alive:?} for {protocol:?}"
         )));
     }
     if keep_alive.as_secs() > u64::from(u16::MAX) {
@@ -757,6 +772,10 @@ fn validate_tls_config(config: &MqttSourceConfig) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests examine subscription overrides and pending state after polling"
+)]
 mod tests {
     use super::*;
 
@@ -841,7 +860,7 @@ mod tests {
                 b"payload".as_slice(),
                 None,
             );
-            let ack_token = driver::normalize_mqtt5(publish, true)
+            let ack_token = driver::normalize_mqtt5(&publish, true)
                 .expect("MQTT publish should normalize")
                 .ack_token
                 .expect("QoS 1 publish should have an acknowledgement token");
@@ -971,7 +990,7 @@ mod tests {
             vec![0, 255],
             Some(properties),
         );
-        let message = driver::normalize_mqtt5(publish, true)
+        let message = driver::normalize_mqtt5(&publish, true)
             .expect("MQTT 5 publish should normalize")
             .message;
 
@@ -995,7 +1014,7 @@ mod tests {
             b"payload".to_vec(),
             None,
         );
-        let message = driver::normalize_mqtt5(publish, true)
+        let message = driver::normalize_mqtt5(&publish, true)
             .expect("MQTT 5 publish should normalize")
             .message;
 

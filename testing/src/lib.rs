@@ -17,26 +17,35 @@
 
 //! Fixtures that more than one connector test package shares.
 
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Shared test fixtures stop when setup or delivery assertions fail"
+)]
+
+/// Shared Elasticsearch cluster and index operations.
 pub mod elasticsearch;
+/// Local S3 emulator and bucket setup.
 pub mod floci;
 pub mod headers;
+/// Time series fixtures for `InfluxDB` 2.x.
 pub mod influxdb;
 pub mod influxdb_v3;
+/// PostgreSQL containers for polling and logical replication.
 pub mod postgres;
+/// Checks for continued delivery from the random source.
 pub mod random_source_liveness;
 
 use iggy_common::IggyTimestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Prefix on every test container name, so that one `name=^iggy-test-` filter
-/// reaps them all. A new fixture only has to use `unique_container_name` (or a
-/// fixed `iggy-test-<svc>` for reuse containers) to be covered.
-pub const TEST_CONTAINER_PREFIX: &str = "iggy-test-";
+// A shared prefix lets cleanup find both reusable and ephemeral containers.
+const TEST_CONTAINER_PREFIX: &str = "iggy-test-";
 
-/// Unique per-test container name for ephemeral fixtures. Reuse fixtures
-/// (elasticsearch, doris) use a fixed `iggy-test-<svc>` literal instead, since
-/// the stable name is what lets later test processes attach to the same one.
+/// Generates a distinct Docker name for an ephemeral service.
+#[must_use]
 pub fn unique_container_name(service: &str) -> String {
     format!(
         "{TEST_CONTAINER_PREFIX}{service}-{}",
@@ -46,26 +55,38 @@ pub fn unique_container_name(service: &str) -> String {
 
 const ONE_DAY_MICROS: u64 = 24 * 60 * 60 * 1_000_000;
 
+/// Record used to compare messages across database and Iggy round trips.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TestMessage {
+    /// One-based row identifier.
     pub id: u64,
+    /// User label generated from the zero-based index.
     pub name: String,
+    /// Integer field increasing by ten per row.
     pub count: u32,
+    /// Floating-point field increasing by one hundred per row.
     pub amount: f64,
+    /// Alternates between rows, starting with true.
     pub active: bool,
+    /// Unix time in microseconds, spaced one day apart.
     pub timestamp: i64,
 }
 
+/// Generates a batch starting at the current time.
+///
+/// # Panics
+/// Panics if a generated count exceeds the range of `u32`.
+#[must_use]
 pub fn create_test_messages(count: usize) -> Vec<TestMessage> {
     let base_timestamp = IggyTimestamp::now().as_micros();
     (1..=count)
         .map(|i| TestMessage {
             id: i as u64,
             name: format!("user_{}", i - 1),
-            count: ((i - 1) * 10) as u32,
-            amount: (i - 1) as f64 * 100.0,
+            count: u32::try_from((i - 1) * 10).expect("fixture count fits u32"),
+            amount: f64::from(u32::try_from(i - 1).expect("fixture index fits u32")) * 100.0,
             active: (i - 1) % 2 == 0,
-            timestamp: (base_timestamp + (i - 1) as u64 * ONE_DAY_MICROS) as i64,
+            timestamp: (base_timestamp + (i - 1) as u64 * ONE_DAY_MICROS).cast_signed(),
         })
         .collect()
 }

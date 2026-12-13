@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 const TEST_INDEX_PREFIX: &str = "test_documents";
 
-/// OpenSearch source fixture for basic document polling.
+/// `OpenSearch` source fixture for basic document polling.
 pub struct OpenSearchSourceFixture {
     container: OpenSearchContainer,
     http_client: HttpClient,
@@ -49,7 +49,6 @@ impl OpenSearchOps for OpenSearchSourceFixture {
 }
 
 impl OpenSearchSourceFixture {
-    #[allow(dead_code)]
     pub fn index_name(&self) -> &str {
         &self.index
     }
@@ -65,7 +64,7 @@ impl OpenSearchSourceFixture {
         value: i32,
     ) -> Result<(), TestBinaryError> {
         let timestamp = IggyTimestamp::from(
-            IggyTimestamp::now().as_micros() + u64::from(doc_id as u32) * 1_000,
+            IggyTimestamp::now().as_micros() + u64::try_from(doc_id).unwrap() * 1_000,
         )
         .to_rfc3339_string();
         let document = serde_json::json!({
@@ -114,8 +113,12 @@ impl OpenSearchSourceFixture {
         count: usize,
     ) -> Result<(), TestBinaryError> {
         for i in first_id..first_id + count {
-            self.insert_document(i as i32, &format!("doc_{i}"), (i * 10) as i32)
-                .await?;
+            self.insert_document(
+                i32::try_from(i).unwrap(),
+                &format!("doc_{i}"),
+                i32::try_from(i * 10).unwrap(),
+            )
+            .await?;
         }
         self.refresh_index().await?;
         Ok(())
@@ -192,7 +195,7 @@ impl TestFixture for OpenSearchSourceFixture {
     }
 }
 
-/// OpenSearch source fixture with typed-field index mapping.
+/// `OpenSearch` source fixture with typed-field index mapping.
 pub struct OpenSearchSourceTypedFieldsFixture {
     inner: OpenSearchSourceFixture,
 }
@@ -217,7 +220,7 @@ impl TestFixture for OpenSearchSourceTypedFieldsFixture {
     }
 }
 
-/// OpenSearch source fixture with pre-created index.
+/// `OpenSearch` source fixture with pre-created index.
 pub struct OpenSearchSourcePreCreatedFixture {
     inner: OpenSearchSourceFixture,
 }
@@ -244,7 +247,7 @@ impl TestFixture for OpenSearchSourcePreCreatedFixture {
     }
 }
 
-/// OpenSearch source fixture with pre-created index and a small `batch_size` for
+/// `OpenSearch` source fixture with pre-created index and a small `batch_size` for
 /// pagination integration tests.
 pub struct OpenSearchSourceSmallBatchFixture {
     inner: OpenSearchSourceFixture,
@@ -272,7 +275,7 @@ impl TestFixture for OpenSearchSourceSmallBatchFixture {
     }
 }
 
-/// OpenSearch source fixture whose `index` is a pattern that matches nothing until the test
+/// `OpenSearch` source fixture whose `index` is a pattern that matches nothing until the test
 /// creates the concrete index.
 pub struct OpenSearchSourceWildcardFixture {
     inner: OpenSearchSourceFixture,
@@ -302,7 +305,7 @@ impl TestFixture for OpenSearchSourceWildcardFixture {
     }
 }
 
-/// OpenSearch source fixture pointing at an index that is never created,
+/// `OpenSearch` source fixture pointing at an index that is never created,
 /// for exercising the connector's "missing index" failure path.
 pub struct OpenSearchSourceMissingIndexFixture {
     inner: OpenSearchSourceFixture,

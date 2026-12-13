@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies SQLite persistence and schema checks through the runtime.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod sqlite_sink;
 
 integration::install_log_capture!();

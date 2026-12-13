@@ -23,6 +23,7 @@ use super::container::{
     ENV_SINK_STREAMS_0_TOPICS, RabbitMqContainer, RabbitMqOps,
 };
 use async_trait::async_trait;
+use iggy_connector_rabbitmq_sink::RabbitMQSink;
 use iggy_connector_sdk::Schema;
 use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
@@ -31,6 +32,24 @@ pub struct RabbitMqSinkFixture {
     container: RabbitMqContainer,
     include_metadata: bool,
     schema: Schema,
+}
+
+impl RabbitMqSinkFixture {
+    pub fn disconnected_sink(&self, max_retries: u32) -> RabbitMQSink {
+        self.sink_with_route(DEFAULT_ROUTING_KEY, max_retries)
+    }
+
+    fn sink_with_route(&self, routing_key: &str, max_retries: u32) -> RabbitMQSink {
+        let config = serde_json::from_value(serde_json::json!({
+            "amqp_url": self.container.amqp_url,
+            "exchange": DEFAULT_EXCHANGE,
+            "routing_key": routing_key,
+            "max_retries": max_retries,
+            "retry_delay_secs": 0
+        }))
+        .expect("valid RabbitMQ fixture configuration");
+        RabbitMQSink::new(1, config)
+    }
 }
 
 impl RabbitMqOps for RabbitMqSinkFixture {
@@ -68,7 +87,7 @@ impl TestFixture for RabbitMqSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(
             ENV_SINK_STREAMS_0_SCHEMA.to_string(),
@@ -245,6 +264,14 @@ pub struct RabbitMqSinkUnroutableFixture {
     inner: RabbitMqSinkFixture,
 }
 
+impl RabbitMqSinkUnroutableFixture {
+    const ROUTING_KEY: &str = "unroutable.key";
+
+    pub fn unroutable_sink(&self) -> RabbitMQSink {
+        self.inner.sink_with_route(Self::ROUTING_KEY, 1)
+    }
+}
+
 impl std::ops::Deref for RabbitMqSinkUnroutableFixture {
     type Target = RabbitMqSinkFixture;
     fn deref(&self) -> &Self::Target {
@@ -267,7 +294,7 @@ impl TestFixture for RabbitMqSinkUnroutableFixture {
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let mut envs = self.inner.connectors_runtime_envs();
-        envs.insert(ENV_SINK_ROUTING_KEY.to_string(), "unroutable.key".into());
+        envs.insert(ENV_SINK_ROUTING_KEY.to_string(), Self::ROUTING_KEY.into());
         envs
     }
 }

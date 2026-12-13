@@ -42,9 +42,7 @@ use iggy_connector_testing::{
 };
 
 pub struct RedshiftSinkFixture {
-    #[allow(dead_code)]
-    floci: FlociContainer,
-    #[allow(dead_code)]
+    _floci: FlociContainer,
     redshift: RedshiftContainer,
     postgres: PostgresContainer,
     payload_format: SinkPayloadFormat,
@@ -142,7 +140,7 @@ impl RedshiftSinkFixture {
 
         Ok(Self {
             floci_endpoint: floci.endpoint.clone(),
-            floci,
+            _floci: floci,
             redshift,
             postgres,
             payload_format: SinkPayloadFormat::default(),
@@ -197,7 +195,7 @@ impl TestFixture for RedshiftSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(
             ENV_SINK_STREAMS_0_CONSUMER_GROUP.to_string(),
@@ -318,7 +316,7 @@ impl TestFixture for RedshiftSinkNoArchiveFixture {
             bucket,
             inner: RedshiftSinkFixture {
                 floci_endpoint: floci.endpoint.clone(),
-                floci,
+                _floci: floci,
                 redshift,
                 postgres,
                 payload_format: SinkPayloadFormat::Text,
@@ -359,7 +357,7 @@ pub struct RedshiftSinkIdentifierFixture<const CASE_SENSITIVE: bool, const EXPLI
 impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>
     RedshiftSinkIdentifierFixture<CASE_SENSITIVE, EXPLICIT_SCHEMA>
 {
-    pub fn schema_name(&self) -> &str {
+    pub const fn schema_name() -> &'static str {
         match (EXPLICIT_SCHEMA, CASE_SENSITIVE) {
             (false, _) => "connection_schema",
             (true, true) => "Connector_Schema",
@@ -367,7 +365,7 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>
         }
     }
 
-    pub fn table_name(&self) -> &str {
+    pub const fn table_name() -> &'static str {
         if CASE_SENSITIVE {
             "Events'O\"Brien"
         } else {
@@ -375,12 +373,12 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>
         }
     }
 
-    pub fn qualified_table(&self, staging: bool) -> String {
+    pub fn qualified_table(staging: bool) -> String {
         let prefix = if staging { "staging_" } else { "" };
         format!(
             "\"{}\".\"{prefix}{}\"",
-            self.schema_name(),
-            self.table_name().replace('"', "\"\"")
+            Self::schema_name(),
+            Self::table_name().replace('"', "\"\"")
         )
     }
 }
@@ -404,7 +402,7 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool> TestFixture
         inner.payload_format = SinkPayloadFormat::Text;
         let fixture = Self { inner };
         let pool = fixture.target_pool().await?;
-        let schema_sql = format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", fixture.schema_name());
+        let schema_sql = format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", Self::schema_name());
         sqlx::query(sqlx::AssertSqlSafe(schema_sql))
             .execute(&pool)
             .await

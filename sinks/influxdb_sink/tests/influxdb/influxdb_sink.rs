@@ -41,12 +41,12 @@ async fn influxdb_sink_writes_messages_to_bucket(
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (1u32..=TEST_MESSAGE_COUNT as u32)
+    let mut messages: Vec<IggyMessage> = (1u32..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
         .map(|i| {
-            let payload = serde_json::to_vec(&json!({"sensor_id": i, "temp": 20.0 + i as f64}))
+            let payload = serde_json::to_vec(&json!({"sensor_id": i, "temp": 20.0 + f64::from(i)}))
                 .expect("Failed to serialize");
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(payload))
                 .build()
                 .expect("Failed to build message")
@@ -192,7 +192,7 @@ async fn influxdb_sink_recovers_backlogged_messages(
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (0..10)
+    let mut messages: Vec<IggyMessage> = (0_usize..10)
         .map(|i| {
             let payload = serde_json::to_vec(&json!({"i": i})).expect("Failed to serialize");
             IggyMessage::builder()
@@ -234,7 +234,7 @@ async fn influxdb_sink_multiple_partitions(harness: &TestHarness, fixture: Influ
         let payload = serde_json::to_vec(&json!({"msg_index": i})).expect("Failed to serialize");
         let mut messages = vec![
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(payload))
                 .build()
                 .unwrap(),

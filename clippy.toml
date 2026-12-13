@@ -15,6 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# The workspace lint table denies `unwrap_used`, `expect_used` and `panic`.
+# A test must stop at the first broken assumption, so tests keep all three.
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
 disallowed-methods = [
     { path = "simd_json::to_owned_value", reason = "keeps every copy of a key that repeats in an object of up to 32 keys, use iggy_connector_sdk::json::to_owned_value" },
     { path = "simd_json::to_borrowed_value", reason = "keeps every copy of a key that repeats in an object of up to 32 keys, parse with iggy_connector_sdk::json::to_owned_value, or allow it where the caller resolves repeated keys itself" },

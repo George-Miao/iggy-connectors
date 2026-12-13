@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies that published messages reach a Meilisearch index.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod meilisearch_sink;
 

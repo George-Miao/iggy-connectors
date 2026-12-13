@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "The mock translates only the supported subset of the SQL parser AST"
+)]
+
 use std::ops::ControlFlow;
 
 use async_trait::async_trait;
@@ -96,9 +101,11 @@ impl QueryParser for RedshiftQueryParser {
             ));
         }
 
-        let _ = asts.visit(&mut RedshiftExprRewriter {
-            case_sensitive: self.case_sensitive,
-        });
+        let _: Option<_> = asts
+            .visit(&mut RedshiftExprRewriter {
+                case_sensitive: self.case_sensitive,
+            })
+            .break_value();
 
         tracing::debug!("Query rewritten");
 
@@ -160,7 +167,7 @@ fn parse_redshift_sql(sql: &str, case_sensitive: bool) -> Result<Vec<SqlStatemen
         .map_err(|error| error.to_string())
 }
 
-fn classify(stmt: &SqlStatement) -> QueryClass {
+const fn classify(stmt: &SqlStatement) -> QueryClass {
     match stmt {
         SqlStatement::CreateTable { .. } => QueryClass::DdlCreate,
 
@@ -205,8 +212,7 @@ fn select_schema(stmt: &SqlStatement) -> Vec<FieldInfo> {
                     Expr::Identifier(ident) => ident.value.clone(),
                     Expr::CompoundIdentifier(parts) => parts
                         .last()
-                        .map(|ident| ident.value.clone())
-                        .unwrap_or_else(|| expr.to_string()),
+                        .map_or_else(|| expr.to_string(), |ident| ident.value.clone()),
                     _ => expr.to_string(),
                 };
 
@@ -233,7 +239,6 @@ fn expression_type(expr: &Expr) -> PgWireType {
             | Value::DollarQuotedString(_)
             | Value::EscapedStringLiteral(_)
             | Value::UnicodeStringLiteral(_) => PgWireType::TEXT,
-            Value::Null | Value::Placeholder(_) => PgWireType::UNKNOWN,
             _ => PgWireType::UNKNOWN,
         },
 
@@ -553,7 +558,7 @@ impl VisitorMut for RedshiftExprRewriter {
             && func.name.to_string().eq_ignore_ascii_case("GETDATE")
             && func.args.to_string() == "()"
         {
-            func.name = ObjectName::from(vec![Ident::new("NOW")])
+            func.name = ObjectName::from(vec![Ident::new("NOW")]);
         }
 
         ControlFlow::Continue(())
@@ -566,7 +571,9 @@ mod tests {
 
     fn translate(sql: &str, case_sensitive: bool) -> String {
         let mut statements = parse_redshift_sql(sql, case_sensitive).expect("Failed to parse SQL");
-        let _ = statements.visit(&mut RedshiftExprRewriter { case_sensitive });
+        let _: Option<_> = statements
+            .visit(&mut RedshiftExprRewriter { case_sensitive })
+            .break_value();
         let ast = statements.remove(0);
         let mut statement = ParsedStatement {
             raw_sql: String::new(),

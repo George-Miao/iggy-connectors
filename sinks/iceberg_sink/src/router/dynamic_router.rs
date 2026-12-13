@@ -44,7 +44,7 @@ enum Destination {
 }
 
 impl DynamicRouter {
-    pub(crate) fn new(appender: Appender, route_field: String) -> Self {
+    pub(crate) const fn new(appender: Appender, route_field: String) -> Self {
         Self {
             route_field,
             appender,
@@ -89,16 +89,13 @@ impl DynamicRouter {
             }
         };
         let uuid = table.metadata().uuid();
-        let index = match tables
+        let index = tables
             .iter()
             .position(|(loaded, _)| loaded.metadata().uuid() == uuid)
-        {
-            Some(index) => index,
-            None => {
+            .unwrap_or_else(|| {
                 tables.push((table, Vec::new()));
                 tables.len() - 1
-            }
-        };
+            });
         Ok(Destination::Table(index))
     }
 
@@ -136,7 +133,7 @@ fn route_value(payload: &Payload, route_field: &str) -> Option<String> {
     document
         .as_object()
         .and_then(|obj| obj.get(route_field))
-        .map(|val| val.to_string())
+        .map(std::string::ToString::to_string)
 }
 
 #[async_trait]
@@ -182,14 +179,14 @@ impl Router for DynamicRouter {
 
         for (table, table_messages) in &tables {
             // Once a message is rejected, the tables still need every message before it.
-            let messages = before(table_messages, rejection.as_ref());
+            let accepted = before(table_messages, rejection.as_ref());
             let written = self
                 .appender
-                .append(origin, table, true, messages_schema, messages)
+                .append(origin, table, true, messages_schema, accepted)
                 .await?;
             info!(
                 "Dynamically routed {} input rows to iceberg table {}, committed {}",
-                messages.len(),
+                accepted.len(),
                 table.identifier(),
                 written.committed_rows
             );
@@ -333,20 +330,20 @@ mod tests {
     async fn given_at_least_once_when_a_message_cannot_be_routed_should_commit_the_messages_before_it()
      {
         let router = router(InvalidRows::Fail, true).await;
-        let routed = ConsumedMessage {
+        let valid_message = ConsumedMessage {
             offset: 6,
             ..message(simd_json::json!({ "table": "test.events", "id": 6 }))
         };
         let unroutable = message(simd_json::json!({ "id": 7 }));
 
         let error = router
-            .route_data(&ORIGIN, Schema::Json, vec![routed, unroutable])
+            .route_data(&ORIGIN, Schema::Json, vec![valid_message, unroutable])
             .await
             .expect_err("The unroutable message should stop the batch");
 
         assert!(error.to_string().contains("offset: 7"), "{error}");
-        let table = events(&router).await;
-        let snapshot = table
+        let updated = events(&router).await;
+        let snapshot = updated
             .metadata()
             .current_snapshot()
             .expect("The message before the unroutable one should be committed");
@@ -364,7 +361,7 @@ mod tests {
         let router = router(InvalidRows::Fail, true).await;
         let table = events(&router).await;
         let alias = TableIdent::from_strs(["test", "alias"]).expect("a valid table name");
-        router
+        let _: Table = router
             .appender
             .catalog
             .register_table(
@@ -392,8 +389,8 @@ mod tests {
             .await
             .expect("Both route values should load the table");
 
-        let table = events(&router).await;
-        let snapshot = table
+        let updated = events(&router).await;
+        let snapshot = updated
             .metadata()
             .current_snapshot()
             .expect("The batch should be appended");
@@ -418,10 +415,10 @@ mod tests {
         router
             .enable_at_least_once()
             .expect("the dynamic router supports at least once");
-        let routed = message(simd_json::json!({ "table": "test.events", "id": 7 }));
+        let valid_message = message(simd_json::json!({ "table": "test.events", "id": 7 }));
 
         let error = router
-            .route_data(&ORIGIN, Schema::Json, vec![routed])
+            .route_data(&ORIGIN, Schema::Json, vec![valid_message])
             .await
             .expect_err("A refused load says nothing about the message, so it is not skipped");
 

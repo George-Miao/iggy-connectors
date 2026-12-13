@@ -38,7 +38,7 @@ impl Sink for DeltaSink {
             self.id, self.config.table_uri
         );
 
-        let table_url = url::Url::parse(&self.config.table_uri).map_err(|e| {
+        let location = url::Url::parse(&self.config.table_uri).map_err(|e| {
             error!(
                 "Connector configuration: failed to parse table_uri = '{}': {e}.",
                 self.config.table_uri
@@ -47,13 +47,13 @@ impl Sink for DeltaSink {
         })?;
         let table_uri = &self.config.table_uri;
 
-        info!("Parsed table URI: {}", table_url);
+        info!("Parsed table URI: {}", location);
 
         let storage_options = build_storage_options(&self.config).inspect_err(|e| {
             error!("Connector configuration: invalid storage configuration. Error message: {e}");
         })?;
 
-        let builder = deltalake::DeltaTableBuilder::from_url(table_url)
+        let builder = deltalake::DeltaTableBuilder::from_url(location)
             .map_err(|e| {
                 error!("deltalake-rs interface: failed to configure with table_uri = '{table_uri}'. Check deltalake::DeltaTableBuilder::from_url docs and code to correct your table_uri. Error message: {e}");
                 Error::InvalidConfigValue(format!("table_uri = '{table_uri}' caused an error in deltalake-rs interface. Check deltalake::DeltaTableBuilder::from_url docs and code to correct your table_uri. Error message: {e}"))
@@ -180,6 +180,7 @@ impl Sink for DeltaSink {
             "Delta sink with ID: {} committed version {}",
             self.id, version
         );
+        drop(state_guard);
 
         Ok(())
     }
@@ -223,7 +224,11 @@ fn json_values(messages: Vec<ConsumedMessage>) -> Result<Vec<OwnedValue>, Error>
     for message in messages {
         match message.payload.into_json_document() {
             Payload::Json(document) => json_values.push(document),
-            payload => {
+            payload @ (Payload::Raw(_)
+            | Payload::Avro(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Text(_)
+            | Payload::Proto(_)) => {
                 error!(
                     "Unsupported payload type: {payload}. Delta sink only supports JSON payloads."
                 );

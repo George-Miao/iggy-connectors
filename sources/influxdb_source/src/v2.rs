@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! InfluxDB V2 source — Flux queries, annotated-CSV responses, Token auth.
+//! `InfluxDB` V2 source — Flux queries, annotated-CSV responses, Token auth.
 
 use crate::common::{
     PayloadFormat, Row, RowContext, V2SourceConfig, V2State, apply_query_params, parse_csv_rows,
@@ -37,7 +37,7 @@ fn build_query(
     let mut url = Url::parse(&format!("{base}/api/v2/query"))
         .map_err(|e| Error::InvalidConfigValue(format!("Invalid InfluxDB URL: {e}")))?;
     if let Some(o) = org {
-        url.query_pairs_mut().append_pair("org", o);
+        let _: &mut _ = url.query_pairs_mut().append_pair("org", o);
     }
     let body = json!({
         "query": query,
@@ -52,7 +52,7 @@ fn build_query(
 }
 
 /// Maximum multiple of `batch_size` by which `already_seen` may inflate the
-/// query limit. Prevents an unbounded request to InfluxDB when the cursor
+/// query limit. Prevents an unbounded request to `InfluxDB` when the cursor
 /// is stuck at the same timestamp for many consecutive polls (analogous to
 /// V3's `stuck_batch_cap_factor`).
 const MAX_SKIP_INFLATION_FACTOR: u64 = 10;
@@ -67,7 +67,7 @@ const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 /// `MAX_SKIP_INFLATION_FACTOR * batch_size`, limiting the total to eleven batches.
 fn render_query(config: &V2SourceConfig, cursor: &str, already_seen: u64) -> Result<String, Error> {
     validate_cursor(cursor)?;
-    let batch = config.batch_size.unwrap_or(500).max(1) as u64;
+    let batch = u64::from(config.batch_size.unwrap_or(500).max(1));
     // Cap inflation so a stuck cursor cannot issue arbitrarily large queries.
     let capped_seen = already_seen.min(batch.saturating_mul(MAX_SKIP_INFLATION_FACTOR));
     let limit = batch.saturating_add(capped_seen).to_string();
@@ -425,7 +425,7 @@ mod tests {
         }
     }
 
-    /// Bug: batch_size=0 causes render_query to produce LIMIT 0, silently stalling
+    /// Bug: `batch_size=0` causes `render_query` to produce LIMIT 0, silently stalling
     /// the connector. The limit must be floored to 1.
     #[test]
     fn render_query_zero_batch_size_floors_to_limit_one() {
@@ -560,7 +560,7 @@ mod tests {
 
 // ── Query execution ───────────────────────────────────────────────────────────
 
-pub(crate) async fn run_query(
+pub async fn run_query(
     client: &ClientWithMiddleware,
     config: &V2SourceConfig,
     auth: &str,
@@ -587,7 +587,7 @@ pub(crate) async fn run_query(
         // prevent OOM when MAX_SKIP_INFLATION_FACTOR inflates the effective batch.
         if response
             .content_length()
-            .is_some_and(|n| n as usize > MAX_RESPONSE_BODY_BYTES)
+            .is_some_and(|n| n > MAX_RESPONSE_BODY_BYTES as u64)
         {
             return Err(Error::Storage(format!(
                 "InfluxDB V2 response body exceeds {MAX_RESPONSE_BODY_BYTES} byte cap; \
@@ -681,28 +681,28 @@ fn build_payload(
             "_measurement" => {
                 measurement = val_str;
                 if include_metadata {
-                    json_row.insert(key.to_string(), parse_scalar(val_str));
+                    let _: Option<_> = json_row.insert(key.to_string(), parse_scalar(val_str));
                 }
             }
             "_field" => {
                 field_name = val_str;
                 if include_metadata {
-                    json_row.insert(key.to_string(), parse_scalar(val_str));
+                    let _: Option<_> = json_row.insert(key.to_string(), parse_scalar(val_str));
                 }
             }
             "_time" => {
                 timestamp_str = val_str;
                 // _time always included (needed for cursor tracking by consumers)
-                json_row.insert(key.to_string(), parse_scalar(val_str));
+                let _: Option<_> = json_row.insert(key.to_string(), parse_scalar(val_str));
             }
             "_value" => {
                 let parsed = parse_scalar(val_str);
                 field_value = parsed.clone();
-                json_row.insert(key.to_string(), parsed);
+                let _: Option<_> = json_row.insert(key.to_string(), parsed);
             }
             _ => {
                 if include_metadata {
-                    json_row.insert(key.to_string(), parse_scalar(val_str));
+                    let _: Option<_> = json_row.insert(key.to_string(), parse_scalar(val_str));
                 }
             }
         }
@@ -721,7 +721,7 @@ fn build_payload(
 }
 
 #[derive(Debug)]
-pub(crate) struct PollResult {
+pub struct PollResult {
     pub messages: Vec<ProducedMessage>,
     pub max_cursor: Option<String>,
     pub rows_at_max_cursor: u64,
@@ -732,7 +732,7 @@ pub(crate) struct PollResult {
 // ── Row processing (pure, testable without HTTP) ──────────────────────────────
 
 /// Result of processing a batch of V2 rows into Iggy messages.
-pub(crate) struct RowProcessingResult {
+pub struct RowProcessingResult {
     pub messages: Vec<ProducedMessage>,
     pub max_cursor: Option<String>,
     pub rows_at_max_cursor: u64,
@@ -743,7 +743,7 @@ pub(crate) struct RowProcessingResult {
 ///
 /// ## Cursor semantics and deduplication
 ///
-/// InfluxDB V2 Flux queries use `>= $cursor` (inclusive), so the first batch after
+/// `InfluxDB` V2 Flux queries use `>= $cursor` (inclusive), so the first batch after
 /// a cursor advance will re-include any rows whose timestamp equals the new cursor.
 /// `already_seen` is the count of such rows delivered in the previous batch; this
 /// function skips exactly that many leading rows that match `ctx.current_cursor`,
@@ -783,7 +783,7 @@ pub(crate) struct RowProcessingResult {
 /// - `max_cursor`: Highest cursor timestamp seen among emitted rows, if any.
 /// - `rows_at_max_cursor`: Count of emitted rows sharing `max_cursor`.
 /// - `skipped`: Number of rows skipped due to `already_seen` deduplication.
-pub(crate) fn process_rows(
+pub fn process_rows(
     rows: &[Row],
     ctx: &RowContext<'_>,
     already_seen: u64,
@@ -799,17 +799,17 @@ pub(crate) fn process_rows(
     // so skip logic compares instants, not strings.
     let current_cursor_dt: Option<DateTime<Utc>> = ctx.current_cursor.parse().ok();
 
-    for row in rows.iter() {
+    for row in rows {
         // Single lookup for cursor_field — used for both skip logic and max-cursor tracking.
         // V2 CSV rows store all values as Value::String; .as_str() is always Some.
         let cv = row.get(ctx.cursor_field).and_then(|v| v.as_str());
         // Parse once per row; DateTime<Utc> is Copy so reuse in skip, cursor, and ID logic.
         let cv_dt: Option<DateTime<Utc>> = cv.and_then(|s| s.parse().ok());
         if skipped < already_seen {
-            let cursor_matches = match current_cursor_dt {
-                Some(ref cc_dt) => cv_dt.as_ref() == Some(cc_dt),
-                None => cv == Some(ctx.current_cursor),
-            };
+            let cursor_matches = current_cursor_dt.as_ref().map_or_else(
+                || cv == Some(ctx.current_cursor),
+                |cursor| cv_dt.as_ref() == Some(cursor),
+            );
             if cursor_matches {
                 skipped += 1;
                 continue;
@@ -840,11 +840,11 @@ pub(crate) fn process_rows(
 
         // The position distinguishes ties within a result, but this sum is not
         // a unique row key across timestamps or changing query boundaries.
-        let global_pos = already_seen as u128 + messages.len() as u128;
-        let msg_id = cv_dt
-            .and_then(|dt| dt.timestamp_nanos_opt())
-            .map(|nanos| (nanos as u128).wrapping_add(global_pos))
-            .unwrap_or_else(|| id_base.wrapping_add(global_pos));
+        let global_pos = u128::from(already_seen) + messages.len() as u128;
+        let msg_id = cv_dt.and_then(|dt| dt.timestamp_nanos_opt()).map_or_else(
+            || id_base.wrapping_add(global_pos),
+            |nanos| i128::from(nanos).cast_unsigned().wrapping_add(global_pos),
+        );
 
         let payload = build_payload(
             row,
@@ -870,7 +870,7 @@ pub(crate) fn process_rows(
     })
 }
 
-pub(crate) async fn poll(
+pub async fn poll(
     client: &ClientWithMiddleware,
     config: &V2SourceConfig,
     auth: &str,
@@ -894,7 +894,7 @@ pub(crate) async fn poll(
         include_metadata,
         payload_col: config.payload_column.as_deref(),
         payload_format,
-        now_micros: iggy_common::Utc::now().timestamp_micros() as u64,
+        now_micros: iggy_common::Utc::now().timestamp_micros().cast_unsigned(),
     };
 
     let result = process_rows(&rows, &ctx, already_seen)?;
@@ -918,7 +918,7 @@ pub(crate) async fn poll(
     // cap) to catch the off-by-one: when already_seen = cap-1 and the server returns
     // exactly cap-1 rows (all at cursor), the guard at >= cap would miss it and the
     // connector spins with cursor_row_count fixed at cap-1 forever.
-    let batch_u64 = config.batch_size.unwrap_or(500).max(1) as u64;
+    let batch_u64 = u64::from(config.batch_size.unwrap_or(500).max(1));
     let cap = batch_u64.saturating_mul(MAX_SKIP_INFLATION_FACTOR);
     if result.max_cursor.is_none() && result.skipped > 0 && already_seen.saturating_add(1) >= cap {
         tracing::error!(
@@ -948,6 +948,13 @@ pub(crate) async fn poll(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::significant_drop_tightening,
+    reason = "Mock server tests examine captured requests under the guard, including failed queries"
+)]
 mod http_tests {
     use super::*;
     use axum::Router;
@@ -1035,7 +1042,7 @@ mod http_tests {
         let result = run_query(&make_client(), &make_config(&base), "Token tok", CURSOR, 0)
             .await
             .unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, "");
     }
 
     #[tokio::test]
@@ -1390,7 +1397,7 @@ mod http_tests {
         let t = "2024-01-01T00:00:00Z";
         // Return MAX_SKIP_INFLATION_FACTOR × batch_size (= 10 × 10 = 100) rows all at cursor.
         let batch_size: usize = 10;
-        let row_count = batch_size * (MAX_SKIP_INFLATION_FACTOR as usize);
+        let row_count = batch_size * (usize::try_from(MAX_SKIP_INFLATION_FACTOR).unwrap());
         let csv: String = std::iter::once("_time,_value\n".to_string())
             .chain((0..row_count).map(|i| format!("{t},{i}\n")))
             .collect();
@@ -1400,7 +1407,7 @@ mod http_tests {
         );
         let base = start_server(app).await;
         let mut config = make_config(&base);
-        config.batch_size = Some(batch_size as u32);
+        config.batch_size = Some(u32::try_from(batch_size).unwrap());
         // already_seen = cap = 10 × 10 = 100: exactly at the livelock threshold.
         let state = V2State {
             last_timestamp: Some(t.to_string()),
@@ -1433,7 +1440,7 @@ mod http_tests {
         // cursor_row_count is reset to cap-1, and the next poll repeats identically — livelock.
         let t = "2024-01-01T00:00:00Z";
         let batch_size: usize = 10;
-        let row_count = batch_size * (MAX_SKIP_INFLATION_FACTOR as usize) - 1; // cap-1 = 99
+        let row_count = batch_size * (usize::try_from(MAX_SKIP_INFLATION_FACTOR).unwrap()) - 1; // cap-1 = 99
         let csv: String = std::iter::once("_time,_value\n".to_string())
             .chain((0..row_count).map(|i| format!("{t},{i}\n")))
             .collect();
@@ -1443,7 +1450,7 @@ mod http_tests {
         );
         let base = start_server(app).await;
         let mut config = make_config(&base);
-        config.batch_size = Some(batch_size as u32);
+        config.batch_size = Some(u32::try_from(batch_size).unwrap());
         let state = V2State {
             last_timestamp: Some(t.to_string()),
             cursor_row_count: row_count as u64, // = cap - 1 = 99

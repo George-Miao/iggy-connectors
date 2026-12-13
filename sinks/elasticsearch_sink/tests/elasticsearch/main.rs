@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks bulk indexing and header mapping against Elasticsearch.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod elasticsearch_sink;
 mod fixtures;
 mod proto_text;

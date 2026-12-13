@@ -17,6 +17,7 @@
 
 use crate::{Error, Payload, Schema, StreamEncoder};
 
+/// Encodes messages as JSON.
 pub struct JsonStreamEncoder;
 
 impl StreamEncoder for JsonStreamEncoder {
@@ -32,7 +33,9 @@ impl StreamEncoder for JsonStreamEncoder {
             Payload::Json(value) => {
                 Ok(simd_json::to_vec(&value).map_err(|_| Error::InvalidJsonPayload)?)
             }
-            _ => Err(Error::InvalidPayloadType),
+            Payload::Raw(_) | Payload::Proto(_) | Payload::FlatBuffer(_) | Payload::Avro(_) => {
+                Err(Error::InvalidPayloadType)
+            }
         }
     }
 }

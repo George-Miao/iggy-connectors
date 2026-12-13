@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Accepts HTTP requests on shared listeners and stages messages until acknowledgement.
+
 mod auth;
 mod management;
 mod metrics;
@@ -50,12 +52,12 @@ use crate::server::{INSTANCE_HEADER, RECEIVED_AT_HEADER, REMOTE_ADDR_HEADER};
 use crate::state::{EndpointRegistry, MAX_ENDPOINTS};
 use crate::types::{EndpointId, QueuedMessage, unix_now_seconds};
 
-pub const CONNECTOR_NAME: &str = "HTTP source";
+const CONNECTOR_NAME: &str = "HTTP source";
 
-pub const DEFAULT_ADMIN_LISTEN_ADDR: &str = "127.0.0.1:9091";
-pub const DEFAULT_MAX_BODY_SIZE_BYTES: usize = 1024 * 1024;
-pub const DEFAULT_BUFFER_CAPACITY: usize = 10_000;
-pub const DEFAULT_MAX_BATCH_SIZE: usize = 500;
+const DEFAULT_ADMIN_LISTEN_ADDR: &str = "127.0.0.1:9091";
+const DEFAULT_MAX_BODY_SIZE_BYTES: usize = 1024 * 1024;
+const DEFAULT_BUFFER_CAPACITY: usize = 10_000;
+const DEFAULT_MAX_BATCH_SIZE: usize = 500;
 /// Ceilings for the three sizing values, mirroring their `> 0` floors.
 ///
 /// `buffer_capacity` is the dangerous one: crossfire asserts `bound <=
@@ -66,18 +68,20 @@ pub const DEFAULT_MAX_BATCH_SIZE: usize = 500;
 /// connectors process along with every other plugin loaded into it. The ring
 /// is built in `new`, before the SDK ever calls `open`, so `validate` cannot
 /// be what protects it.
-pub const BUFFER_CAPACITY_LIMIT: usize = 1_000_000;
+const BUFFER_CAPACITY_LIMIT: usize = 1_000_000;
 /// Bounds the drain loop in `poll()`, which fills a `Vec` from the bridge
-/// until it hits this many messages. Nothing is allocated up front, so an
+/// until it hits this many messages.
+///
+/// Nothing is allocated up front, so an
 /// oversized value costs a longer drain rather than a large empty buffer.
-pub const MAX_BATCH_SIZE_LIMIT: usize = 100_000;
+const MAX_BATCH_SIZE_LIMIT: usize = 100_000;
 /// Iggy's own payload cap, because a body becomes the message payload byte
 /// for byte. The runtime cannot send a larger one, and it NACKs the whole
 /// batch around it on every replay.
-pub const MAX_BODY_SIZE_BYTES_LIMIT: usize = MAX_PAYLOAD_SIZE as usize;
+const MAX_BODY_SIZE_BYTES_LIMIT: usize = MAX_PAYLOAD_SIZE as usize;
 
-pub const DEFAULT_HMAC_HEADER: &str = "X-Hub-Signature-256";
-pub const DEFAULT_HMAC_PREFIX: &str = "sha256=";
+const DEFAULT_HMAC_HEADER: &str = "X-Hub-Signature-256";
+const DEFAULT_HMAC_PREFIX: &str = "sha256=";
 
 /// How long after a poll returns the source still counts as live. A stalled
 /// runtime can keep one batch awaiting its result beyond this window.
@@ -86,10 +90,10 @@ pub(crate) const POLL_LIVENESS_SECONDS: u64 = 60;
 /// HTTP handler side of an instance's bridge. The pair comes from
 /// `bounded_async` because the `poll()` side needs `recv().await`; the handler
 /// side only ever `try_send`s.
-pub type MessageSender = crossfire::MAsyncTx<crossfire::mpsc::Array<QueuedMessage>>;
+type MessageSender = crossfire::MAsyncTx<crossfire::mpsc::Array<QueuedMessage>>;
 
 /// `poll()` side of an instance's bridge.
-pub type MessageReceiver = crossfire::AsyncRx<crossfire::mpsc::Array<QueuedMessage>>;
+type MessageReceiver = crossfire::AsyncRx<crossfire::mpsc::Array<QueuedMessage>>;
 
 source_connector!(HttpSource);
 
@@ -97,7 +101,7 @@ source_connector!(HttpSource);
 /// by every instance of this plugin and produces the raw bodies to the
 /// instance's configured stream/topic.
 #[derive(Debug)]
-pub struct HttpSource {
+struct HttpSource {
     shared: Arc<SharedState>,
     /// Deliberately not on [`SharedState`]: handlers hold that behind an `Arc`
     /// for as long as the listener serves them, and a receiver reachable from
@@ -147,25 +151,25 @@ pub struct HttpSource {
 /// so an error leaves the batch empty rather than needing an arm of its own.
 fn drain_bridge(
     receiver: &MessageReceiver,
-    received: Result<QueuedMessage, crossfire::RecvError>,
+    first: Result<QueuedMessage, crossfire::RecvError>,
     max_batch_size: usize,
     queued: &mut Vec<QueuedMessage>,
 ) {
-    let Ok(message) = received else {
+    let Ok(message) = first else {
         return;
     };
     queued.push(message);
     while queued.len() < max_batch_size {
-        let Ok(message) = receiver.try_recv() else {
+        let Ok(next) = receiver.try_recv() else {
             break;
         };
-        queued.push(message);
+        queued.push(next);
     }
 }
 
 /// What a validated mutation did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MutationOutcome {
+enum MutationOutcome {
     /// Published, flush armed, change counted.
     Applied,
     /// The mutation itself declined; nothing was a change to begin with.
@@ -208,12 +212,12 @@ struct StagedBatch {
 /// tears a source down with `Arc::try_unwrap`, so a stray clone of the source
 /// itself would turn `close()` into a leak.
 #[derive(Debug)]
-pub struct SharedState {
-    pub id: u32,
-    pub config: HttpSourceConfig,
-    pub sender: MessageSender,
+struct SharedState {
+    id: u32,
+    config: HttpSourceConfig,
+    sender: MessageSender,
     /// Resolved once from `instance_name`, falling back to the connector ID.
-    pub instance_name: String,
+    instance_name: String,
     /// Each configured request header paired with the Iggy header key it lands
     /// under, resolved once so the request path neither parses nor validates.
     pub(crate) forward_headers: Vec<(HeaderName, HeaderKey)>,
@@ -266,7 +270,7 @@ pub struct SharedState {
     ///
     /// Shared so a refused flush can re-post the permit from a timer rather
     /// than immediately; see [`SharedState::rearm_state_flush`].
-    pub state_flush: Arc<Notify>,
+    state_flush: Arc<Notify>,
     /// Consecutive state flushes the runtime has refused, which is what the
     /// re-post backs off on.
     state_flush_nacks: AtomicU32,
@@ -338,7 +342,7 @@ impl SharedState {
             // change and be told nothing was outstanding, which is what the
             // per-endpoint flag used to exist to paper over.
             self.registry_dirty.store(true, Ordering::Release);
-            self.pending_changes.fetch_add(1, Ordering::AcqRel);
+            let _: usize = self.pending_changes.fetch_add(1, Ordering::AcqRel);
             self.registry.store(Arc::new(next));
         }
         // Notified after the gate is free, so the woken poll finds it open
@@ -348,7 +352,7 @@ impl SharedState {
     }
 
     /// Whether a mutation is still waiting to be handed to the runtime.
-    pub fn has_pending_state(&self) -> bool {
+    fn has_pending_state(&self) -> bool {
         self.registry_dirty.load(Ordering::Acquire)
     }
 
@@ -360,7 +364,7 @@ impl SharedState {
     /// to the internet" is one silent typo. Saying it out loud at open is what
     /// makes that visible without turning every env override into an error,
     /// which is what `deny_unknown_fields` here would do.
-    pub fn log_auth_posture(&self) {
+    fn log_auth_posture(&self) {
         if let Some(topic_path) = &self.config.topic_path {
             if self.config.auth_bearer_token.is_some() {
                 info!(
@@ -393,13 +397,13 @@ impl SharedState {
     /// timestamp covers the other case, where the SDK is between polls waiting
     /// for a batch result. A stopped task or a result stalled beyond the
     /// readiness window both make this false.
-    pub fn poll_is_live(&self, now_seconds: u64) -> bool {
+    fn poll_is_live(&self, now_seconds: u64) -> bool {
         self.poll_active.load(Ordering::Acquire)
             || now_seconds.saturating_sub(self.last_poll_at.load(Ordering::Acquire))
                 <= POLL_LIVENESS_SECONDS
     }
 
-    /// Whether a retained webhook batch has been NACKed beyond the readiness window.
+    /// Whether a retained webhook batch has been `NACKed` beyond the readiness window.
     pub(crate) fn staged_batch_is_stuck(&self, now_seconds: u64) -> bool {
         let since = self.staged_nack_since.load(Ordering::Acquire);
         since != 0 && now_seconds.saturating_sub(since) > POLL_LIVENESS_SECONDS
@@ -444,10 +448,10 @@ impl SharedState {
     /// aside before the state leaves the plugin, so a caller that later learns
     /// the save did not land has to put both back. Without it the mutation is
     /// never retried and nothing on the control API says so.
-    pub fn rearm_state_flush(&self) {
+    fn rearm_state_flush(&self) {
         self.registry_dirty.store(true, Ordering::Release);
         let handed = self.handed_changes.swap(0, Ordering::AcqRel);
-        self.pending_changes.fetch_add(handed, Ordering::AcqRel);
+        let _: usize = self.pending_changes.fetch_add(handed, Ordering::AcqRel);
         let attempt = self.state_flush_nacks.fetch_add(1, Ordering::AcqRel);
         let delay = state_flush_retry_delay(attempt);
         if delay.is_zero() {
@@ -462,22 +466,22 @@ impl SharedState {
         // an idle gateway, one with no traffic and no further mutations, with
         // no wakeup at all.
         let state_flush = Arc::clone(&self.state_flush);
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             state_flush.notify_one();
-        });
+        }));
     }
 
     /// Clears the refused-flush backoff once the runtime accepts a batch carrying state.
-    pub fn clear_state_flush_backoff(&self) {
+    fn clear_state_flush_backoff(&self) {
         self.state_nack_since.store(0, Ordering::Release);
         self.state_flush_nacks.store(0, Ordering::Release);
         self.handed_changes.store(0, Ordering::Release);
     }
 
     /// Mutations that have not been handed to the runtime, or were handed over
-    /// and came back NACKed. What `close()` reports as lost on a stop.
-    pub fn pending_change_count(&self) -> usize {
+    /// and came back `NACKed`. What `close()` reports as lost on a stop.
+    fn pending_change_count(&self) -> usize {
         self.pending_changes.load(Ordering::Acquire)
     }
 
@@ -489,13 +493,13 @@ impl SharedState {
     /// already cleared the flag, losing a revocation tombstone with no trace.
     /// An empty batch cannot fail *for want of a successful publish*, which is
     /// what makes it the safe carrier.
-    /// It can still be NACKed: the runtime short-circuits the send stage when
+    /// It can still be `NACKed`: the runtime short-circuits the send stage when
     /// its own state storage is latched or a pending checkpoint will not
     /// resolve, which is why `on_nack` re-arms rather than assuming success.
     ///
     /// Static-only instances never arm the flag, so their polls return
     /// `state: None` and the runtime writes no state file at all.
-    pub fn take_dirty_state(&self) -> Option<ConnectorState> {
+    fn take_dirty_state(&self) -> Option<ConnectorState> {
         // `try_lock`, never `lock().await`. `poll()` calls this holding a
         // batch that has already left the bridge, and the SDK drops the poll
         // future on shutdown; an await here would lose those messages
@@ -535,77 +539,79 @@ impl SharedState {
     }
 }
 
-/// Deliberately not `Serialize`. The runtime keeps plugin configuration as raw
+/// Deliberately not `Serialize`.
+///
+/// The runtime keeps plugin configuration as raw
 /// JSON and never serializes this struct, so nothing needs it, and without it
 /// the compiler guarantees a credential cannot be written out by some future
 /// caller. `SecretString` has no `Serialize` impl for exactly that reason.
 #[derive(Debug, Clone, Deserialize)]
-pub struct HttpSourceConfig {
+struct HttpSourceConfig {
     /// Public listener shared by all instances of this plugin; every
     /// instance must configure the identical address.
-    pub listen_addr: String,
+    listen_addr: String,
     /// Management + observability listener; never route it through the
     /// public load balancer.
     #[serde(default = "default_admin_listen_addr")]
-    pub admin_listen_addr: String,
+    admin_listen_addr: String,
     #[serde(default = "default_max_body_size_bytes")]
-    pub max_body_size_bytes: usize,
+    max_body_size_bytes: usize,
     /// Capacity of this instance's HTTP-to-poll bridge, in messages. A full
     /// bridge answers 429.
     #[serde(default = "default_buffer_capacity")]
-    pub buffer_capacity: usize,
+    buffer_capacity: usize,
     /// Maximum messages returned by a single `poll()`.
     #[serde(default = "default_max_batch_size")]
-    pub max_batch_size: usize,
-    /// Omitted to keep retrying NACKed batches; a nonzero value enables the SDK breaker.
+    max_batch_size: usize,
+    /// Omitted to keep retrying `NACKed` batches; a nonzero value enables the SDK breaker.
     #[serde(default)]
-    pub max_consecutive_nacks: Option<u32>,
+    max_consecutive_nacks: Option<u32>,
     /// Path segment exposed as `POST /topics/{topic_path}`. Unset disables
     /// the named path, leaving only secret-path endpoints.
     #[serde(default)]
-    pub topic_path: Option<String>,
+    topic_path: Option<String>,
     /// Identifies this instance in forwarded message headers and on the admin
     /// listener. Defaults to the connector ID: the runtime keeps the connector
     /// key on its own side of the FFI, so the plugin cannot read it.
     #[serde(default)]
-    pub instance_name: Option<String>,
+    instance_name: Option<String>,
     /// Guards the named topic path; unset leaves that path unauthenticated
     /// (for deployments fronted by an authenticating gateway).
     #[serde(default)]
-    pub auth_bearer_token: Option<SecretString>,
+    auth_bearer_token: Option<SecretString>,
     /// Enables `/admin/endpoints`; unset disables dynamic management.
     #[serde(default)]
-    pub management_token: Option<SecretString>,
+    management_token: Option<SecretString>,
     #[serde(default = "default_true")]
-    pub include_http_metadata: bool,
+    include_http_metadata: bool,
     /// HTTP request headers forwarded as Iggy message headers, clamped to
     /// the 255-byte `HeaderValue` limit.
     #[serde(default)]
-    pub forward_headers: Vec<String>,
+    forward_headers: Vec<String>,
     /// Statically configured secret-path endpoints.
     #[serde(default)]
-    pub endpoints: Vec<StaticEndpointConfig>,
+    endpoints: Vec<StaticEndpointConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct StaticEndpointConfig {
-    pub endpoint_id: EndpointId,
+struct StaticEndpointConfig {
+    endpoint_id: EndpointId,
     #[serde(default)]
-    pub auth_type: EndpointAuthType,
+    auth_type: EndpointAuthType,
     #[serde(default)]
-    pub auth_secret: Option<SecretString>,
+    auth_secret: Option<SecretString>,
     #[serde(default = "default_hmac_header")]
-    pub hmac_header: String,
+    hmac_header: String,
     #[serde(default = "default_hmac_prefix")]
-    pub hmac_prefix: String,
+    hmac_prefix: String,
     /// Unix seconds; requests arriving at or after this answer 404.
     #[serde(default)]
-    pub expires_at: Option<u64>,
+    expires_at: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum EndpointAuthType {
+enum EndpointAuthType {
     #[default]
     None,
     Bearer,
@@ -618,7 +624,8 @@ impl EndpointAuthType {
     ///
     /// Returning ring's type directly, rather than mirroring these two variants
     /// into a second enum, is what keeps the two from drifting.
-    pub fn hmac_algorithm(self) -> Option<hmac::Algorithm> {
+    #[must_use]
+    fn hmac_algorithm(self) -> Option<hmac::Algorithm> {
         match self {
             Self::HmacSha256 => Some(hmac::HMAC_SHA256),
             Self::HmacSha1 => Some(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY),
@@ -628,16 +635,105 @@ impl EndpointAuthType {
 }
 
 impl HttpSourceConfig {
+    fn validate_forward_headers(&self) -> Result<(), Error> {
+        for header in &self.forward_headers {
+            let Ok(name) = HeaderName::from_str(header) else {
+                return Err(Error::InvalidConfigValue(format!(
+                    "forward_headers entry '{header}' is not a valid HTTP header name"
+                )));
+            };
+            // Forwarding a reusable credential would copy it onto every
+            // message and into the log Iggy persists. A per-body signature
+            // header is fine; these are not.
+            if name == header::AUTHORIZATION
+                || name == header::PROXY_AUTHORIZATION
+                || name == header::COOKIE
+            {
+                return Err(Error::InvalidConfigValue(format!(
+                    "forward_headers entry '{header}' would copy a credential onto every message"
+                )));
+            }
+            // `message_headers` writes the gateway's own metadata into the
+            // same map first, so forwarding a request header under one of
+            // these keys lets the sender overwrite a value the pipeline
+            // treats as trusted.
+            if matches!(
+                name.as_str(),
+                INSTANCE_HEADER | REMOTE_ADDR_HEADER | RECEIVED_AT_HEADER
+            ) {
+                return Err(Error::InvalidConfigValue(format!(
+                    "forward_headers entry '{header}' is reserved for the gateway's own metadata"
+                )));
+            }
+            if HeaderKey::try_from(header.as_str()).is_err() {
+                return Err(Error::InvalidConfigValue(format!(
+                    "forward_headers entry '{header}' is not a valid Iggy header key"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_endpoints(&self) -> Result<(), Error> {
+        if self.endpoints.len() > MAX_ENDPOINTS {
+            return Err(Error::InvalidConfigValue(format!(
+                "endpoints declares {} entries, more than the {MAX_ENDPOINTS} an instance holds",
+                self.endpoints.len()
+            )));
+        }
+        let mut seen: BTreeSet<&EndpointId> = BTreeSet::new();
+        for endpoint in &self.endpoints {
+            if !seen.insert(&endpoint.endpoint_id) {
+                // The registry is a map, so a second block with the same id
+                // silently last-wins, and a copy-paste whose second copy
+                // carries a weaker auth_type is the one that gets served.
+                return Err(Error::InvalidConfigValue(format!(
+                    "endpoint {} is declared more than once",
+                    endpoint.endpoint_id.log_prefix()
+                )));
+            }
+            // The same rule the management API applies, minus the checks that
+            // only make sense when an endpoint is being created. Written out
+            // here once, the two lists drifted: config admitted an
+            // `auth_type: none` carrying a secret, which then rode into the
+            // state file in clear where nothing reads it.
+            //
+            // `Existing`, so a TOML `expires_at` that has passed is still
+            // admitted. `validate()` runs inside `open()`, and refusing there
+            // would take the whole instance down on the first restart after
+            // that timestamp; the endpoint answers 404 on its own path instead.
+            //
+            // Prefix only in the message, so the operator fixes the endpoint
+            // while keeping the id. The SDK logs this when `open` returns it;
+            // `last_error` carries only that initialization failed.
+            if let Err(reason) = admit_endpoint(
+                endpoint.auth_type,
+                endpoint.auth_secret.as_ref(),
+                &endpoint.hmac_header,
+                &endpoint.hmac_prefix,
+                endpoint.expires_at,
+                Admission::Existing,
+            ) {
+                return Err(Error::InvalidConfigValue(format!(
+                    "endpoint {}: {reason}",
+                    endpoint.endpoint_id.log_prefix()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self.max_consecutive_nacks == Some(0) {
             return Err(Error::InvalidConfigValue(
                 "max_consecutive_nacks must be greater than zero".to_string(),
             ));
         }
-        self.listen_addr.parse::<SocketAddr>().map_err(|error| {
+        let _: SocketAddr = self.listen_addr.parse::<SocketAddr>().map_err(|error| {
             Error::InvalidConfigValue(format!("listen_addr '{}': {error}", self.listen_addr))
         })?;
-        self.admin_listen_addr
+        let _: SocketAddr = self
+            .admin_listen_addr
             .parse::<SocketAddr>()
             .map_err(|error| {
                 Error::InvalidConfigValue(format!(
@@ -684,41 +780,7 @@ impl HttpSourceConfig {
                 )));
             }
         }
-        for header in &self.forward_headers {
-            let Ok(name) = HeaderName::from_str(header) else {
-                return Err(Error::InvalidConfigValue(format!(
-                    "forward_headers entry '{header}' is not a valid HTTP header name"
-                )));
-            };
-            // Forwarding a reusable credential would copy it onto every
-            // message and into the log Iggy persists. A per-body signature
-            // header is fine; these are not.
-            if name == header::AUTHORIZATION
-                || name == header::PROXY_AUTHORIZATION
-                || name == header::COOKIE
-            {
-                return Err(Error::InvalidConfigValue(format!(
-                    "forward_headers entry '{header}' would copy a credential onto every message"
-                )));
-            }
-            // `message_headers` writes the gateway's own metadata into the
-            // same map first, so forwarding a request header under one of
-            // these keys lets the sender overwrite a value the pipeline
-            // treats as trusted.
-            if matches!(
-                name.as_str(),
-                INSTANCE_HEADER | REMOTE_ADDR_HEADER | RECEIVED_AT_HEADER
-            ) {
-                return Err(Error::InvalidConfigValue(format!(
-                    "forward_headers entry '{header}' is reserved for the gateway's own metadata"
-                )));
-            }
-            if HeaderKey::try_from(header.as_str()).is_err() {
-                return Err(Error::InvalidConfigValue(format!(
-                    "forward_headers entry '{header}' is not a valid Iggy header key"
-                )));
-            }
-        }
+        self.validate_forward_headers()?;
         if let Some(topic_path) = &self.topic_path
             && (topic_path.is_empty() || topic_path.contains('/'))
         {
@@ -752,57 +814,13 @@ impl HttpSourceConfig {
         // something the operator can edit before the instance starts.
         // `restore` only warns about the same ceiling, since a state file is
         // not.
-        if self.endpoints.len() > MAX_ENDPOINTS {
-            return Err(Error::InvalidConfigValue(format!(
-                "endpoints declares {} entries, more than the {MAX_ENDPOINTS} an instance holds",
-                self.endpoints.len()
-            )));
-        }
-        let mut seen: BTreeSet<&EndpointId> = BTreeSet::new();
-        for endpoint in &self.endpoints {
-            if !seen.insert(&endpoint.endpoint_id) {
-                // The registry is a map, so a second block with the same id
-                // silently last-wins, and a copy-paste whose second copy
-                // carries a weaker auth_type is the one that gets served.
-                return Err(Error::InvalidConfigValue(format!(
-                    "endpoint {} is declared more than once",
-                    endpoint.endpoint_id.log_prefix()
-                )));
-            }
-            // The same rule the management API applies, minus the checks that
-            // only make sense when an endpoint is being created. Written out
-            // here once, the two lists drifted: config admitted an
-            // `auth_type: none` carrying a secret, which then rode into the
-            // state file in clear where nothing reads it.
-            //
-            // `Existing`, so a TOML `expires_at` that has passed is still
-            // admitted. `validate()` runs inside `open()`, and refusing there
-            // would take the whole instance down on the first restart after
-            // that timestamp; the endpoint answers 404 on its own path instead.
-            //
-            // Prefix only in the message, so the operator fixes the endpoint
-            // while keeping the id. The SDK logs this when `open` returns it;
-            // `last_error` carries only that initialization failed.
-            if let Err(reason) = admit_endpoint(
-                endpoint.auth_type,
-                &endpoint.auth_secret,
-                &endpoint.hmac_header,
-                &endpoint.hmac_prefix,
-                endpoint.expires_at,
-                Admission::Existing,
-            ) {
-                return Err(Error::InvalidConfigValue(format!(
-                    "endpoint {}: {reason}",
-                    endpoint.endpoint_id.log_prefix()
-                )));
-            }
-        }
+        self.validate_endpoints()?;
         Ok(())
     }
 }
 
 impl HttpSource {
-    pub fn new(id: u32, config: HttpSourceConfig, state: Option<ConnectorState>) -> Self {
+    fn new(id: u32, config: HttpSourceConfig, state: Option<ConnectorState>) -> Self {
         // Clamped rather than rejected: `new` cannot fail, and an unchecked
         // value reaches crossfire before `open` runs. `validate` still rejects
         // it, so the operator learns from the refusal the SDK logs rather than
@@ -859,7 +877,7 @@ impl HttpSource {
             state_flush: Arc::new(Notify::new()),
             state_flush_nacks: AtomicU32::new(0),
         };
-        HttpSource {
+        Self {
             shared: Arc::new(shared),
             receiver: Mutex::new(receiver),
             staged: StdMutex::new(None),
@@ -894,17 +912,19 @@ impl HttpSource {
 
     /// Re-emits the unacknowledged batch, if one is waiting.
     fn staged_batch(&self) -> Option<ProducedMessages> {
-        let staged = self.lock_staged();
-        let staged = staged.as_ref()?;
+        let guard = self.lock_staged();
+        let staged = guard.as_ref()?;
         debug!(
             "Replaying {} unacknowledged messages after {} NACK(s) for {CONNECTOR_NAME} connector ID: {}",
             staged.messages.len(),
             staged.nacks,
             self.shared.id
         );
+        let messages = staged.messages.iter().cloned().map(Into::into).collect();
+        drop(guard);
         Some(ProducedMessages {
             schema: Schema::Raw,
-            messages: staged.messages.iter().cloned().map(Into::into).collect(),
+            messages,
             // State rides an empty batch only, and a replay is never empty.
             state: None,
         })
@@ -934,8 +954,8 @@ impl HttpSource {
     ///
     /// Malformed work is rejected before enqueueing, but downstream failures
     /// can still leave an accepted batch replaying indefinitely. Readiness
-    /// fails once it has been NACKed longer than the liveness window.
-    fn on_nack(&self) -> Result<(), Error> {
+    /// fails once it has been `NACKed` longer than the liveness window.
+    fn on_nack(&self) {
         let mut staged = self.lock_staged();
         let Some(batch) = staged.as_mut() else {
             drop(staged);
@@ -950,14 +970,13 @@ impl HttpSource {
             // contended, it re-posted the permit itself, and if nothing was
             // dirty there is nothing to retry.
             if !self.last_batch_carried_state.load(Ordering::Acquire) {
-                return Ok(());
+                return;
             }
-            let _ = self.shared.state_nack_since.compare_exchange(
-                0,
-                unix_now_seconds(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let _: Option<u64> = self
+                .shared
+                .state_nack_since
+                .compare_exchange(0, unix_now_seconds(), Ordering::AcqRel, Ordering::Acquire)
+                .ok();
             // `take_dirty_state` already cleared the flag, so re-arming here is
             // the only thing that stops a revocation being lost while the API
             // reports it durable. This is load-bearing, not defensive.
@@ -966,23 +985,21 @@ impl HttpSource {
                 "Runtime NACKed the state flush for {CONNECTOR_NAME} connector ID: {}, re-arming it",
                 self.shared.id
             );
-            return Ok(());
+            return;
         };
         batch.nacks += 1;
         let nacks = batch.nacks;
         let count = batch.messages.len();
         drop(staged);
-        let _ = self.shared.staged_nack_since.compare_exchange(
-            0,
-            unix_now_seconds(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _: Option<u64> = self
+            .shared
+            .staged_nack_since
+            .compare_exchange(0, unix_now_seconds(), Ordering::AcqRel, Ordering::Acquire)
+            .ok();
         warn!(
             "Runtime NACKed {count} messages ({nacks} so far) for {CONNECTOR_NAME} connector ID: {}",
             self.shared.id
         );
-        Ok(())
     }
 }
 
@@ -1053,18 +1070,18 @@ impl Source for HttpSource {
         let flush_arm_won = if traffic_first {
             tokio::select! {
                 biased;
-                received = receiver.recv() => {
-                    drain_bridge(&receiver, received, max_batch_size, &mut queued);
+                first = receiver.recv() => {
+                    drain_bridge(&receiver, first, max_batch_size, &mut queued);
                     false
                 }
-                _ = self.shared.state_flush.notified() => true,
+                () = self.shared.state_flush.notified() => true,
             }
         } else {
             tokio::select! {
                 biased;
-                _ = self.shared.state_flush.notified() => true,
-                received = receiver.recv() => {
-                    drain_bridge(&receiver, received, max_batch_size, &mut queued);
+                () = self.shared.state_flush.notified() => true,
+                first = receiver.recv() => {
+                    drain_bridge(&receiver, first, max_batch_size, &mut queued);
                     false
                 }
             }
@@ -1099,9 +1116,11 @@ impl Source for HttpSource {
 
         self.last_batch_carried_state
             .store(state.is_some(), Ordering::Release);
+        let messages = self.stage(queued);
+        drop(receiver);
         Ok(ProducedMessages {
             schema: Schema::Raw,
-            messages: self.stage(queued),
+            messages,
             state,
         })
     }
@@ -1119,7 +1138,7 @@ impl Source for HttpSource {
     async fn on_batch_result(&self, result: source::SourceBatchResult) -> Result<(), Error> {
         match result {
             source::SourceBatchResult::Ack => {
-                self.lock_staged().take();
+                let _: Option<_> = self.lock_staged().take();
                 self.shared.staged_nack_since.store(0, Ordering::Release);
                 // Only the batch that carried the flush clears its backoff,
                 // the same rule `on_nack` already applies. Clearing on every
@@ -1141,7 +1160,10 @@ impl Source for HttpSource {
                 }
                 Ok(())
             }
-            source::SourceBatchResult::Nack => self.on_nack(),
+            source::SourceBatchResult::Nack => {
+                self.on_nack();
+                Ok(())
+            }
         }
     }
 
@@ -1149,16 +1171,19 @@ impl Source for HttpSource {
         // Counted before `leave`, which is what folds it into
         // `http_source_dropped_on_close_total` alongside the bridge. Leaving it
         // to a log line under-reported shutdown loss by up to `max_batch_size`.
-        let staged_dropped = match self.lock_staged().take() {
-            Some(staged) => {
-                warn!(
-                    "Dropping {} unacknowledged messages for {CONNECTOR_NAME} connector ID: {}",
-                    staged.messages.len(),
-                    self.shared.id
-                );
-                staged.messages.len() as u64
+        let staged_dropped = {
+            let mut guard = self.lock_staged();
+            match guard.take() {
+                Some(staged) => {
+                    warn!(
+                        "Dropping {} unacknowledged messages for {CONNECTOR_NAME} connector ID: {}",
+                        staged.messages.len(),
+                        self.shared.id
+                    );
+                    staged.messages.len() as u64
+                }
+                None => 0,
             }
-            None => 0,
         };
         // A mutation made after the last poll never reached the runtime, and
         // there is no poll left to carry it. The endpoint is live again after
@@ -1201,15 +1226,15 @@ fn default_admin_listen_addr() -> String {
     DEFAULT_ADMIN_LISTEN_ADDR.to_string()
 }
 
-fn default_max_body_size_bytes() -> usize {
+const fn default_max_body_size_bytes() -> usize {
     DEFAULT_MAX_BODY_SIZE_BYTES
 }
 
-fn default_buffer_capacity() -> usize {
+const fn default_buffer_capacity() -> usize {
     DEFAULT_BUFFER_CAPACITY
 }
 
-fn default_max_batch_size() -> usize {
+const fn default_max_batch_size() -> usize {
     DEFAULT_MAX_BATCH_SIZE
 }
 
@@ -1221,7 +1246,7 @@ fn default_hmac_prefix() -> String {
     DEFAULT_HMAC_PREFIX.to_string()
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -1297,7 +1322,7 @@ pub(crate) mod test_support {
         // Marked as having polled, because these fixtures exist to be
         // projected into a route table and an instance that has never polled
         // contributes none.
-        source.shared.claim_first_poll();
+        let _: bool = source.shared.claim_first_poll();
         Arc::clone(&source.shared)
     }
 
@@ -1313,13 +1338,17 @@ pub(crate) mod test_support {
         endpoint_ids: &[&str],
     ) -> (Arc<SharedState>, HttpSource) {
         let source = HttpSource::new(id, config(topic_path, endpoint_ids), None);
-        source.shared.claim_first_poll();
+        let _: bool = source.shared.claim_first_poll();
         let shared = Arc::clone(&source.shared);
         (shared, source)
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Fixtures exercise state transitions and check the resulting routes and responses"
+)]
 mod tests {
     use super::*;
     use crate::test_support::{ENDPOINT_ONE, ENDPOINT_TWO};
@@ -1345,7 +1374,7 @@ mod tests {
         assert!(config.topic_path.is_none());
         assert!(config.auth_bearer_token.is_none());
         assert!(config.management_token.is_none());
-        assert!(config.forward_headers.is_empty());
+        assert_eq!(config.forward_headers, [] as [std::string::String; 0]);
         assert!(config.endpoints.is_empty());
     }
 
@@ -1384,18 +1413,14 @@ mod tests {
         let source = HttpSource::new(1, parse(minimal_config_json()), None);
         source.shared.poll_active.store(true, Ordering::Release);
         source.stage(vec![queued("event")]);
-        source
-            .on_nack()
-            .expect("NACK should retain the staged batch");
+        source.on_nack();
         assert_ne!(source.shared.staged_nack_since.load(Ordering::Acquire), 0);
         source
             .shared
             .staged_nack_since
             .store(100, Ordering::Release);
 
-        source
-            .on_nack()
-            .expect("a repeated NACK should retain the staged batch");
+        source.on_nack();
         assert_eq!(source.shared.staged_nack_since.load(Ordering::Acquire), 100);
 
         assert!(source.shared.poll_is_live(100 + POLL_LIVENESS_SECONDS));

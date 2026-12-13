@@ -30,7 +30,7 @@ const EMQX_IMAGE: &str = "docker.io/emqx/emqx";
 const EMQX_TAG: &str = "5.8.8";
 const EMQX_MQTT_PORT: u16 = 1883;
 const EMQX_DASHBOARD_PORT: u16 = 18083;
-const EMQX_START_ATTEMPTS: usize = 240;
+const EMQX_START_ATTEMPTS: u32 = 240;
 const EMQX_START_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const MQTT_USERNAME: &str = "iggy-mqtt-user";
 pub(super) const MQTT_PASSWORD: &str = "iggy-mqtt-password";
@@ -59,8 +59,7 @@ pub(super) const ENV_SOURCE_INCLUDE_METADATA: &str =
 pub(super) const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PATH";
 
 pub(super) struct MqttBrokerContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub(super) broker_url: String,
     dashboard_url: String,
 }
@@ -113,7 +112,7 @@ impl MqttBrokerContainer {
         wait_for_mqtt(&broker_url, MQTT_USERNAME, MQTT_PASSWORD).await?;
 
         Ok(Self {
-            container,
+            _container: container,
             broker_url,
             dashboard_url,
         })
@@ -150,7 +149,7 @@ impl MqttBrokerContainer {
         let client_url = format!("{}/api/v5/clients/{client_id}", self.dashboard_url);
         let client = reqwest::Client::new();
 
-        timeout(EMQX_START_INTERVAL * EMQX_START_ATTEMPTS as u32, async {
+        timeout(EMQX_START_INTERVAL * EMQX_START_ATTEMPTS, async {
             for _ in 0..EMQX_START_ATTEMPTS {
                 if let Ok(response) = client.get(&client_url).bearer_auth(&token).send().await
                     && response.status().is_success()
@@ -175,7 +174,7 @@ impl MqttBrokerContainer {
 async fn wait_for_dashboard_token(dashboard_url: &str) -> Result<String, TestBinaryError> {
     let client = reqwest::Client::new();
     let login_url = format!("{dashboard_url}/api/v5/login");
-    let token = timeout(EMQX_START_INTERVAL * EMQX_START_ATTEMPTS as u32, async {
+    let token = timeout(EMQX_START_INTERVAL * EMQX_START_ATTEMPTS, async {
         for _ in 0..EMQX_START_ATTEMPTS {
             if let Ok(response) = client
                 .post(&login_url)
@@ -245,7 +244,7 @@ async fn wait_for_mqtt(
     username: &str,
     password: &str,
 ) -> Result<(), TestBinaryError> {
-    let deadline = EMQX_START_INTERVAL * EMQX_START_ATTEMPTS as u32;
+    let deadline = EMQX_START_INTERVAL * EMQX_START_ATTEMPTS;
 
     timeout(deadline, async {
         for _ in 0..EMQX_START_ATTEMPTS {

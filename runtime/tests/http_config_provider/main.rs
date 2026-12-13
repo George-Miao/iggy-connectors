@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Loads and updates plugin configuration over HTTP.
+
+#![expect(
+    unused_results,
+    reason = "Test setup fails fast and assertions check the final runtime state"
+)]
+
 mod direct_responses;
 mod fixtures;
 mod wrapped_responses;

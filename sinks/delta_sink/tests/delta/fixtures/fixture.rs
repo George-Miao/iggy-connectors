@@ -75,10 +75,11 @@ async fn count_rows(
     let total = batch
         .column_by_name("num_records")
         .and_then(|col| col.as_any().downcast_ref::<Int64Array>())
-        .map(|arr| arr.iter().flatten().sum::<i64>() as usize)
-        .unwrap_or(0);
+        .map_or(0, |arr| arr.iter().flatten().sum::<i64>());
 
-    Ok(total)
+    usize::try_from(total).map_err(|_| TestBinaryError::InvalidState {
+        message: format!("Invalid Delta row count {total}"),
+    })
 }
 
 async fn wait_for_row_count(
@@ -257,8 +258,7 @@ impl TestFixture for DeltaCorruptedLogFixture {
 }
 
 pub struct DeltaS3Fixture {
-    #[allow(dead_code)]
-    floci: FlociContainer,
+    _floci: FlociContainer,
     floci_endpoint: String,
 }
 
@@ -330,7 +330,7 @@ impl TestFixture for DeltaS3Fixture {
         info!("Delta S3 fixture ready with Floci at {floci_endpoint}");
 
         Ok(Self {
-            floci,
+            _floci: floci,
             floci_endpoint,
         })
     }
@@ -380,7 +380,7 @@ impl TestFixture for DeltaS3NoTableFixture {
 
         Ok(Self {
             inner: DeltaS3Fixture {
-                floci,
+                _floci: floci,
                 floci_endpoint,
             },
         })
@@ -407,7 +407,7 @@ impl TestFixture for DeltaS3NoBucketFixture {
 
         Ok(Self {
             inner: DeltaS3Fixture {
-                floci,
+                _floci: floci,
                 floci_endpoint,
             },
         })

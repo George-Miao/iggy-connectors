@@ -63,7 +63,11 @@ pub async fn execute_truncate(client: &Client, stmt: &ParsedStatement) -> PgWire
 
 fn truncate_targets(ast: &SqlStatement) -> Vec<String> {
     if let SqlStatement::Truncate(trunc) = ast {
-        trunc.table_names.iter().map(|t| t.to_string()).collect()
+        trunc
+            .table_names
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
     } else {
         vec![]
     }
@@ -73,5 +77,5 @@ fn ddl_lock_key(sql: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     sql.hash(&mut hasher);
-    hasher.finish() as i64
+    hasher.finish().cast_signed()
 }

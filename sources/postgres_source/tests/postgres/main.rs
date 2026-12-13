@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises PostgreSQL polling, replication and recovery.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod pgoutput;
 mod pgoutput_bench;

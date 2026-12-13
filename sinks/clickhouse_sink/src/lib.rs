@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Serializes message batches for HTTP inserts into `ClickHouse`.
+
 use iggy_connector_sdk::{Error, sink_connector};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -37,26 +39,26 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY_SECS: u64 = 1;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ClickHouseSinkConfig {
-    pub url: String,
-    pub database: Option<String>,
-    pub username: Option<String>,
-    pub password: Option<SecretString>,
-    pub table: String,
-    /// "json_each_row" (default), "row_binary", or "string"
-    pub insert_format: Option<InsertFormat>,
-    /// "json_each_row" (default), "csv", or "tsv" — only used when insert_format = "string"
-    pub string_format: Option<StringFormat>,
-    pub timeout_seconds: Option<u64>,
-    pub max_retries: Option<u32>,
+struct ClickHouseSinkConfig {
+    url: String,
+    database: Option<String>,
+    username: Option<String>,
+    password: Option<SecretString>,
+    table: String,
+    /// "`json_each_row`" (default), "`row_binary`", or "string"
+    insert_format: Option<InsertFormat>,
+    /// "`json_each_row`" (default), "csv", or "tsv" — only used when `insert_format` = "string"
+    string_format: Option<StringFormat>,
+    timeout_seconds: Option<u64>,
+    max_retries: Option<u32>,
     /// Delay between retry attempts, in seconds.
-    pub retry_delay: Option<u64>,
-    pub verbose_logging: Option<bool>,
+    retry_delay: Option<u64>,
+    verbose_logging: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InsertFormat {
+enum InsertFormat {
     #[default]
     JsonEachRow,
     RowBinary,
@@ -65,18 +67,19 @@ pub enum InsertFormat {
 }
 
 impl InsertFormat {
-    pub fn clickhouse_format_name(&self, string_fmt: StringFormat) -> &'static str {
+    #[must_use]
+    const fn clickhouse_format_name(self, string_fmt: StringFormat) -> &'static str {
         match self {
-            InsertFormat::JsonEachRow => "JSONEachRow",
-            InsertFormat::RowBinary => "RowBinaryWithDefaults",
-            InsertFormat::StringPassthrough => string_fmt.clickhouse_format_name(),
+            Self::JsonEachRow => "JSONEachRow",
+            Self::RowBinary => "RowBinaryWithDefaults",
+            Self::StringPassthrough => string_fmt.clickhouse_format_name(),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StringFormat {
+enum StringFormat {
     #[default]
     JsonEachRow,
     Csv,
@@ -84,18 +87,20 @@ pub enum StringFormat {
 }
 
 impl StringFormat {
-    pub fn clickhouse_format_name(&self) -> &'static str {
+    #[must_use]
+    const fn clickhouse_format_name(self) -> &'static str {
         match self {
-            StringFormat::JsonEachRow => "JSONEachRow",
-            StringFormat::Csv => "CSV",
-            StringFormat::Tsv => "TSV",
+            Self::JsonEachRow => "JSONEachRow",
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
         }
     }
 
     /// Whether this format uses a trailing newline as the row delimiter.
-    pub fn requires_newline(&self) -> bool {
+    #[must_use]
+    const fn requires_newline(self) -> bool {
         match self {
-            StringFormat::JsonEachRow | StringFormat::Csv | StringFormat::Tsv => true,
+            Self::JsonEachRow | Self::Csv | Self::Tsv => true,
         }
     }
 }
@@ -106,7 +111,7 @@ struct State {
 }
 
 #[derive(Debug)]
-pub struct ClickHouseSink {
+struct ClickHouseSink {
     id: u32,
     config: ClickHouseSinkConfig,
     client: Option<client::ClickHouseClient>,
@@ -118,13 +123,14 @@ pub struct ClickHouseSink {
 }
 
 impl ClickHouseSink {
-    pub fn new(id: u32, config: ClickHouseSinkConfig) -> Self {
+    #[must_use]
+    fn new(id: u32, config: ClickHouseSinkConfig) -> Self {
         let insert_format = config.insert_format.unwrap_or_default();
         let string_format = config.string_format.unwrap_or_default();
         let retry_delay =
             Duration::from_secs(config.retry_delay.unwrap_or(DEFAULT_RETRY_DELAY_SECS));
 
-        ClickHouseSink {
+        Self {
             id,
             config,
             client: None,
@@ -138,23 +144,22 @@ impl ClickHouseSink {
         }
     }
 
-    pub fn database(&self) -> &str {
+    fn database(&self) -> &str {
         self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE)
     }
 
-    pub fn username(&self) -> &str {
+    fn username(&self) -> &str {
         self.config.username.as_deref().unwrap_or(DEFAULT_USERNAME)
     }
 
-    pub fn password(&self) -> &str {
+    fn password(&self) -> &str {
         self.config
             .password
             .as_ref()
-            .map(|s| s.expose_secret())
-            .unwrap_or(DEFAULT_PASSWORD)
+            .map_or(DEFAULT_PASSWORD, secrecy::ExposeSecret::expose_secret)
     }
 
-    pub fn timeout(&self) -> Duration {
+    fn timeout(&self) -> Duration {
         Duration::from_secs(
             self.config
                 .timeout_seconds
@@ -162,11 +167,11 @@ impl ClickHouseSink {
         )
     }
 
-    pub fn max_retries(&self) -> u32 {
+    fn max_retries(&self) -> u32 {
         self.config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES)
     }
 
-    pub fn verbose(&self) -> bool {
+    fn verbose(&self) -> bool {
         self.config.verbose_logging.unwrap_or(false)
     }
 

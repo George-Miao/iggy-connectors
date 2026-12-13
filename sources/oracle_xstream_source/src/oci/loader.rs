@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unsafe_code,
+    reason = "OCI symbols keep their library alive and use the declared C ABI"
+)]
+
 use std::ffi::c_void;
 
 use libloading::Library;
@@ -101,7 +106,7 @@ fn symbol<T: Copy>(library: &Library, path: &str, name: &str) -> Result<T, Strea
         })
 }
 
-fn default_library_name() -> &'static str {
+const fn default_library_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "libclntsh.dylib"
     } else if cfg!(target_os = "windows") {

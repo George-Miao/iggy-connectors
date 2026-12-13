@@ -20,15 +20,21 @@
 //! CSV output (`output_format = "csv"`): JSON parsing on the BE is more expensive
 //! than CSV, so CSV can load the same data faster.
 //!
-//! `#[ignore]`d — it boots/reuses a real Doris container and is run on demand:
-//!   cargo test -p iggy_connector_doris_sink --test doris -- --ignored \
-//!     doris_stream_load_format_bench
+//! This ignored benchmark needs a running Doris container.
 //!
 //! It drives loads with the same manual reqwest PUT the dedupe test uses (so it
 //! owns the format headers and compares apples to apples) rather than through
 //! the connector. It asserts only that both formats load exactly N rows; the
 //! json-vs-csv timing delta is reported, never asserted (it is environment
 //! dependent and would flake).
+
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    reason = "The two benchmark runs check their responses and fail on setup errors. CSV writes target an in-memory buffer."
+)]
 
 use crate::fixtures::{DorisOps, DorisSinkFixture};
 use iggy_connector_testing::{TestMessage, create_test_messages};
@@ -91,7 +97,6 @@ async fn truncate(pool: &MySqlPool, db: &str, table: &str) {
         .expect("truncate bench table");
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn stream_load(
     http: &reqwest::Client,
     fe_url: &str,
@@ -181,6 +186,7 @@ async fn bench_json_vs_csv_stream_load(_harness: &TestHarness, fixture: DorisSin
 
     // Discarded warmup so the first cold load doesn't bias either format.
     truncate(&pool, db, "bench_json").await;
+    let expected_rows = i64::try_from(BENCH_ROWS).expect("benchmark size fits i64");
     let warmup = stream_load(
         &http,
         &fe,
@@ -193,7 +199,7 @@ async fn bench_json_vs_csv_stream_load(_harness: &TestHarness, fixture: DorisSin
     .await;
     assert_eq!(warmup.status, "Success", "warmup load failed: {warmup:?}");
     fixture
-        .wait_for_rows(db, "bench_json", BENCH_ROWS as i64)
+        .wait_for_rows(db, "bench_json", expected_rows)
         .await
         .expect("warmup rows");
 
@@ -218,10 +224,10 @@ async fn bench_json_vs_csv_stream_load(_harness: &TestHarness, fixture: DorisSin
             json.clone(),
         )
         .await;
-        let wall = start.elapsed().as_millis() as i64;
+        let wall = i64::try_from(start.elapsed().as_millis()).expect("benchmark duration fits i64");
         assert_eq!(r.status, "Success", "json load failed: {r:?}");
         fixture
-            .wait_for_rows(db, "bench_json", BENCH_ROWS as i64)
+            .wait_for_rows(db, "bench_json", expected_rows)
             .await
             .expect("json rows");
         json_load_ms.push(r.load_time_ms);
@@ -239,10 +245,10 @@ async fn bench_json_vs_csv_stream_load(_harness: &TestHarness, fixture: DorisSin
             csv.clone(),
         )
         .await;
-        let wall = start.elapsed().as_millis() as i64;
+        let wall = i64::try_from(start.elapsed().as_millis()).expect("benchmark duration fits i64");
         assert_eq!(r.status, "Success", "csv load failed: {r:?}");
         fixture
-            .wait_for_rows(db, "bench_csv", BENCH_ROWS as i64)
+            .wait_for_rows(db, "bench_csv", expected_rows)
             .await
             .expect("csv rows");
         csv_load_ms.push(r.load_time_ms);
@@ -264,6 +270,10 @@ async fn bench_json_vs_csv_stream_load(_harness: &TestHarness, fixture: DorisSin
         "  CSV : server LoadTimeMs={csv_load}  client_wall={csv_wall}ms  body={csv_bytes} bytes"
     );
     let server_delta = json_load - csv_load;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "The benchmark reports the relative difference rounded to whole percentages"
+    )]
     let server_pct = if json_load > 0 {
         100.0 * server_delta as f64 / json_load as f64
     } else {

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Failure classification for BigQuery calls.
+//! Failure classification for `BigQuery` calls.
 //!
 //! Only transient failures are retried. Retrying a permanent one (bad
 //! schema, missing permission) cannot succeed and only delays the error.
@@ -29,7 +29,7 @@ use iggy_connector_sdk::Error;
 /// of this type: they are an expected outcome the caller handles by
 /// dropping the reported rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AppendError {
+pub enum AppendError {
     /// The call failed, or the response carried an error status.
     Rpc { code: Code, message: String },
     /// Append was attempted before the write stream was initialized.
@@ -40,35 +40,35 @@ pub(crate) enum AppendError {
 
 /// A `tables.get` call that did not return a usable schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TableError {
+pub enum TableError {
     Http { status: u16, body: String },
     Transport(String),
     Token(String),
 }
 
 impl AppendError {
-    pub(crate) fn is_retryable(&self) -> bool {
+    pub(crate) const fn is_retryable(&self) -> bool {
         match self {
-            AppendError::Rpc { code, .. } => is_retryable_code(*code),
+            Self::Rpc { code, .. } => is_retryable_code(*code),
             // The append may or may not have landed. Retrying risks a
             // duplicate, which the delivery guarantees allow.
-            AppendError::ResponseStreamClosed => true,
-            AppendError::MissingStream => false,
+            Self::ResponseStreamClosed => true,
+            Self::MissingStream => false,
         }
     }
 }
 
 impl TableError {
-    pub(crate) fn is_retryable(&self) -> bool {
+    pub(crate) const fn is_retryable(&self) -> bool {
         match self {
-            TableError::Http { status, .. } => *status == 429 || *status >= 500,
-            TableError::Transport(_) | TableError::Token(_) => true,
+            Self::Http { status, .. } => *status == 429 || *status >= 500,
+            Self::Transport(_) | Self::Token(_) => true,
         }
     }
 }
 
 /// gRPC codes retried for connection, timeout, capacity and token failures.
-pub(crate) fn is_retryable_code(code: Code) -> bool {
+pub const fn is_retryable_code(code: Code) -> bool {
     matches!(
         code,
         Code::Unavailable
@@ -84,7 +84,7 @@ pub(crate) fn is_retryable_code(code: Code) -> bool {
 
 impl From<Status> for AppendError {
     fn from(status: Status) -> Self {
-        AppendError::Rpc {
+        Self::Rpc {
             code: status.code(),
             message: status.message().to_owned(),
         }
@@ -94,9 +94,9 @@ impl From<Status> for AppendError {
 impl From<AppendError> for Error {
     fn from(error: AppendError) -> Self {
         if error.is_retryable() {
-            Error::CannotStoreData(error.to_string())
+            Self::CannotStoreData(error.to_string())
         } else {
-            Error::PermanentHttpError(error.to_string())
+            Self::PermanentHttpError(error.to_string())
         }
     }
 }
@@ -104,9 +104,9 @@ impl From<AppendError> for Error {
 impl fmt::Display for AppendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppendError::Rpc { code, message } => write!(f, "AppendRows {code:?}: {message}"),
-            AppendError::MissingStream => write!(f, "AppendRows write stream is not initialized"),
-            AppendError::ResponseStreamClosed => {
+            Self::Rpc { code, message } => write!(f, "AppendRows {code:?}: {message}"),
+            Self::MissingStream => write!(f, "AppendRows write stream is not initialized"),
+            Self::ResponseStreamClosed => {
                 write!(f, "AppendRows stream closed without a response")
             }
         }
@@ -116,11 +116,11 @@ impl fmt::Display for AppendError {
 impl fmt::Display for TableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TableError::Http { status, body } => {
+            Self::Http { status, body } => {
                 write!(f, "tables.get returned HTTP {status}: {body}")
             }
-            TableError::Transport(reason) => write!(f, "tables.get failed: {reason}"),
-            TableError::Token(reason) => write!(f, "cannot obtain an access token: {reason}"),
+            Self::Transport(reason) => write!(f, "tables.get failed: {reason}"),
+            Self::Token(reason) => write!(f, "cannot obtain an access token: {reason}"),
         }
     }
 }

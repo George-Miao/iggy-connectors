@@ -24,14 +24,17 @@ use std::time::Duration;
 const DEFAULT_BATCH_SIZE: NonZeroU32 = NonZeroU32::new(100).unwrap();
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Destination, transaction and payload options for the SQLite sink.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawSqliteSinkConfig")]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "These settings are independent switches"
 )]
 pub struct SqliteSinkConfig {
+    /// File to open for the lifetime of the sink.
     pub database_path: DatabasePath,
+    /// Destination table, treated as a single identifier.
     pub target_table: TableName,
 
     /// SQLite journal mode. If omitted, keep the database's current mode.
@@ -114,6 +117,7 @@ impl TryFrom<RawSqliteSinkConfig> for SqliteSinkConfig {
     }
 }
 
+/// A persistent file path that excludes SQLite URIs and in-memory databases.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "PathBuf")]
 pub struct DatabasePath(PathBuf);
@@ -141,6 +145,7 @@ impl DatabasePath {
     }
 }
 
+/// A nonempty SQLite table identifier without NUL characters.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct TableName(String);
@@ -170,15 +175,18 @@ impl TableName {
     }
 }
 
+/// SQLite transaction journal mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalMode {
+    /// Delete the rollback journal after each commit.
     Delete,
+    /// Use a write-ahead log.
     Wal,
 }
 
 impl JournalMode {
-    pub(super) fn pragma_value(self) -> &'static str {
+    pub(super) const fn pragma_value(self) -> &'static str {
         match self {
             Self::Delete => "delete",
             Self::Wal => "wal",
@@ -186,16 +194,20 @@ impl JournalMode {
     }
 }
 
+/// SQLite synchronization policy for writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Synchronous {
+    /// Use the normal synchronization points for the journal mode.
     Normal,
+    /// Request full synchronization at commit.
     Full,
+    /// Also sync the directory after deletion of the rollback journal.
     Extra,
 }
 
 impl Synchronous {
-    pub(super) fn pragma_value(self) -> &'static str {
+    pub(super) const fn pragma_value(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Full => "full",
@@ -204,6 +216,7 @@ impl Synchronous {
     }
 }
 
+/// Lock wait time in whole milliseconds within SQLite's signed 32-bit range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct BusyTimeout(Duration);
@@ -241,16 +254,20 @@ impl Default for BusyTimeout {
 }
 
 impl BusyTimeout {
-    pub(super) fn duration(self) -> Duration {
+    pub(super) const fn duration(self) -> Duration {
         self.0
     }
 }
 
+/// Resources the sink can create when it opens the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreationPolicy {
+    /// Require both the database and table to exist.
     #[default]
     ExistingOnly,
+    /// Create the table in an existing database if necessary.
     CreateTable,
+    /// Create either the database or table if absent.
     CreateDbAndTable,
 }
 
@@ -274,16 +291,24 @@ impl CreationPolicy {
     }
 }
 
+/// Representation of the message payload in SQLite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PayloadFormat {
+    /// Store the raw bytes.
     #[default]
     Blob,
+    /// Store a JSON document as text.
     Json,
+    /// Store UTF-8 text.
     Text,
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Each case deserializes a separate configuration"
+)]
 mod tests {
     use super::*;
 

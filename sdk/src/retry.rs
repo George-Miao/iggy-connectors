@@ -72,6 +72,8 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
+    /// Open the circuit after the given failure threshold for the specified cooldown.
+    #[must_use]
     pub fn new(threshold: u32, cool_down: Duration) -> Self {
         Self {
             threshold,
@@ -97,6 +99,10 @@ impl CircuitBreaker {
 
     /// Called after all retries for one operation have failed. May open the
     /// circuit once the failure count reaches the configured threshold.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the state transition and its log entry ordered across concurrent calls"
+    )]
     pub async fn record_failure(&self) {
         let mut s = self.state.lock().await;
         s.consecutive_failures = s.consecutive_failures.saturating_add(1);
@@ -114,6 +120,10 @@ impl CircuitBreaker {
     /// Returns `true` if the circuit is open (callers should skip the
     /// operation). Transitions to half-open automatically once the cool-down
     /// has elapsed.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the state transition and its log entry ordered across concurrent calls"
+    )]
     pub async fn is_open(&self) -> bool {
         let mut s = self.state.lock().await;
         match s.open_until {
@@ -134,15 +144,14 @@ impl CircuitBreaker {
 // Duration / backoff helpers
 // ---------------------------------------------------------------------------
 
-/// Parse a human-readable duration string (e.g. `"5s"`, `"1m30s"`) using
-/// [`humantime`]. Falls back to 1 second if parsing fails, and emits a
-/// `warn!` so misconfigured values (e.g. `"5sec"` instead of `"5s"`) are
-/// visible in logs rather than silently causing unexpected retry timing.
+/// Parse a duration using `humantime`, falling back to one second on failure.
+///
+/// Only invalid operator-supplied values produce a warning.
+#[must_use]
 pub fn parse_duration(value: Option<&str>, default_value: &str) -> Duration {
     let raw = value.unwrap_or(default_value);
-    HumanDuration::from_str(raw)
-        .map(|d| d.into())
-        .unwrap_or_else(|e| {
+    HumanDuration::from_str(raw).map_or_else(
+        |e| {
             // Only warn when the caller supplied a bad value; a bad
             // default_value is a programming error caught in tests, not a
             // runtime config issue worth alarming operators about.
@@ -154,7 +163,9 @@ pub fn parse_duration(value: Option<&str>, default_value: &str) -> Duration {
                 );
             }
             Duration::from_secs(1)
-        })
+        },
+        std::convert::Into::into,
+    )
 }
 
 /// True exponential backoff: `base × 2^attempt`, capped at `max_delay`.
@@ -162,11 +173,12 @@ pub fn parse_duration(value: Option<&str>, default_value: &str) -> Duration {
 /// `attempt` is 0-based. Retry loops count from 1, so passing their counter
 /// here makes the first retry wait twice `base`; use [`retry_backoff`], which
 /// takes a 1-based retry number and applies jitter and the cap.
+#[must_use]
 pub fn exponential_backoff(base: Duration, attempt: u32, max_delay: Duration) -> Duration {
     let factor = 2u64.saturating_pow(attempt);
     let nanos = base
         .as_nanos()
-        .saturating_mul(factor as u128)
+        .saturating_mul(u128::from(factor))
         .min(max_delay.as_nanos());
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
@@ -174,6 +186,7 @@ pub fn exponential_backoff(base: Duration, attempt: u32, max_delay: Duration) ->
 /// Parse a `Retry-After` header value (integer seconds).
 /// Returns `None` for any value that is not integer seconds, including the
 /// HTTP-date form — callers should fall back to their own backoff strategy.
+#[must_use]
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
     if let Ok(secs) = value.trim().parse::<u64>() {
         return Some(Duration::from_secs(secs));
@@ -193,14 +206,18 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 /// rather than skipping the operation entirely.
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
+    /// Total attempt budget including the first call.
     pub max_attempts: u32,
+    /// Initial backoff between attempts.
     pub base_delay: Duration,
+    /// Upper bound on the backoff delay.
     pub max_delay: Duration,
 }
 
 impl RetryPolicy {
     /// Jittered backoff before retry number `retry` (1-based). See
     /// [`retry_backoff`].
+    #[must_use]
     pub fn backoff(&self, retry: u32) -> Duration {
         retry_backoff(self.base_delay, retry, self.max_delay)
     }
@@ -218,6 +235,7 @@ impl RetryPolicy {
 /// Prefer [`retry_async`], which calls this for you. Reach for it directly in
 /// a loop that computes its own delay, such as [`HttpRetryMiddleware`], which
 /// retries on an `Ok` response rather than an `Err`.
+#[must_use]
 pub fn retry_backoff(base_delay: Duration, retry: u32, max_delay: Duration) -> Duration {
     let target = exponential_backoff(base_delay, retry.saturating_sub(1), max_delay);
     let target_nanos = u64::try_from(target.as_nanos()).unwrap_or(u64::MAX);
@@ -242,6 +260,7 @@ pub fn retry_backoff(base_delay: Duration, retry: u32, max_delay: Duration) -> D
 /// helper owns the per-retry line, giving up is the caller's to report.
 #[derive(Debug)]
 pub struct RetryFailure<E> {
+    /// Error returned by the last attempt.
     pub error: E,
     /// Attempts actually made, including the first.
     pub attempts: u32,
@@ -300,6 +319,9 @@ impl<E: fmt::Display> fmt::Display for RetryFailure<E> {
 ///
 /// It always waits the computed backoff and never reads a server's
 /// `Retry-After`. Use [`retry_async_with_retry_after`] to honor it.
+///
+/// # Errors
+/// Returns the last failure when retrying is disallowed or the attempt budget is exhausted.
 pub async fn retry_async<T, E, S, Op, Fut>(
     policy: RetryPolicy,
     context: &str,
@@ -324,6 +346,9 @@ where
 ///
 /// The cap is per wait, so the loop waits at most `max_delay` per retry, plus
 /// the time each attempt takes.
+///
+/// # Errors
+/// Returns the last failure when retrying is disallowed or the attempt budget is exhausted.
 pub async fn retry_async_with_retry_after<T, E, S, R, Op, Fut>(
     policy: RetryPolicy,
     context: &str,
@@ -384,6 +409,7 @@ where
 
 /// Returns `true` for HTTP status codes that are worth retrying:
 /// `429 Too Many Requests` and all `5xx` server errors.
+#[must_use]
 pub fn is_transient_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
@@ -393,7 +419,7 @@ pub fn is_transient_status(status: reqwest::StatusCode) -> bool {
 /// ourselves. It guards against an absurd value rather than tuning a real
 /// rate-limit window. [`retry_async_with_retry_after`] caps the header at
 /// `max_delay` instead.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAX_RETRY_AFTER: Duration = Duration::from_hours(1);
 
 /// Read the delay a response's `Retry-After` header asks for, before any cap.
 ///
@@ -415,6 +441,7 @@ pub fn requested_retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// It is honored up to `cap`, which a connector's own loop sets to its
 /// `max_delay`. A value past `cap` is drawn from the jitter window below it, so instances
 /// throttled together do not retry in lockstep.
+#[must_use]
 pub fn retry_after_delay(
     requested: Option<Duration>,
     backoff: Duration,
@@ -439,21 +466,22 @@ struct CapNote {
 }
 
 impl CapNote {
-    fn new(requested: Option<Duration>, cap: Duration) -> Self {
+    const fn new(requested: Option<Duration>, cap: Duration) -> Self {
         Self { requested, cap }
     }
 }
 
 impl fmt::Display for CapNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.requested.filter(|requested| *requested > self.cap) {
-            Some(requested) => write!(
-                f,
-                " Retry-After asked for {requested:?}, past the {:?} ceiling.",
-                self.cap
-            ),
-            None => Ok(()),
-        }
+        self.requested
+            .filter(|requested| *requested > self.cap)
+            .map_or(Ok(()), |requested| {
+                write!(
+                    f,
+                    " Retry-After asked for {requested:?}, past the {:?} ceiling.",
+                    self.cap
+                )
+            })
     }
 }
 
@@ -485,7 +513,9 @@ pub struct HttpRetryMiddleware {
 }
 
 impl HttpRetryMiddleware {
-    pub fn new(
+    /// Build HTTP retry middleware with bounded backoff.
+    #[must_use]
+    pub const fn new(
         max_retries: u32,
         retry_delay: Duration,
         max_delay: Duration,
@@ -589,6 +619,7 @@ impl Middleware for HttpRetryMiddleware {
 ///
 /// The middleware uses the same `max_retries` semantics as the rest of the
 /// connector retry config (total attempt count, not number of extra retries).
+#[must_use]
 pub fn build_retry_client(
     client: reqwest::Client,
     max_retries: u32,
@@ -614,6 +645,9 @@ pub fn build_retry_client(
 ///
 /// This is a single, non-retried attempt. The caller is responsible for the
 /// outer retry loop (see [`check_connectivity_with_retry`]).
+///
+/// # Errors
+/// Returns an error if the endpoint cannot be reached or rejects the check.
 pub async fn check_connectivity(
     client: &reqwest::Client,
     url: reqwest::Url,
@@ -644,6 +678,9 @@ pub async fn check_connectivity(
 /// Startup usually wants a more patient policy than the per-request one (ten
 /// attempts over a minute, say), so callers pass their own [`RetryPolicy`]
 /// rather than reusing the one that governs live traffic.
+///
+/// # Errors
+/// Returns an error if the connectivity check fails after the permitted attempts.
 pub async fn check_connectivity_with_retry(
     client: &reqwest::Client,
     url: reqwest::Url,
@@ -702,6 +739,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "The retry predicate takes a borrowed error"
+    )]
     fn should_retry(error: &TestError) -> bool {
         matches!(error, TestError::Transient)
     }
@@ -916,7 +957,7 @@ mod tests {
 
     fn retry_after_header(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        let _: Option<_> = headers.insert(RETRY_AFTER, value.parse().unwrap());
         headers
     }
 
@@ -925,7 +966,7 @@ mod tests {
         // The middleware applies the cap, and logs the full value when it does.
         assert_eq!(
             requested_retry_after(&retry_after_header("86400")),
-            Some(Duration::from_secs(86400))
+            Some(Duration::from_hours(24))
         );
     }
 
@@ -955,7 +996,7 @@ mod tests {
         let delays: Vec<Duration> = (0..100)
             .map(|_| {
                 retry_after_delay(
-                    Some(Duration::from_secs(86400)),
+                    Some(Duration::from_hours(24)),
                     Duration::from_millis(10),
                     ceiling,
                 )

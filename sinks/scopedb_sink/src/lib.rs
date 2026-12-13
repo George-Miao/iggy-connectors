@@ -15,14 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Appends Iggy messages to an existing ScopeDB table using the Rust SDK.
+//! Appends Iggy messages to an existing `ScopeDB` table using the Rust SDK.
 
 use std::fmt;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use humantime::Duration as HumanDuration;
 use iggy_connector_sdk::{Error, sink_connector};
 use scopedb_client::{AppendWriter, reqwest::Url};
 use secrecy::SecretString;
@@ -41,36 +39,60 @@ const MAX_BATCH_ROWS: usize = 200_000;
 /// Deserialized once from the connector's plugin configuration.
 #[derive(Clone, Deserialize)]
 pub struct ScopeDBSinkConfig {
+    /// Base URL for catalog lookup and append requests.
     pub endpoint: String,
+    /// Existing table to validate before accepting rows.
     pub table: String,
+    /// Credential for authenticated endpoints.
     pub api_key: Option<SecretString>,
+    /// Database containing the target schema.
     pub database: Option<String>,
+    /// Schema containing the target table.
     pub schema: Option<String>,
+    /// How to turn each payload into a row. Defaults to mapped mode.
     pub mode: Option<WriteMode>,
+    /// Destination column for raw mode. Defaults to `payload`.
     pub payload_column: Option<String>,
+    /// Add stream, partition and message identifiers to each row.
     pub include_metadata: Option<bool>,
+    /// Encode user headers in the `iggy_headers` column.
     pub include_headers: Option<bool>,
+    /// Maximum rows per append request.
     pub batch_size: Option<usize>,
+    /// Maximum encoded request size in bytes.
     pub max_request_bytes: Option<usize>,
+    /// Number of append requests allowed in flight at once.
     pub max_concurrent_requests: Option<usize>,
     /// Total attempts, including the first, capped at three.
     pub max_retries: Option<u32>,
+    /// Initial backoff duration between attempts.
     pub retry_delay: Option<String>,
+    /// Upper bound on the retry backoff duration.
     pub max_retry_delay: Option<String>,
+    /// Retry writes whose commit status is unknown, risking duplicates.
     pub retry_ambiguous: Option<bool>,
+    /// Time limit for a request as a human-readable duration.
     pub timeout: Option<String>,
+    /// Log successful batches at info level.
     pub verbose_logging: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+/// Determines which columns receive the message payload.
 pub enum WriteMode {
     #[default]
+    /// Map JSON object fields to columns by name.
     Mapped,
+    /// Store the entire payload in a single column.
     Raw,
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Metadata, headers, retry policy and logging are independent options"
+)]
 struct Settings {
     mode: WriteMode,
     payload_column: String,
@@ -104,13 +126,18 @@ struct Counters {
 /// Logical row counts, including partial writes from failed consume calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScopeDBSinkStats {
+    /// Rows confirmed by the server.
     pub written: u64,
+    /// Rows rejected before submission or identified by a complete rejection report.
     pub rejected: u64,
+    /// Rows known to have failed or never submitted.
     pub failed: u64,
+    /// Rows whose commit status could not be determined.
     pub unconfirmed: u64,
 }
 
 #[derive(Debug)]
+/// Appends rows using a layout validated when the sink opens.
 pub struct ScopeDBSink {
     id: u32,
     config: ScopeDBSinkConfig,
@@ -120,6 +147,8 @@ pub struct ScopeDBSink {
 }
 
 impl ScopeDBSink {
+    /// Resolves defaults without contacting the server.
+    #[must_use]
     pub fn new(id: u32, config: ScopeDBSinkConfig) -> Self {
         let settings = Settings::from_config(id, &config);
         Self {
@@ -131,6 +160,8 @@ impl ScopeDBSink {
         }
     }
 
+    /// Reads the cumulative row counters for this instance.
+    #[must_use]
     pub fn stats(&self) -> ScopeDBSinkStats {
         ScopeDBSinkStats {
             written: self.counters.written.load(Ordering::Relaxed),
@@ -251,17 +282,17 @@ impl fmt::Debug for ScopeDBSinkConfig {
 }
 
 fn duration(id: u32, value: Option<&str>, default: &str) -> Duration {
-    HumanDuration::from_str(value.unwrap_or(default))
-        .map(|value| *value)
-        .unwrap_or_else(|_| {
-            warn!("ScopeDB sink connector ID: {id}: invalid duration, using {default}");
-            HumanDuration::from_str(default)
-                .map(|value| *value)
-                .unwrap_or(Duration::from_secs(1))
-        })
+    humantime::parse_duration(value.unwrap_or(default)).unwrap_or_else(|_| {
+        warn!("ScopeDB sink connector ID: {id}: invalid duration, using {default}");
+        humantime::parse_duration(default).unwrap_or(Duration::from_secs(1))
+    })
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Validation cases each use a fresh configuration"
+)]
 mod tests {
     use super::*;
 

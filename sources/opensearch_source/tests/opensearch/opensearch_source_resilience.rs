@@ -69,7 +69,7 @@ async fn given_transient_search_errors_when_connector_polls_should_retry_and_pro
         "expected one message after transient search errors were retried"
     );
     assert_eq!(
-        received[0].get("id").and_then(|value| value.as_i64()),
+        received[0].get("id").and_then(serde_json::Value::as_i64),
         Some(42)
     );
     assert!(

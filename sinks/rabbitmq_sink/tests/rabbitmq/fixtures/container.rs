@@ -20,7 +20,10 @@ use iggy_connector_testing::unique_container_name;
 use integration::harness::TestBinaryError;
 use lapin::{
     Connection, ConnectionProperties, ExchangeKind,
-    options::{BasicConsumeOptions, ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions},
+    options::{
+        BasicAckOptions, BasicConsumeOptions, ExchangeDeclareOptions, QueueBindOptions,
+        QueueDeclareOptions,
+    },
     types::{AMQPValue, FieldTable},
 };
 use std::time::Duration;
@@ -68,8 +71,7 @@ pub(super) enum RabbitMqExchangeSetup {
     Headers,
 }
 pub struct RabbitMqContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub(super) amqp_url: String,
     pub(super) queue_names: Vec<String>,
     pub(super) exchange_setup: RabbitMqExchangeSetup,
@@ -115,10 +117,10 @@ impl RabbitMqContainer {
             .collect();
 
         let instance = Self {
-            container,
+            _container: container,
             amqp_url,
-            exchange_setup,
             queue_names,
+            exchange_setup,
         };
         instance.wait_until_ready().await?;
 
@@ -155,9 +157,7 @@ impl RabbitMqContainer {
             sleep(Duration::from_millis(RABBITMQ_BOOT_INTERVAL_MS)).await;
         }
 
-        let detail = last_error
-            .map(|error| format!(" Last error: {error}"))
-            .unwrap_or_default();
+        let detail = last_error.map_or_else(String::new, |error| format!(" Last error: {error}"));
         Err(TestBinaryError::FixtureSetup {
             fixture_type: "RabbitMqContainer".to_string(),
             message: format!("RabbitMQ did not become ready.{detail}"),
@@ -310,15 +310,16 @@ pub trait RabbitMqOps: Sync {
                     })?;
                     let data = delivery.data.clone();
                     let headers = delivery.properties.headers().clone().unwrap_or_default();
-                    delivery.ack(Default::default()).await.map_err(|e| {
-                        TestBinaryError::InvalidState {
+                    delivery
+                        .ack(BasicAckOptions::default())
+                        .await
+                        .map_err(|e| TestBinaryError::InvalidState {
                             message: format!("Failed to ack message: {e}"),
-                        }
-                    })?;
+                        })?;
                     messages.push(ConsumedDelivery { data, headers });
                 }
                 Ok(None) => break,
-                Err(_) => continue,
+                Err(_) => (),
             }
         }
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Indexes Iggy messages in bulk and retries explicitly rejected items.
+
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use elasticsearch::{
@@ -76,14 +78,14 @@ struct State {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ElasticsearchSinkConfig {
+struct ElasticsearchSinkConfig {
     pub url: String,
     pub index: String,
     pub username: Option<String>,
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_optional_secret")]
     pub password: Option<SecretString>,
     pub batch_size: Option<usize>,
-    /// Client-wide HTTP timeout for open() and bulk consume(). Values of `0`
+    /// Client-wide HTTP timeout for `open()` and bulk `consume()`. Values of `0`
     /// are clamped to 1s (a zero duration would fail every request immediately).
     /// Raise this for slow bulk workloads; until runtime ack/retry (#2927/#2928),
     /// a timeout on consume drops the batch after the poll offset is already
@@ -103,7 +105,7 @@ pub struct ElasticsearchSinkConfig {
 }
 
 #[derive(Debug)]
-pub struct ElasticsearchSink {
+struct ElasticsearchSink {
     id: u32,
     config: ElasticsearchSinkConfig,
     client: Option<Elasticsearch>,
@@ -113,14 +115,14 @@ pub struct ElasticsearchSink {
 }
 
 impl ElasticsearchSink {
-    pub fn new(id: u32, config: ElasticsearchSinkConfig) -> Self {
+    fn new(id: u32, config: ElasticsearchSinkConfig) -> Self {
         let retry_policy = RetryPolicy {
             max_attempts: config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES).max(1),
             base_delay: parse_duration(config.retry_delay.as_deref(), DEFAULT_RETRY_DELAY),
             max_delay: parse_duration(config.retry_max_delay.as_deref(), DEFAULT_RETRY_MAX_DELAY),
         };
         let include_headers = config.include_headers.unwrap_or(DEFAULT_INCLUDE_HEADERS);
-        ElasticsearchSink {
+        Self {
             id,
             config,
             client: None,
@@ -134,7 +136,7 @@ impl ElasticsearchSink {
         }
     }
 
-    async fn create_client(&self) -> Result<Elasticsearch, Error> {
+    fn create_client(&self) -> Result<Elasticsearch, Error> {
         let url = Url::parse(&self.config.url)
             .map_err(|error| Error::Connection(format!("Invalid Elasticsearch URL: {error}")))?;
 
@@ -159,7 +161,7 @@ impl ElasticsearchSink {
 
         let transport = transport_builder
             .build()
-            .map_err(|e| Error::Connection(format!("Failed to build transport: {}", e)))?;
+            .map_err(|e| Error::Connection(format!("Failed to build transport: {e}")))?;
 
         Ok(Elasticsearch::new(transport))
     }
@@ -176,7 +178,7 @@ impl ElasticsearchSink {
                 .index]))
             .send()
             .await
-            .map_err(|e| Error::Connection(format!("Failed to check index existence: {}", e)))?;
+            .map_err(|e| Error::Connection(format!("Failed to check index existence: {e}")))?;
 
         if response.status_code().is_success() {
             info!("Index '{}' already exists", self.config.index);
@@ -187,16 +189,16 @@ impl ElasticsearchSink {
         let request = indices.create(elasticsearch::indices::IndicesCreateParts::Index(
             &self.config.index,
         ));
-        let response = match self.index_create_body() {
+        let creation = match self.index_create_body() {
             Some(body) => request.body(body).send().await,
             None => request.send().await,
         }
-        .map_err(|e| Error::Connection(format!("Failed to create index: {}", e)))?;
+        .map_err(|e| Error::Connection(format!("Failed to create index: {e}")))?;
 
-        if response.status_code().is_success() {
+        if creation.status_code().is_success() {
             info!("Successfully created index '{}'", self.config.index);
         } else {
-            let error_text = response
+            let error_text = creation
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
@@ -376,13 +378,13 @@ fn prepend_header_data_template(body: &mut serde_json::Value) -> bool {
         })
         .map(|(name, mapping_type)| header_data_template(name, mapping_type))
         .collect();
-    templates.splice(0..0, missing);
+    drop(templates.splice(0..0, missing));
     true
 }
 
 fn header_data_template(name: &str, mapping_type: &str) -> serde_json::Value {
     let mut template = serde_json::Map::new();
-    template.insert(
+    let _: Option<_> = template.insert(
         name.to_owned(),
         serde_json::json!({
             "path_match": HEADER_DATA_PATH_MATCH,
@@ -401,16 +403,16 @@ fn insert_headers(
     headers: Option<&BTreeMap<HeaderKey, HeaderValue>>,
 ) -> Result<(), simd_json::Error> {
     let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
-        document.remove(HEADERS_FIELD);
+        let _: Option<_> = document.remove(HEADERS_FIELD);
         return Ok(());
     };
     match simd_json::serde::to_owned_value(JsonHeaders(headers)) {
         Ok(value) => {
-            document.insert(HEADERS_FIELD.to_owned(), value);
+            let _: Option<_> = document.insert(HEADERS_FIELD.to_owned(), value);
             Ok(())
         }
         Err(error) => {
-            document.remove(HEADERS_FIELD);
+            let _: Option<_> = document.remove(HEADERS_FIELD);
             Err(error)
         }
     }
@@ -423,19 +425,20 @@ fn document_from_payload(payload: Payload, schema: Schema) -> Option<OwnedValue>
         Payload::Json(value) => Some(value),
         Payload::Raw(bytes) => {
             let mut bytes_copy = bytes.clone();
-            match simd_json::from_slice::<OwnedValue>(&mut bytes_copy) {
-                Ok(value) => Some(value),
-                Err(_) => Some(simd_json::json!({
-                    "data": general_purpose::STANDARD.encode(&bytes),
-                    "data_type": "raw"
-                })),
-            }
+            Some(
+                simd_json::from_slice::<OwnedValue>(&mut bytes_copy).unwrap_or_else(|_| {
+                    simd_json::json!({
+                        "data": general_purpose::STANDARD.encode(&bytes),
+                        "data_type": "raw"
+                    })
+                }),
+            )
         }
         Payload::Text(text) | Payload::Proto(text) => Some(simd_json::json!({
             "text": text,
             "data_type": "text"
         })),
-        _ => {
+        Payload::Avro(_) | Payload::FlatBuffer(_) => {
             warn!("Unsupported payload format: {schema}");
             None
         }
@@ -455,7 +458,7 @@ impl Sink for ElasticsearchSink {
                 "Elasticsearch plugin_config.batch_size is ignored; use streams[].batch_length to control the input batch size"
             );
         }
-        let client = self.create_client().await?;
+        let client = self.create_client()?;
         self.ensure_index_exists(&client).await?;
         self.client = Some(client);
 
@@ -504,22 +507,23 @@ impl Sink for ElasticsearchSink {
 
             // Add metadata fields
             if let Some(obj) = doc.as_object_mut() {
-                obj.insert("_iggy_offset".to_string(), OwnedValue::from(message.offset));
-                obj.insert(
+                let _: Option<_> =
+                    obj.insert("_iggy_offset".to_string(), OwnedValue::from(message.offset));
+                let _: Option<_> = obj.insert(
                     "_iggy_stream".to_string(),
                     OwnedValue::from(topic_metadata.stream.as_str()),
                 );
-                obj.insert(
+                let _: Option<_> = obj.insert(
                     "_iggy_topic".to_string(),
                     OwnedValue::from(topic_metadata.topic.as_str()),
                 );
-                obj.insert(
+                let _: Option<_> = obj.insert(
                     "_iggy_partition".to_string(),
                     OwnedValue::from(messages_metadata.partition_id),
                 );
-                obj.insert(
+                let _: Option<_> = obj.insert(
                     "_iggy_timestamp".to_string(),
-                    OwnedValue::from(IggyTimestamp::now().as_millis() as i64),
+                    OwnedValue::from(IggyTimestamp::now().as_millis()),
                 );
 
                 if self.include_headers
@@ -700,10 +704,7 @@ mod tests {
                 let mut config = test_config();
                 config.url = server.uri();
                 let sink = ElasticsearchSink::new(1, config);
-                let client = sink
-                    .create_client()
-                    .await
-                    .expect("client should initialize");
+                let client = sink.create_client().expect("client should initialize");
                 let result = sink
                     .bulk_index_documents(
                         &client,
@@ -747,10 +748,7 @@ mod tests {
                 let mut config = test_config();
                 config.url = server.uri();
                 let sink = ElasticsearchSink::new(1, config);
-                let client = sink
-                    .create_client()
-                    .await
-                    .expect("client should initialize");
+                let client = sink.create_client().expect("client should initialize");
 
                 let result = sink
                     .bulk_index_documents(&client, vec![simd_json::json!({"id": 1})])
@@ -785,10 +783,7 @@ mod tests {
                 config["retry_max_delay"] = json!("2ms");
                 let config = serde_json::from_value(config).expect("deserialize config");
                 let sink = ElasticsearchSink::new(1, config);
-                let client = sink
-                    .create_client()
-                    .await
-                    .expect("client should initialize");
+                let client = sink.create_client().expect("client should initialize");
 
                 let result = sink
                     .bulk_index_documents(&client, vec![simd_json::json!({"id": 1})])
@@ -819,10 +814,7 @@ mod tests {
             let mut config = test_config();
             config.url = server.uri();
             let sink = ElasticsearchSink::new(1, config);
-            let client = sink
-                .create_client()
-                .await
-                .expect("client should initialize");
+            let client = sink.create_client().expect("client should initialize");
 
             let result = sink
                 .bulk_index_documents(&client, vec![simd_json::json!({"id": 1})])
@@ -866,7 +858,7 @@ mod tests {
                 let mut config = test_config();
                 config.url = server.uri();
                 let sink = ElasticsearchSink::new(1, config);
-                let client = sink.create_client().await.unwrap();
+                let client = sink.create_client().unwrap();
                 let documents = vec![
                     simd_json::json!({"id": 1}),
                     simd_json::json!({"id": 2}),
@@ -915,7 +907,7 @@ mod tests {
                 let mut config = test_config();
                 config.url = server.uri();
                 let sink = ElasticsearchSink::new(1, config);
-                let client = sink.create_client().await.unwrap();
+                let client = sink.create_client().unwrap();
                 let result = sink
                     .bulk_index_documents(&client, vec![simd_json::json!({"id": 1})])
                     .await;
@@ -932,10 +924,7 @@ mod tests {
             let mut config = test_config();
             config.url = server.uri();
             let sink = ElasticsearchSink::new(1, config);
-            let client = sink
-                .create_client()
-                .await
-                .expect("client should initialize");
+            let client = sink.create_client().expect("client should initialize");
 
             assert_eq!(sink.bulk_index_documents(&client, Vec::new()).await, Ok(0));
             assert!(
@@ -975,10 +964,10 @@ mod tests {
     }
 
     fn json_message(
-        document: serde_json::Value,
+        document: &serde_json::Value,
         headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
     ) -> ConsumedMessage {
-        let mut bytes = serde_json::to_vec(&document).expect("serialize test document");
+        let mut bytes = serde_json::to_vec(document).expect("serialize test document");
         ConsumedMessage {
             id: 1,
             offset: 7,
@@ -1016,11 +1005,7 @@ mod tests {
                 ..config
             },
         );
-        sink.client = Some(
-            sink.create_client()
-                .await
-                .expect("client should initialize"),
-        );
+        sink.client = Some(sink.create_client().expect("client should initialize"));
 
         sink.consume(
             &TopicMetadata {
@@ -1098,7 +1083,7 @@ mod tests {
                 index_mapping: Some(json!({
                     "settings": {"number_of_shards": 1},
                     "mappings": {
-                        "dynamic_templates": [user_template.clone()],
+                        "dynamic_templates": [user_template],
                         "properties": {"name": {"type": "keyword"}}
                     }
                 })),
@@ -1189,10 +1174,7 @@ mod tests {
                     ..test_config()
                 },
             );
-            let client = sink
-                .create_client()
-                .await
-                .expect("client should initialize");
+            let client = sink.create_client().expect("client should initialize");
 
             sink.ensure_index_exists(&client)
                 .await
@@ -1220,15 +1202,17 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime should start");
         runtime.block_on(async {
             let mut headers = BTreeMap::new();
-            headers.insert(
+            let _: Option<_> = headers.insert(
                 HeaderKey::try_from("a").expect("valid key"),
                 HeaderValue::try_from("b").expect("valid value"),
             );
-            headers.insert(HeaderKey::from(1i32), HeaderValue::from(2i32));
+            let _: Option<_> = headers.insert(HeaderKey::from(1i32), HeaderValue::from(2i32));
 
-            let document =
-                consume_and_capture(test_config(), json_message(json!({"id": 1}), Some(headers)))
-                    .await;
+            let document = consume_and_capture(
+                test_config(),
+                json_message(&json!({"id": 1}), Some(headers)),
+            )
+            .await;
 
             assert_eq!(
                 document[HEADERS_FIELD],
@@ -1245,7 +1229,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime should start");
         runtime.block_on(async {
             let mut headers = BTreeMap::new();
-            headers.insert(
+            let _: Option<_> = headers.insert(
                 HeaderKey::try_from("a").expect("valid key"),
                 HeaderValue::try_from("b").expect("valid value"),
             );
@@ -1256,7 +1240,7 @@ mod tests {
                     ..test_config()
                 },
                 json_message(
-                    json!({"id": 1, "_iggy_headers": "from payload"}),
+                    &json!({"id": 1, "_iggy_headers": "from payload"}),
                     Some(headers),
                 ),
             )

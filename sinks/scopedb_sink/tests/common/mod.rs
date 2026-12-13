@@ -233,7 +233,7 @@ pub fn topic() -> TopicMetadata {
     }
 }
 
-pub fn metadata(schema: Schema) -> MessagesMetadata {
+pub const fn metadata(schema: Schema) -> MessagesMetadata {
     MessagesMetadata {
         partition_id: 3,
         current_offset: 99_999,
@@ -241,7 +241,7 @@ pub fn metadata(schema: Schema) -> MessagesMetadata {
     }
 }
 
-pub fn message(offset: u64, payload: Payload) -> ConsumedMessage {
+pub const fn message(offset: u64, payload: Payload) -> ConsumedMessage {
     ConsumedMessage {
         id: u128::MAX,
         offset,
@@ -253,8 +253,8 @@ pub fn message(offset: u64, payload: Payload) -> ConsumedMessage {
     }
 }
 
-pub fn json_message(offset: u64, value: Value) -> ConsumedMessage {
-    let mut bytes = serde_json::to_vec(&value).expect("encode JSON");
+pub fn json_message(offset: u64, value: &Value) -> ConsumedMessage {
+    let mut bytes = serde_json::to_vec(value).expect("encode JSON");
     message(
         offset,
         Payload::Json(iggy_connector_sdk::json::to_owned_value(&mut bytes).expect("valid JSON")),

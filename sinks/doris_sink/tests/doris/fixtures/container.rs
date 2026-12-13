@@ -42,6 +42,7 @@
 
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
+use sqlx::Row;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -78,7 +79,7 @@ const DEFAULT_PASSWORD: &str = "";
 // container start, but a cold Docker host or constrained CI runner can push
 // that out. The wait window is sized to swallow those outliers without
 // hanging a test slot for a truly broken cluster.
-const DEFAULT_BE_REGISTRATION_ATTEMPTS: usize = 180;
+const DEFAULT_BE_REGISTRATION_ATTEMPTS: u64 = 180;
 const DEFAULT_BE_REGISTRATION_INTERVAL_MS: u64 = 2000;
 
 // 90 seconds (180 × 500ms) — bulk tests with 1000 rows can take ~30 s on a
@@ -172,10 +173,6 @@ pub const COLUMNS_MAPPING_HEADER: &str =
 /// values into the right CSV fields. Matches `TEST_TABLE_DDL_TEMPLATE`'s order.
 const CSV_COLUMNS_HEADER: &str = "id, name, count, amount, active, timestamp";
 
-/// Linux-only host precheck. macOS / Windows have no `/proc/sys/vm/max_map_count`
-/// (and the all-in-one image is already unusable on macOS for the BE-redirect
-/// routing reason — see the file header). Treat the check as a no-op there; the
-/// container start will surface any real issue.
 #[cfg(target_os = "linux")]
 fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
     let v: u64 = std::fs::read_to_string("/proc/sys/vm/max_map_count")
@@ -192,11 +189,6 @@ fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
             ),
         });
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
     Ok(())
 }
 
@@ -301,6 +293,7 @@ pub struct DorisContainer {
 
 impl DorisContainer {
     pub async fn start() -> Result<Self, TestBinaryError> {
+        #[cfg(target_os = "linux")]
         check_vm_max_map_count()?;
 
         // Custom entrypoint patches FE heap + BE mem_limit before handing off
@@ -410,10 +403,8 @@ impl DorisContainer {
                     match sqlx::raw_sql("SHOW BACKENDS").fetch_all(&pool).await {
                         Ok(rows) => {
                             let any_alive = rows.iter().any(|row| {
-                                use sqlx::Row;
                                 row.try_get::<String, _>("Alive")
-                                    .map(|v| v.eq_ignore_ascii_case("true"))
-                                    .unwrap_or(false)
+                                    .is_ok_and(|v| v.eq_ignore_ascii_case("true"))
                             });
                             if any_alive {
                                 info!("Doris BE registered alive after {attempt} attempts");
@@ -432,8 +423,7 @@ impl DorisContainer {
             }
             // Surface progress every ~30 seconds so a stuck cluster is
             // distinguishable from one that's still bootstrapping.
-            if attempt > 0 && attempt % (30_000 / DEFAULT_BE_REGISTRATION_INTERVAL_MS as usize) == 0
-            {
+            if attempt > 0 && attempt % (30_000 / DEFAULT_BE_REGISTRATION_INTERVAL_MS) == 0 {
                 info!("Doris BE not yet alive after {attempt} attempts ({last_diag})");
             }
             sleep(Duration::from_millis(DEFAULT_BE_REGISTRATION_INTERVAL_MS)).await;
@@ -490,6 +480,10 @@ pub trait DorisOps: Sync {
         ddl_template: &str,
     ) -> Result<(), TestBinaryError> {
         let pool = self.pool().await?;
+        #[expect(
+            clippy::literal_string_with_formatting_args,
+            reason = "The DDL template contains literal database and table placeholders"
+        )]
         let ddl = ddl_template
             .replace("{db}", database)
             .replace("{table}", table);
@@ -525,7 +519,7 @@ pub trait DorisOps: Sync {
             fixture_type: "DorisOps".to_string(),
             message: format!(
                 "Failed to create table {database}.{table} after 30 retries waiting for BE storage report: {}",
-                last_err.map(|e| e.to_string()).unwrap_or_default(),
+                last_err.map_or_default(|e| e.to_string()),
             ),
         })
     }
@@ -551,7 +545,6 @@ pub trait DorisOps: Sync {
         let pool = self.pool().await?;
         // SELECT supports PREPARE in Doris but raw_sql is consistent with
         // the rest of the fixture and avoids any future surprises.
-        use sqlx::Row;
         let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS c FROM {database}.{table}"
         )))

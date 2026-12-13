@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes batches to the `InfluxDB` v2 and v3 line protocol endpoints.
+
 mod protocol;
 
 use crate::protocol::{write_field_string, write_measurement, write_tag_value};
@@ -55,7 +57,7 @@ const DEFAULT_CIRCUIT_COOL_DOWN: &str = "30s";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct V2SinkConfig {
+struct V2SinkConfig {
     pub(crate) url: String,
     pub(crate) org: String,
     pub(crate) bucket: String,
@@ -84,7 +86,7 @@ pub struct V2SinkConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct V3SinkConfig {
+struct V3SinkConfig {
     pub(crate) url: String,
     pub(crate) db: String,
     #[serde(serialize_with = "serialize_secret")]
@@ -112,7 +114,7 @@ pub struct V3SinkConfig {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "version")]
-pub enum InfluxDbSinkConfig {
+enum InfluxDbSinkConfig {
     #[serde(rename = "v2")]
     V2(V2SinkConfig),
     #[serde(rename = "v3")]
@@ -156,14 +158,14 @@ impl<'de> serde::Deserialize<'de> for InfluxDbSinkConfig {
 
 fn strip_version_key(mut raw: serde_json::Value) -> serde_json::Value {
     if let serde_json::Value::Object(ref mut m) = raw {
-        m.remove("version");
+        let _: Option<_> = m.remove("version");
     }
     raw
 }
 
-/// Map a short precision string to InfluxDB 3's long-form equivalent.
+/// Map a short precision string to `InfluxDB` 3's long-form equivalent.
 ///
-/// InfluxDB 3 rejects the short forms (`"ns"`, `"us"`, `"ms"`, `"s"`) on the
+/// `InfluxDB` 3 rejects the short forms (`"ns"`, `"us"`, `"ms"`, `"s"`) on the
 /// `/api/v3/write_lp` endpoint and expects full English words. Returns an error
 /// for unrecognised values rather than silently defaulting.
 #[must_use = "precision mapping errors must be propagated — ignoring this silently corrupts timestamps"]
@@ -308,7 +310,8 @@ impl InfluxDbSinkConfig {
                 }
                 let mut url = Url::parse(&format!("{}/api/v2/write", self.base_url()))
                     .map_err(|e| Error::InvalidConfigValue(format!("Invalid InfluxDB URL: {e}")))?;
-                url.query_pairs_mut()
+                let _: &mut _ = url
+                    .query_pairs_mut()
                     .append_pair("org", &c.org)
                     .append_pair("bucket", &c.bucket)
                     .append_pair("precision", precision);
@@ -317,7 +320,8 @@ impl InfluxDbSinkConfig {
             Self::V3(c) => {
                 let mut url = Url::parse(&format!("{}/api/v3/write_lp", self.base_url()))
                     .map_err(|e| Error::InvalidConfigValue(format!("Invalid InfluxDB URL: {e}")))?;
-                url.query_pairs_mut()
+                let _: &mut _ = url
+                    .query_pairs_mut()
                     .append_pair("db", &c.db)
                     .append_pair("precision", map_precision_v3(precision)?);
                 Ok(url)
@@ -331,7 +335,7 @@ impl InfluxDbSinkConfig {
             .map_err(|e| Error::InvalidConfigValue(format!("Invalid InfluxDB URL: {e}")))
     }
 
-    fn version_label(&self) -> &'static str {
+    const fn version_label(&self) -> &'static str {
         match self {
             Self::V2(_) => "v2",
             Self::V3(_) => "v3",
@@ -341,7 +345,7 @@ impl InfluxDbSinkConfig {
 
 // ── Sink struct ───────────────────────────────────────────────────────────────
 
-/// InfluxDB sink connector state.
+/// `InfluxDB` sink connector state.
 ///
 /// **Init-time fields** (populated in `new()` from config, never `None`):
 /// `id`, `config`, `circuit_breaker`, `verbose`, `retry_delay`, `payload_format`,
@@ -351,7 +355,11 @@ impl InfluxDbSinkConfig {
 /// `client`, `write_url` - callers must invoke `open()` before
 /// any `process_batch()` call; `get_client()` returns an error otherwise.
 #[derive(Debug)]
-pub struct InfluxDbSink {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each independent configuration switch controls one line protocol field or tag"
+)]
+struct InfluxDbSink {
     id: u32,
     config: InfluxDbSinkConfig,
     client: Option<ClientWithMiddleware>,
@@ -386,9 +394,9 @@ enum PayloadFormat {
 
 impl PayloadFormat {
     fn from_config(value: Option<&str>) -> Self {
-        match value.map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("text") | Some("utf8") => Self::Text,
-            Some("base64") | Some("raw") => Self::Base64,
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            Some("text" | "utf8") => Self::Text,
+            Some("base64" | "raw") => Self::Base64,
             Some("json") => Self::Json,
             other => {
                 if other.is_some() {
@@ -406,7 +414,8 @@ impl PayloadFormat {
 // ── InfluxDbSink impl ─────────────────────────────────────────────────────────
 
 impl InfluxDbSink {
-    pub fn new(id: u32, config: InfluxDbSinkConfig) -> Self {
+    #[must_use]
+    fn new(id: u32, config: InfluxDbSinkConfig) -> Self {
         let verbose = config.verbose_logging();
         let retry_delay = parse_duration(config.retry_delay(), DEFAULT_RETRY_DELAY);
         let payload_format = PayloadFormat::from_config(config.payload_format());
@@ -461,7 +470,7 @@ impl InfluxDbSink {
             })?;
         authorization.set_sensitive(true);
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, authorization);
+        let _: Option<_> = headers.insert(AUTHORIZATION, authorization);
         reqwest::Client::builder()
             .default_headers(headers)
             .timeout(timeout)
@@ -486,6 +495,10 @@ impl InfluxDbSink {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Formatting integers into a String cannot fail"
+    )]
     fn append_line(
         &self,
         buf: &mut String,
@@ -518,7 +531,7 @@ impl InfluxDbSink {
 
         buf.push(' ');
         buf.push_str("message_id=\"");
-        let _ = write!(buf, "{}", message.id);
+        write!(buf, "{}", message.id).expect("infallible");
         buf.push('"');
 
         if self.include_metadata && !self.include_stream_tag {
@@ -535,7 +548,7 @@ impl InfluxDbSink {
             write!(
                 buf,
                 ",iggy_partition={}u",
-                messages_metadata.partition_id as u64
+                u64::from(messages_metadata.partition_id)
             )
             .expect("infallible");
         }
@@ -547,31 +560,55 @@ impl InfluxDbSink {
                 .expect("infallible");
         }
 
+        self.append_payload(buf, message)?;
+        let base_micros = if message.timestamp == 0 {
+            // timestamp == 0 means "not set"; build_body already warned once for
+            // the whole batch so only debug-log the per-message detail here.
+            debug!(
+                "sink ID: {} — message offset={} has timestamp=0; \
+                 substituting current wall-clock time",
+                self.id, message.offset
+            );
+            u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros(),
+            )
+            .map_err(|error| Error::CannotStoreData(error.to_string()))?
+        } else {
+            message.timestamp
+        };
+        let ts = self.to_precision_timestamp(base_micros);
+        write!(buf, " {ts}").expect("infallible");
+
+        debug!("sink ID: {} — offset={}, ts={ts}", self.id, message.offset);
+        Ok(())
+    }
+
+    fn append_payload(&self, buf: &mut String, message: &ConsumedMessage) -> Result<(), Error> {
         match self.payload_format {
             PayloadFormat::Json => {
                 // simd_json::to_string applies SIMD only on the *parse* path, not
                 // the serialize path — no throughput advantage over serde_json here.
                 // The Json variant is kept for API compatibility; the hot path goes
                 // through the fallback branch for non-Json payloads.
-                let compact = match &message.payload {
-                    iggy_connector_sdk::Payload::Json(value) => serde_json::to_string(value)
-                        .map_err(|e| {
-                            Error::CannotStoreData(format!("JSON serialization failed: {e}"))
-                        })?,
-                    _ => {
-                        let bytes = message.payload.try_to_bytes().map_err(|e| {
-                            Error::CannotStoreData(format!("Payload conversion failed: {e}"))
-                        })?;
-                        // Parse to validate and normalize (compact) the JSON;
-                        // preserves correct output for pretty-printed inputs.
-                        let value: serde_json::Value =
-                            serde_json::from_slice(&bytes).map_err(|e| {
-                                Error::CannotStoreData(format!("Payload is not valid JSON: {e}"))
-                            })?;
-                        serde_json::to_string(&value).map_err(|e| {
-                            Error::CannotStoreData(format!("JSON serialization failed: {e}"))
-                        })?
-                    }
+                let compact = if let iggy_connector_sdk::Payload::Json(value) = &message.payload {
+                    serde_json::to_string(value).map_err(|e| {
+                        Error::CannotStoreData(format!("JSON serialization failed: {e}"))
+                    })?
+                } else {
+                    let bytes = message.payload.try_to_bytes().map_err(|e| {
+                        Error::CannotStoreData(format!("Payload conversion failed: {e}"))
+                    })?;
+                    // Parse to validate and normalize (compact) the JSON;
+                    // preserves correct output for pretty-printed inputs.
+                    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        Error::CannotStoreData(format!("Payload is not valid JSON: {e}"))
+                    })?;
+                    serde_json::to_string(&value).map_err(|e| {
+                        Error::CannotStoreData(format!("JSON serialization failed: {e}"))
+                    })?
                 };
                 buf.push_str(",payload_json=\"");
                 write_field_string(buf, &compact);
@@ -601,31 +638,12 @@ impl InfluxDbSink {
             }
         }
 
-        let base_micros = if message.timestamp == 0 {
-            // timestamp == 0 means "not set"; build_body already warned once for
-            // the whole batch so only debug-log the per-message detail here.
-            debug!(
-                "sink ID: {} — message offset={} has timestamp=0; \
-                 substituting current wall-clock time",
-                self.id, message.offset
-            );
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64
-        } else {
-            message.timestamp
-        };
-        let ts = self.to_precision_timestamp(base_micros);
-        write!(buf, " {ts}").expect("infallible");
-
-        debug!("sink ID: {} — offset={}, ts={ts}", self.id, message.offset);
         Ok(())
     }
 
     /// Build the newline-separated line-protocol body for a batch of messages.
     /// Pure function — no I/O; extracted for testability. The empty-slice path is
-    /// unreachable in production (process_batch returns early when messages is empty)
+    /// unreachable in production (`process_batch` returns early when messages is empty)
     /// but is exercised by unit tests for defensive completeness.
     fn build_body(
         &self,
@@ -797,11 +815,13 @@ impl Sink for InfluxDbSink {
                 .await
             {
                 Ok(()) => {
-                    self.write_success
+                    let _: u64 = self
+                        .write_success
                         .fetch_add(batch.len() as u64, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    self.write_errors
+                    let _: u64 = self
+                        .write_errors
                         .fetch_add(batch.len() as u64, Ordering::Relaxed);
                     error!(
                         "InfluxDB sink ID: {} failed batch of {}: {e}",
@@ -1122,7 +1142,7 @@ token   = "t"
         // rejects at runtime with a 400. Catch it eagerly at open().
         let config = InfluxDbSinkConfig::V2(V2SinkConfig {
             url: "http://localhost:18086".to_string(),
-            org: "".to_string(),
+            org: String::new(),
             ..make_v2_config().into_v2().unwrap()
         });
         let mut sink = InfluxDbSink::new(1, config);
@@ -1151,7 +1171,7 @@ token   = "t"
     async fn open_rejects_empty_bucket_in_v2() {
         let config = InfluxDbSinkConfig::V2(V2SinkConfig {
             url: "http://localhost:18086".to_string(),
-            bucket: "".to_string(),
+            bucket: String::new(),
             ..make_v2_config().into_v2().unwrap()
         });
         let mut sink = InfluxDbSink::new(1, config);
@@ -1180,7 +1200,7 @@ token   = "t"
     async fn open_rejects_empty_db_in_v3() {
         let config = InfluxDbSinkConfig::V3(V3SinkConfig {
             url: "http://localhost:18181".to_string(),
-            db: "".to_string(),
+            db: String::new(),
             ..make_v3_config().into_v3().unwrap()
         });
         let mut sink = InfluxDbSink::new(1, config);
@@ -1458,7 +1478,7 @@ token   = "t"
         let body = sink
             .build_body(&make_topic_metadata(), &make_messages_metadata(), &[])
             .unwrap();
-        assert!(body.is_empty());
+        assert_eq!(body, "");
     }
 
     #[test]
@@ -1468,7 +1488,7 @@ token   = "t"
         let body = sink
             .build_body(&make_topic_metadata(), &make_messages_metadata(), &[msg])
             .unwrap();
-        assert!(!body.is_empty());
+        assert_ne!(body, "");
         assert!(!body.starts_with('\n'));
         assert!(!body.ends_with('\n'));
         assert_eq!(body.lines().count(), 1);
@@ -1828,13 +1848,13 @@ mod http_tests {
     async fn start_server(router: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
-        });
+        }));
         format!("http://127.0.0.1:{port}")
     }
 
-    /// Minimal V2 config that points at `url`, has batch_size=2,
+    /// Minimal V2 config that points at `url`, has `batch_size=2`,
     /// and uses 1-retry / fast timeouts to keep tests quick.
     fn v2_config(url: &str) -> InfluxDbSinkConfig {
         InfluxDbSinkConfig::V2(V2SinkConfig {
@@ -2184,7 +2204,7 @@ mod http_tests {
                 post(move || {
                     let cc = cc2.clone();
                     async move {
-                        cc.fetch_add(1, Ordering::AcqRel);
+                        let _: u32 = cc.fetch_add(1, Ordering::AcqRel);
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -2212,7 +2232,7 @@ mod http_tests {
                 post(move || {
                     let cc = cc2.clone();
                     async move {
-                        cc.fetch_add(1, Ordering::AcqRel);
+                        let _: u32 = cc.fetch_add(1, Ordering::AcqRel);
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -2288,7 +2308,7 @@ mod http_tests {
         });
         let sink = open_sink(config).await;
         let msgs: Vec<_> = (0..4).map(|_| msg()).collect();
-        let _ = sink.consume(&topic(), meta(), msgs).await; // first fails, second succeeds
+        assert!(sink.consume(&topic(), meta(), msgs).await.is_err());
         assert!(
             !sink.circuit_breaker.is_open().await,
             "one failed consume call must remain below the threshold of two"
@@ -2308,7 +2328,7 @@ mod http_tests {
                 post(move || {
                     let h = hit2.clone();
                     async move {
-                        h.fetch_add(1, Ordering::AcqRel);
+                        let _: u32 = h.fetch_add(1, Ordering::AcqRel);
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -2332,7 +2352,7 @@ mod http_tests {
                 post(move || {
                     let h = hit2.clone();
                     async move {
-                        h.fetch_add(1, Ordering::AcqRel);
+                        let _: u32 = h.fetch_add(1, Ordering::AcqRel);
                         StatusCode::NO_CONTENT
                     }
                 }),

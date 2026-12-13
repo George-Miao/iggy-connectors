@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unsafe_code,
+    reason = "This FFI adapter borrows plugin buffers only for the duration of a call under the documented pointer contracts"
+)]
+
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -29,6 +34,7 @@ use crate::{
 /// version it requires to `iggy_sink_enable_at_least_once`.
 pub const DELIVERY_CONTRACT_VERSION: u32 = 1;
 
+/// Plugin entry point for delivering a batch to a sink.
 pub type ConsumeCallback = extern "C" fn(
     plugin_id: u32,
     topic_meta_ptr: *const u8,
@@ -39,6 +45,7 @@ pub type ConsumeCallback = extern "C" fn(
     messages_len: usize,
 ) -> i32;
 
+/// Plugin entry point for confirming durable writes up to partition offsets.
 pub type FlushCallback = extern "C" fn(
     plugin_id: u32,
     topic_meta_ptr: *const u8,
@@ -50,6 +57,7 @@ pub type FlushCallback = extern "C" fn(
 /// The result of a sink call as it crosses the FFI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkCallStatus {
+    /// The sink completed the call successfully.
     Succeeded,
     /// Retrying the same messages may succeed. A plugin built before the delivery contract
     /// reports a failed `consume` this way, and a call it cannot dispatch or decode as
@@ -64,25 +72,29 @@ impl SinkCallStatus {
     /// or with arguments that do not decode. It reads as [`SinkCallStatus::PermanentFailure`].
     pub const DISPATCH_FAILURE: i32 = -1;
 
+    /// Numeric result returned across the plugin boundary.
+    #[must_use]
     pub const fn code(self) -> i32 {
         match self {
-            SinkCallStatus::Succeeded => 0,
-            SinkCallStatus::TransientFailure => 1,
-            SinkCallStatus::PermanentFailure => 2,
+            Self::Succeeded => 0,
+            Self::TransientFailure => 1,
+            Self::PermanentFailure => 2,
         }
     }
 
+    /// Whether the sink completed the requested operation.
+    #[must_use]
     pub const fn is_success(self) -> bool {
-        matches!(self, SinkCallStatus::Succeeded)
+        matches!(self, Self::Succeeded)
     }
 }
 
 impl From<&Error> for SinkCallStatus {
     fn from(error: &Error) -> Self {
         if error.is_permanent() {
-            SinkCallStatus::PermanentFailure
+            Self::PermanentFailure
         } else {
-            SinkCallStatus::TransientFailure
+            Self::TransientFailure
         }
     }
 }
@@ -91,13 +103,14 @@ impl From<i32> for SinkCallStatus {
     /// A call that the plugin cannot dispatch is one that no retry fixes.
     fn from(code: i32) -> Self {
         match code {
-            0 => SinkCallStatus::Succeeded,
-            2 | SinkCallStatus::DISPATCH_FAILURE => SinkCallStatus::PermanentFailure,
-            _ => SinkCallStatus::TransientFailure,
+            0 => Self::Succeeded,
+            2 | Self::DISPATCH_FAILURE => Self::PermanentFailure,
+            _ => Self::TransientFailure,
         }
     }
 }
 
+/// Owns one sink instance for the lifetime of its plugin handle.
 #[derive(Debug)]
 pub struct SinkContainer<T: Sink + std::fmt::Debug> {
     id: u32,
@@ -107,6 +120,8 @@ pub struct SinkContainer<T: Sink + std::fmt::Debug> {
 }
 
 impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
+    /// Reserve a sink handle before opening the connector.
+    #[must_use]
     pub const fn new(id: u32) -> Self {
         Self {
             id,
@@ -248,12 +263,12 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         unsafe {
             init_plugin_logging(log_callback);
             let slice = std::slice::from_raw_parts(config_ptr, config_len);
-            let Ok(config_str) = std::str::from_utf8(slice) else {
+            let Ok(config_text) = std::str::from_utf8(slice) else {
                 error!("Failed to read configuration for sink connector with ID: {id}");
                 return -1;
             };
 
-            let config = match serde_json::from_str::<C>(config_str) {
+            let config = match serde_json::from_str::<C>(config_text) {
                 Ok(cfg) => cfg,
                 Err(error) => {
                     error!(
@@ -297,7 +312,8 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
 
         info!("Closing sink connector with ID: {}...", self.id);
         if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
+            // No notification is needed if the receiver has already exited.
+            let _: Option<()> = tx.send(()).ok();
         }
 
         let runtime = get_runtime();
@@ -370,56 +386,11 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
                 }
             };
 
-            let mut messages = Vec::with_capacity(raw_messages.messages.len());
-            for message in raw_messages.messages {
-                let headers = if message.headers.is_empty() {
-                    None
-                } else {
-                    match postcard::from_bytes(&message.headers) {
-                        Ok(headers) => Some(headers),
-                        Err(err) => {
-                            error!(
-                                "Failed to decode message headers by sink connector with ID: {} from stream: {}, topic: {}. {err}",
-                                self.id, topic_metadata.stream, topic_metadata.topic
-                            );
-                            if self.at_least_once {
-                                return SinkCallStatus::PermanentFailure.code();
-                            }
-                            continue;
-                        }
-                    }
+            let messages =
+                match self.decode_messages(raw_messages, &topic_metadata, &messages_metadata) {
+                    Ok(messages) => messages,
+                    Err(status) => return status.code(),
                 };
-
-                // The runtime tags each run from `Payload::schema`, so the
-                // tag names a variant here rather than a wire format.
-                let payload = match Payload::try_from_schema(
-                    messages_metadata.schema,
-                    message.payload,
-                ) {
-                    Ok(payload) => payload,
-                    Err(err) => {
-                        error!(
-                            "Failed to decode message payload by sink connector with ID: {} from stream: {}, topic: {}. {err}",
-                            self.id, topic_metadata.stream, topic_metadata.topic
-                        );
-                        if self.at_least_once {
-                            return SinkCallStatus::PermanentFailure.code();
-                        }
-                        continue;
-                    }
-                };
-
-                messages.push(ConsumedMessage {
-                    id: message.id,
-                    offset: message.offset,
-                    checksum: message.checksum,
-                    timestamp: message.timestamp,
-                    origin_timestamp: message.origin_timestamp,
-                    headers,
-                    payload,
-                })
-            }
-
             let runtime = get_runtime();
             let result =
                 runtime.block_on(sink.consume(&topic_metadata, messages_metadata, messages));
@@ -435,8 +406,65 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
             }
         }
     }
+    fn decode_messages(
+        &self,
+        raw_messages: RawMessages,
+        topic_metadata: &TopicMetadata,
+        messages_metadata: &MessagesMetadata,
+    ) -> Result<Vec<ConsumedMessage>, SinkCallStatus> {
+        let mut messages = Vec::with_capacity(raw_messages.messages.len());
+        for message in raw_messages.messages {
+            let headers = if message.headers.is_empty() {
+                None
+            } else {
+                match postcard::from_bytes(&message.headers) {
+                    Ok(headers) => Some(headers),
+                    Err(err) => {
+                        error!(
+                            "Failed to decode message headers by sink connector with ID: {} from stream: {}, topic: {}. {err}",
+                            self.id, topic_metadata.stream, topic_metadata.topic
+                        );
+                        if self.at_least_once {
+                            return Err(SinkCallStatus::PermanentFailure);
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            // The runtime tags each run from `Payload::schema`, so the
+            // tag names a variant here rather than a wire format.
+            let payload = match Payload::try_from_schema(messages_metadata.schema, message.payload)
+            {
+                Ok(payload) => payload,
+                Err(err) => {
+                    error!(
+                        "Failed to decode message payload by sink connector with ID: {} from stream: {}, topic: {}. {err}",
+                        self.id, topic_metadata.stream, topic_metadata.topic
+                    );
+                    if self.at_least_once {
+                        return Err(SinkCallStatus::PermanentFailure);
+                    }
+                    continue;
+                }
+            };
+
+            messages.push(ConsumedMessage {
+                id: message.id,
+                offset: message.offset,
+                checksum: message.checksum,
+                timestamp: message.timestamp,
+                origin_timestamp: message.origin_timestamp,
+                headers,
+                payload,
+            });
+        }
+
+        Ok(messages)
+    }
 }
 
+/// Export the sink plugin entry points for the supplied implementation.
 #[macro_export]
 macro_rules! sink_connector {
     ($type:ty) => {
@@ -607,6 +635,7 @@ mod tests {
         ) -> Result<(), Error> {
             let mut consumed = self.consumed.lock().expect("recorder was poisoned");
             consumed.extend(messages.into_iter().map(|message| message.payload));
+            drop(consumed);
             Ok(())
         }
 

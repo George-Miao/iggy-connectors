@@ -17,7 +17,6 @@
 
 use crate::OutputFormat;
 use crate::buffer::FileBuffer;
-use chrono::{DateTime, Utc};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, HeaderName, MessagesMetadata, Payload, TopicMetadata,
     owned_value_into_serde_json,
@@ -42,7 +41,7 @@ struct JsonMessage<'a> {
     payload: Value,
 }
 
-pub(crate) fn format_message(
+pub fn format_message(
     message: ConsumedMessage,
     topic_metadata: &TopicMetadata,
     messages_metadata: &MessagesMetadata,
@@ -159,9 +158,9 @@ fn serialize_headers(
                     .map(Value::Number)
                     .unwrap_or(Value::String(s))
             }
-            _ => Value::String(value.to_string_value()),
+            HeaderKind::Int128 | HeaderKind::Uint128 => Value::String(value.to_string_value()),
         };
-        obj.insert(key_str, json_value);
+        let _: Option<_> = obj.insert(key_str, json_value);
     }
     Value::Object(obj)
 }
@@ -171,12 +170,10 @@ fn payload_to_json_value(payload: Payload) -> Value {
     match payload.into_json_document() {
         Payload::Json(value) => owned_value_into_serde_json(value),
         Payload::Text(text) | Payload::Proto(text) => Value::String(text),
-        Payload::Raw(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => Value::String(base64_encode(&bytes)),
-        },
-        Payload::FlatBuffer(bytes) => Value::String(base64_encode(&bytes)),
-        Payload::Avro(bytes) => Value::String(base64_encode(&bytes)),
+        Payload::Raw(bytes) => {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(base64_encode(&bytes)))
+        }
+        Payload::FlatBuffer(bytes) | Payload::Avro(bytes) => Value::String(base64_encode(&bytes)),
     }
 }
 
@@ -186,19 +183,17 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn timestamp_to_rfc3339(micros: u64) -> String {
-    let secs = (micros / 1_000_000) as i64;
-    let nanos = ((micros % 1_000_000) * 1_000) as u32;
-    DateTime::<Utc>::from_timestamp(secs, nanos)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    crate::path::timestamp_to_datetime(micros).map_or_else(
+        |_| "1970-01-01T00:00:00Z".to_string(),
+        |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
 }
 
 /// Finalize buffer entries into the output byte format.
-pub(crate) fn finalize_buffer(buffer: &mut FileBuffer, format: OutputFormat) -> Vec<u8> {
+pub fn finalize_buffer(buffer: &mut FileBuffer, format: OutputFormat) -> Vec<u8> {
     match format {
         OutputFormat::JsonLines => {
-            let mut result =
-                Vec::with_capacity(buffer.byte_len() + buffer.message_count() as usize);
+            let mut result = Vec::with_capacity(buffer.byte_len() + buffer.entries().len());
             for entry in buffer.entries() {
                 result.extend_from_slice(entry);
                 result.push(b'\n');
@@ -207,7 +202,7 @@ pub(crate) fn finalize_buffer(buffer: &mut FileBuffer, format: OutputFormat) -> 
         }
         OutputFormat::Raw => buffer.take_data(),
         OutputFormat::JsonArray => {
-            let separators = (buffer.message_count() as usize).saturating_sub(1);
+            let separators = buffer.entries().len().saturating_sub(1);
             let mut result = Vec::with_capacity(buffer.byte_len() + separators + b"[]".len());
             result.push(b'[');
             let mut first = true;
@@ -306,8 +301,8 @@ mod tests {
 
         let mut headers = BTreeMap::new();
         let key = iggy_common::HeaderKey::try_from("content-type").unwrap();
-        let value = iggy_common::HeaderValue::try_from("application/json").unwrap();
-        headers.insert(key, value);
+        let header = iggy_common::HeaderValue::try_from("application/json").unwrap();
+        let _: Option<_> = headers.insert(key, header);
         msg.headers = Some(headers);
 
         let topic = make_topic_metadata();

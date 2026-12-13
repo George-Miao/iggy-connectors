@@ -16,29 +16,35 @@
 // under the License.
 
 use super::{FieldValue, Transform, TransformType};
-use crate::{DecodedMessage, Error, Payload, TopicMetadata};
+use crate::{DecodedMessage, Error, TopicMetadata};
 use serde::{Deserialize, Serialize};
 
 /// A field to be added to messages
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Field {
+    /// JSON field name.
     pub key: String,
+    /// Literal or computed field value.
     pub value: FieldValue,
 }
 
-/// Configuration for the AddFields transform
+/// Configuration for the `AddFields` transform
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AddFieldsConfig {
+    /// Field rules applied to the message.
     #[serde(default)]
     pub fields: Vec<Field>,
 }
 
 /// Transform that adds fields to JSON messages
 pub struct AddFields {
+    /// Field rules applied to the message.
     pub fields: Vec<Field>,
 }
 
 impl AddFields {
+    /// Build the transform from its field rules.
+    #[must_use]
     pub fn new(cfg: AddFieldsConfig) -> Self {
         Self { fields: cfg.fields }
     }
@@ -51,16 +57,9 @@ impl Transform for AddFields {
 
     fn transform(
         &self,
-        metadata: &TopicMetadata,
+        _metadata: &TopicMetadata,
         message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
-        if self.fields.is_empty() {
-            return Ok(Some(message));
-        }
-
-        match &message.payload {
-            Payload::Json(_) => self.transform_json(metadata, message),
-            _ => Ok(Some(message)),
-        }
+        Ok(Some(self.transform_json(message)))
     }
 }

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Indexes messages as Meilisearch documents with optional Iggy metadata.
+
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use iggy_common::{HeaderKey, HeaderValue, IggyTimestamp};
@@ -72,14 +74,14 @@ struct State {
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MeilisearchDocumentAction {
+enum MeilisearchDocumentAction {
     #[default]
     Replace,
     Update,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct MeilisearchSinkConfig {
+struct MeilisearchSinkConfig {
     pub url: String,
     pub index: String,
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_optional_secret")]
@@ -100,7 +102,7 @@ pub struct MeilisearchSinkConfig {
 }
 
 #[derive(Debug)]
-pub struct MeilisearchSink {
+struct MeilisearchSink {
     id: u32,
     config: ResolvedMeilisearchSinkConfig,
     client: Option<Client>,
@@ -182,7 +184,7 @@ impl From<MeilisearchSinkConfig> for ResolvedMeilisearchSinkConfig {
 }
 
 impl MeilisearchSink {
-    pub fn new(id: u32, config: MeilisearchSinkConfig) -> Self {
+    fn new(id: u32, config: MeilisearchSinkConfig) -> Self {
         Self {
             id,
             config: config.into(),
@@ -199,7 +201,11 @@ impl MeilisearchSink {
     fn create_client(&self) -> Result<Client, Error> {
         let url = normalize_host(&self.config.url)?;
         warn_if_api_key_uses_insecure_http(&self.config.url, &url, self.config.api_key.is_some());
-        let api_key = self.config.api_key.as_ref().map(|key| key.expose_secret());
+        let api_key = self
+            .config
+            .api_key
+            .as_ref()
+            .map(ExposeSecret::expose_secret);
         Client::new(url, api_key).map_err(|error| {
             Error::Connection(format!("Failed to create Meilisearch client: {error}"))
         })
@@ -341,39 +347,7 @@ impl MeilisearchSink {
             payload,
         } = message;
 
-        let payload = payload.into_json_document();
-        let mut document = match payload {
-            Payload::Json(value) => {
-                Self::document_from_json_value(owned_value_into_serde_json(value))
-            }
-            Payload::Raw(bytes) => {
-                let mut bytes_copy = bytes.clone();
-                match simd_json::from_slice::<simd_json::OwnedValue>(&mut bytes_copy) {
-                    Ok(value) => Self::document_from_json_value(owned_value_into_serde_json(value)),
-                    Err(_) => Map::from_iter([
-                        (
-                            "data".to_string(),
-                            Value::String(general_purpose::STANDARD.encode(&bytes)),
-                        ),
-                        ("data_type".to_string(), Value::String("raw".to_string())),
-                        (
-                            "data_encoding".to_string(),
-                            Value::String(ENCODING_BASE64.to_string()),
-                        ),
-                    ]),
-                }
-            }
-            Payload::Text(text) | Payload::Proto(text) => Map::from_iter([
-                ("text".to_string(), Value::String(text)),
-                ("data_type".to_string(), Value::String("text".to_string())),
-            ]),
-            _ => {
-                return Err(Error::InvalidRecordValue(format!(
-                    "Unsupported payload format for Meilisearch sink: {}",
-                    messages_metadata.schema
-                )));
-            }
-        };
+        let mut document = Self::payload_document(payload, messages_metadata)?;
 
         let mut generated_id = None;
         if !document.contains_key(self.config.primary_key.as_str()) {
@@ -386,7 +360,8 @@ impl MeilisearchSink {
             if self.config.primary_key != DEFAULT_PRIMARY_KEY {
                 generated_id = Some(value.clone());
             }
-            document.insert(self.config.primary_key.clone(), Value::String(value));
+            let _: Option<_> =
+                document.insert(self.config.primary_key.clone(), Value::String(value));
         }
 
         if self.config.include_metadata {
@@ -437,7 +412,7 @@ impl MeilisearchSink {
             upsert_metadata_field(
                 &mut document,
                 "iggy_ingested_at",
-                Value::from(IggyTimestamp::now().as_millis() as i64),
+                Value::from(IggyTimestamp::now().as_millis()),
             );
             if let Some(headers) = headers.as_ref().filter(|headers| !headers.is_empty()) {
                 upsert_metadata_field(&mut document, "iggy_headers", headers_document(headers));
@@ -447,14 +422,55 @@ impl MeilisearchSink {
         Ok(Value::Object(document))
     }
 
+    fn payload_document(
+        payload: Payload,
+        messages_metadata: &MessagesMetadata,
+    ) -> Result<Map<String, Value>, Error> {
+        let payload = payload.into_json_document();
+        Ok(match payload {
+            Payload::Json(value) => {
+                Self::document_from_json_value(owned_value_into_serde_json(value))
+            }
+            Payload::Raw(bytes) => {
+                let mut bytes_copy = bytes.clone();
+                simd_json::from_slice::<simd_json::OwnedValue>(&mut bytes_copy).map_or_else(
+                    |_| {
+                        Map::from_iter([
+                            (
+                                "data".to_string(),
+                                Value::String(general_purpose::STANDARD.encode(&bytes)),
+                            ),
+                            ("data_type".to_string(), Value::String("raw".to_string())),
+                            (
+                                "data_encoding".to_string(),
+                                Value::String(ENCODING_BASE64.to_string()),
+                            ),
+                        ])
+                    },
+                    |value| Self::document_from_json_value(owned_value_into_serde_json(value)),
+                )
+            }
+            Payload::Text(text) | Payload::Proto(text) => Map::from_iter([
+                ("text".to_string(), Value::String(text)),
+                ("data_type".to_string(), Value::String("text".to_string())),
+            ]),
+            Payload::Avro(_) | Payload::FlatBuffer(_) => {
+                return Err(Error::InvalidRecordValue(format!(
+                    "Unsupported payload format for Meilisearch sink: {}",
+                    messages_metadata.schema
+                )));
+            }
+        })
+    }
+
     fn document_from_json_value(value: Value) -> Map<String, Value> {
         match value {
             Value::Object(object) => object,
-            other => {
-                let mut object = Map::new();
-                object.insert("value".to_string(), other);
-                object
-            }
+            other @ (Value::Array(_)
+            | Value::Null
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Number(_)) => Map::from_iter([("value".to_string(), other)]),
         }
     }
 
@@ -553,8 +569,7 @@ impl MeilisearchSink {
                 return Ok(());
             }
             return Err(Error::PermanentHttpError(format!(
-                "Meilisearch task failed: {}",
-                failure
+                "Meilisearch task failed: {failure}"
             )));
         }
 
@@ -575,8 +590,7 @@ impl MeilisearchSink {
         if task.is_failure() {
             let failure = task.unwrap_failure();
             return Err(Error::PermanentHttpError(format!(
-                "Meilisearch task failed: {}",
-                failure
+                "Meilisearch task failed: {failure}"
             )));
         }
 
@@ -618,11 +632,11 @@ impl MeilisearchSink {
                 return Ok(status);
             }
 
-            let remaining = self.config.task_timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
+            let poll_budget = self.config.task_timeout.saturating_sub(started.elapsed());
+            if poll_budget.is_zero() {
                 break;
             }
-            sleep(cmp::min(self.config.task_poll_interval, remaining)).await;
+            sleep(cmp::min(self.config.task_poll_interval, poll_budget)).await;
         }
 
         Err(Error::HttpRequestFailed(format!(
@@ -702,11 +716,11 @@ impl MeilisearchSink {
                     warn!(
                         "Meilisearch {operation} failed (retry {retries}/{max_retries}): {error}. Retrying in {delay:?}..."
                     );
-                    let remaining = self.config.timeout.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
+                    let retry_budget = self.config.timeout.saturating_sub(started.elapsed());
+                    if retry_budget.is_zero() {
                         return Err(map_sdk_error(error));
                     }
-                    sleep(cmp::min(delay, remaining)).await;
+                    sleep(cmp::min(delay, retry_budget)).await;
                 }
                 Err(_) => {
                     if retries >= max_retries {
@@ -721,14 +735,14 @@ impl MeilisearchSink {
                         "Meilisearch {operation} timed out after {:?} (retry {retries}/{max_retries}). Retrying in {delay:?}...",
                         self.config.timeout
                     );
-                    let remaining = self.config.timeout.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
+                    let retry_budget = self.config.timeout.saturating_sub(started.elapsed());
+                    if retry_budget.is_zero() {
                         return Err(Error::HttpRequestFailed(format!(
                             "Meilisearch {operation} timed out after {:?}",
                             self.config.timeout
                         )));
                     }
-                    sleep(cmp::min(delay, remaining)).await;
+                    sleep(cmp::min(delay, retry_budget)).await;
                 }
             }
         }
@@ -781,10 +795,10 @@ impl Sink for MeilisearchSink {
         messages_metadata: MessagesMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
-        let mut state = self.state.lock().await;
-        state.invocations_count += 1;
-        let invocation = state.invocations_count;
-        drop(state);
+        let mut counters = self.state.lock().await;
+        counters.invocations_count += 1;
+        let invocation = counters.invocations_count;
+        drop(counters);
 
         info!(
             "Meilisearch sink with ID: {} received: {} messages, schema: {}, stream: {}, topic: {}, partition: {}, offset: {}, invocation: {}",
@@ -838,6 +852,7 @@ impl Sink for MeilisearchSink {
                     "Accepted {} of {} messages into Meilisearch index '{}'",
                     accepted, messages_count, self.config.index
                 );
+                drop(state);
                 Ok(())
             }
             Err(partial_error) => {
@@ -962,11 +977,10 @@ fn sanitize_url_for_log(raw: &str) -> String {
         return "<invalid-url>".to_string();
     };
 
-    if !url.username().is_empty() {
-        let _ = url.set_username("");
-    }
-    if url.password().is_some() {
-        let _ = url.set_password(None);
+    if (!url.username().is_empty() && url.set_username("").is_err())
+        || (url.password().is_some() && url.set_password(None).is_err())
+    {
+        return "<invalid-url>".to_string();
     }
     url.to_string().trim_end_matches('/').to_string()
 }
@@ -1046,8 +1060,7 @@ fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or(false)
+            .is_ok_and(|address| address.is_loopback())
 }
 
 #[derive(Debug)]
@@ -1075,48 +1088,38 @@ fn is_index_not_found(error: &MeilisearchSdkError) -> bool {
 }
 
 fn is_transient_sdk_error(error: &MeilisearchSdkError) -> bool {
-    match error {
-        MeilisearchSdkError::Meilisearch(meilisearch_error) => {
-            meilisearch_error.error_type == MeilisearchErrorType::Internal
-        }
-        MeilisearchSdkError::MeilisearchCommunication(communication_error) => {
-            communication_error.status_code == 0
-                || communication_error.status_code == 429
-                || communication_error.status_code >= 500
-        }
-        MeilisearchSdkError::HttpError(_) | MeilisearchSdkError::Timeout => true,
-        _ => false,
+    if let MeilisearchSdkError::Meilisearch(response) = error {
+        response.error_type == MeilisearchErrorType::Internal
+    } else if let MeilisearchSdkError::MeilisearchCommunication(response) = error {
+        matches!(response.status_code, 0 | 429 | 500..)
+    } else {
+        matches!(
+            error,
+            MeilisearchSdkError::HttpError(_) | MeilisearchSdkError::Timeout
+        )
     }
 }
 
 fn map_sdk_error(error: MeilisearchSdkError) -> Error {
-    match error {
-        MeilisearchSdkError::Meilisearch(meilisearch_error) => {
-            if meilisearch_error.error_type == MeilisearchErrorType::Internal {
-                Error::HttpRequestFailed(meilisearch_error.to_string())
-            } else {
-                Error::PermanentHttpError(meilisearch_error.to_string())
-            }
-        }
-        MeilisearchSdkError::MeilisearchCommunication(communication_error) => {
-            if communication_error.status_code == 0
-                || communication_error.status_code == 429
-                || communication_error.status_code >= 500
-            {
-                Error::HttpRequestFailed(communication_error.to_string())
-            } else {
-                Error::PermanentHttpError(communication_error.to_string())
-            }
-        }
-        MeilisearchSdkError::ParseError(error) => {
-            Error::Serialization(format!("Invalid Meilisearch response: {error}"))
-        }
-        MeilisearchSdkError::Timeout => {
-            Error::HttpRequestFailed("Meilisearch task timed out".to_string())
-        }
-        MeilisearchSdkError::HttpError(error) => Error::HttpRequestFailed(error.to_string()),
-        other => Error::HttpRequestFailed(other.to_string()),
+    let transient = is_transient_sdk_error(&error);
+    if let MeilisearchSdkError::ParseError(source) = error {
+        return Error::Serialization(format!("Invalid Meilisearch response: {source}"));
     }
+    if matches!(error, MeilisearchSdkError::Timeout) {
+        return Error::HttpRequestFailed("Meilisearch task timed out".to_string());
+    }
+    if let MeilisearchSdkError::HttpError(source) = error {
+        return Error::HttpRequestFailed(source.to_string());
+    }
+    if !transient
+        && matches!(
+            error,
+            MeilisearchSdkError::Meilisearch(_) | MeilisearchSdkError::MeilisearchCommunication(_)
+        )
+    {
+        return Error::PermanentHttpError(error.to_string());
+    }
+    Error::HttpRequestFailed(error.to_string())
 }
 
 #[cfg(test)]

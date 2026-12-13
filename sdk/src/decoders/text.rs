@@ -18,6 +18,7 @@
 use crate::{Error, Payload, Schema, StreamDecoder};
 use tracing::error;
 
+/// Reads messages encoded as UTF-8 text.
 pub struct TextStreamDecoder;
 
 impl StreamDecoder for TextStreamDecoder {

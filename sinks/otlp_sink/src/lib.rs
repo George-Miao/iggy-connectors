@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exports protobuf log batches to an OTLP/HTTP collector with bounded retries.
+
 mod batch;
 mod exporter;
 mod logs;
@@ -54,7 +56,7 @@ const RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Compression {
+enum Compression {
     #[default]
     None,
     Gzip,
@@ -65,7 +67,7 @@ pub enum Compression {
 #[derive(Debug, Clone, Deserialize)]
 // Every key but `endpoint` is optional, so a misspelled one would take its default in silence.
 #[serde(deny_unknown_fields)]
-pub struct OtlpSinkConfig {
+struct OtlpSinkConfig {
     /// The base URL, `http(s)://host:4318`, to which `/v1/logs` is appended.
     pub endpoint: String,
     pub compression: Option<Compression>,
@@ -224,9 +226,10 @@ struct Counters {
 
 impl Counters {
     fn record_attempts(&self, attempts: u32, elapsed: Duration) {
-        self.retries
+        let _: u64 = self
+            .retries
             .fetch_add(u64::from(attempts.saturating_sub(1)), Ordering::Relaxed);
-        self.batch_latency_micros.fetch_add(
+        let _: u64 = self.batch_latency_micros.fetch_add(
             u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
@@ -237,6 +240,10 @@ impl fmt::Display for Counters {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let batches = load(&self.batches_sent) + load(&self.batches_failed);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "The log rounds the running average to three decimal places in milliseconds"
+        )]
         let average_latency_ms = load(&self.batch_latency_micros)
             .checked_div(batches)
             .unwrap_or(0) as f64
@@ -257,7 +264,7 @@ impl fmt::Display for Counters {
 }
 
 #[derive(Debug)]
-pub struct OtlpSink {
+struct OtlpSink {
     id: u32,
     config: OtlpSinkConfig,
     /// Set by `open()`.
@@ -266,7 +273,7 @@ pub struct OtlpSink {
 }
 
 impl OtlpSink {
-    pub fn new(id: u32, config: OtlpSinkConfig) -> Self {
+    fn new(id: u32, config: OtlpSinkConfig) -> Self {
         Self {
             id,
             config,
@@ -290,7 +297,8 @@ impl OtlpSink {
         } = prepared;
 
         if let Some((offset, reason)) = &first_dropped {
-            self.counters
+            let _: u64 = self
+                .counters
                 .messages_dropped
                 .fetch_add(dropped, Ordering::Relaxed);
             warn!(
@@ -326,17 +334,19 @@ impl OtlpSink {
             {
                 Ok(()) => {
                     exported += messages;
-                    self.counters
+                    let _: u64 = self
+                        .counters
                         .messages_sent
                         .fetch_add(messages, Ordering::Relaxed);
-                    self.counters.batches_sent.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.counters.batches_sent.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(error) => {
-                    self.counters
+                    let _: u64 = self
+                        .counters
                         .messages_failed
                         .fetch_add(messages, Ordering::Relaxed);
-                    self.counters.batches_failed.fetch_add(1, Ordering::Relaxed);
-                    export_error.get_or_insert(error);
+                    let _: u64 = self.counters.batches_failed.fetch_add(1, Ordering::Relaxed);
+                    let _: &mut _ = export_error.get_or_insert(error);
                 }
             }
         }
@@ -355,7 +365,7 @@ impl OtlpSink {
 
         // A failed export is the more urgent of the two, so the SDK logs it first.
         export_error
-            .or(first_dropped.map(|(_, reason)| reason))
+            .or_else(|| first_dropped.map(|(_, reason)| reason))
             .map_or(Ok(()), Err)
     }
 
@@ -401,7 +411,8 @@ impl OtlpSink {
                 // Rejected items were seen and refused by the receiver, which the
                 // specification says must not be retried.
                 if let Some((rejected, reason)) = logs::rejected_log_records(&response) {
-                    self.counters
+                    let _: u64 = self
+                        .counters
                         .items_rejected
                         .fetch_add(u64::try_from(rejected).unwrap_or(0), Ordering::Relaxed);
                     warn!("{context}: receiver rejected {rejected} log records: {reason}");
@@ -480,8 +491,8 @@ fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Dur
 fn endpoint_for_log(endpoint: &Url) -> Url {
     let mut url = endpoint.clone();
     // Both only fail for URLs that cannot carry credentials in the first place.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
+    let _: Option<()> = url.set_username("").ok();
+    let _: Option<()> = url.set_password(None).ok();
     url.set_query(None);
     url
 }
@@ -774,7 +785,7 @@ mod tests {
         config.max_retries = Some(1);
         let mut sink = OtlpSink::new(1, config);
         let valid = ExportLogsServiceRequest {
-            resource_logs: vec![Default::default()],
+            resource_logs: vec![ResourceLogs::default()],
         }
         .encode_to_vec();
 

@@ -21,14 +21,17 @@
 //! a member leaves. These tests therefore tell the members apart by the
 //! clients that the server lists, each with the number of groups it is in.
 
+use std::net::TcpListener;
+use std::time::Duration;
+
 use iggy::prelude::{Identifier, IggyClient, StreamClient, SystemClient};
 use iggy_common::ClientInfo;
 use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
 use integration::harness::{seeds, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
 use reqwest::Client;
-use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::process::Command;
+use tokio::time::{Instant, sleep, timeout};
 
 const FIRST_SINK_KEY: &str = "stdout_first";
 const SECOND_SINK_KEY: &str = "stdout_second";
@@ -44,6 +47,7 @@ const MEMBERSHIP_BUDGET: Duration = Duration::from_secs(30);
 const LOGOUT_BUDGET: Duration = Duration::from_secs(10);
 const CLIENTS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INSTANCE_CLOSE_BUDGET: Duration = Duration::from_secs(10);
+const STARTUP_FAILURE_BUDGET: Duration = Duration::from_secs(60);
 const STDOUT_SINK_OPENED: &str = "Opened stdout sink connector with ID: ";
 
 #[iggy_harness(
@@ -206,23 +210,59 @@ async fn given_running_sink_when_restart_setup_fails_should_close_the_new_plugin
         response.status()
     );
 
-    let opened = last_opened_stdout_sink_id(&runtime.collect_logs().0)
+    let closed = expected_close_log(&runtime.collect_logs().0)
         .expect("the restart should open a new plugin instance");
-    let closed = format!("Stdout sink connector with ID: {opened} is closed.");
     let deadline = Instant::now() + INSTANCE_CLOSE_BUDGET;
     while !runtime.collect_logs().0.contains(&closed) && Instant::now() < deadline {
         sleep(CLIENTS_POLL_INTERVAL).await;
     }
     assert!(
         runtime.collect_logs().0.contains(&closed),
-        "the failed restart should close the plugin instance {opened} that it opened"
+        "the failed restart should close its plugin instance, expected: {closed}"
     );
 }
 
-/// The id of the stdout sink instance that the runtime opened last.
-fn last_opened_stdout_sink_id(logs: &str) -> Option<u32> {
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_running_sink_when_http_bind_fails_should_close_the_plugin_before_exit(
+    harness: &TestHarness,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve the HTTP address");
+    let address = listener.local_addr().unwrap().to_string();
+    let server = harness.server().tcp_addr().expect("server TCP address");
+    let output = timeout(
+        STARTUP_FAILURE_BUDGET,
+        Command::new(env!("CARGO_BIN_EXE_iggy-connectors"))
+            .env(
+                "IGGY_CONNECTORS_CONFIG_PATH",
+                "tests/runtime/sink_restart.toml",
+            )
+            .env("IGGY_CONNECTORS_IGGY_ADDRESS", server.to_string())
+            .env("IGGY_CONNECTORS_HTTP_ADDRESS", &address)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the runtime must exit on HTTP bind failure")
+    .expect("spawn iggy-connectors");
+    let logs = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "HTTP bind should fail: {logs}");
+    assert!(
+        logs.contains(&format!("Failed to start HTTP listener on {address}")),
+        "startup error should identify the occupied address: {logs}"
+    );
+    let closed = expected_close_log(&logs)
+        .unwrap_or_else(|| panic!("sink must open before the bind failure: {logs}"));
+    assert!(logs.contains(&closed), "missing {closed} in {logs}");
+}
+
+fn expected_close_log(logs: &str) -> Option<String> {
     let start = logs.rfind(STDOUT_SINK_OPENED)? + STDOUT_SINK_OPENED.len();
-    logs[start..].split(',').next()?.parse().ok()
+    let id: u32 = logs[start..].split(',').next()?.parse().ok()?;
+    Some(format!("Stdout sink connector with ID: {id} is closed."))
 }
 
 async fn wait_for_sink_group(

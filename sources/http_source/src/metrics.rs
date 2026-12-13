@@ -193,7 +193,7 @@ impl Metrics {
             endpoints_active.clone(),
         );
 
-        Metrics {
+        Self {
             registry,
             scrape: Mutex::new(()),
             requests,
@@ -214,7 +214,8 @@ impl Metrics {
     /// cache would have to cover every kind and status combination.
     pub fn record_request(&self, instance: &str, kind: PathKind, status: u16, elapsed: Duration) {
         let status = StatusClass::from(status);
-        self.requests
+        let _: u64 = self
+            .requests
             .get_or_create(&RequestLabels {
                 instance: instance.to_owned(),
                 kind,
@@ -230,32 +231,36 @@ impl Metrics {
     }
 
     pub fn record_rejected_full(&self, instance: &str) {
-        self.rejected_full.get_or_create(&label(instance)).inc();
+        let _: u64 = self.rejected_full.get_or_create(&label(instance)).inc();
     }
 
     /// Separate from `rejected_full` on purpose: backpressure tells a sender to
     /// retry, a bridge with no receiver never will, and folding them together
     /// would hide the second inside the first.
     pub fn record_rejected_disconnected(&self, instance: &str) {
-        self.rejected_disconnected
+        let _: u64 = self
+            .rejected_disconnected
             .get_or_create(&label(instance))
             .inc();
     }
 
     pub fn record_dropped_on_close(&self, instance: &str, dropped: u64) {
-        self.dropped_on_close
+        let _: u64 = self
+            .dropped_on_close
             .get_or_create(&label(instance))
             .inc_by(dropped);
     }
 
     pub fn record_headers(&self, instance: &str, clamped: u64, dropped: u64) {
         if clamped > 0 {
-            self.headers_clamped
+            let _: u64 = self
+                .headers_clamped
                 .get_or_create(&label(instance))
                 .inc_by(clamped);
         }
         if dropped > 0 {
-            self.headers_dropped
+            let _: u64 = self
+                .headers_dropped
                 .get_or_create(&label(instance))
                 .inc_by(dropped);
         }
@@ -298,11 +303,17 @@ impl Metrics {
                 let registry = instance.registry();
                 (
                     instance.instance_name.clone(),
-                    instance.sender.len() as i64,
-                    instance.config.buffer_capacity as i64,
+                    i64::try_from(instance.sender.len()).unwrap_or(i64::MAX),
+                    i64::try_from(instance.config.buffer_capacity).unwrap_or(i64::MAX),
                     [
-                        registry.serving_count_by_origin(EndpointOrigin::Static, now) as i64,
-                        registry.serving_count_by_origin(EndpointOrigin::Dynamic, now) as i64,
+                        i64::try_from(
+                            registry.serving_count_by_origin(EndpointOrigin::Static, now),
+                        )
+                        .unwrap_or(i64::MAX),
+                        i64::try_from(
+                            registry.serving_count_by_origin(EndpointOrigin::Dynamic, now),
+                        )
+                        .unwrap_or(i64::MAX),
                     ],
                 )
             })
@@ -321,15 +332,17 @@ impl Metrics {
         self.endpoints_active.clear();
         for (instance_name, used, capacity, [static_count, dynamic_count]) in readings {
             let instance_label = label(&instance_name);
-            self.buffer_used.get_or_create(&instance_label).set(used);
-            self.buffer_capacity
+            let _: i64 = self.buffer_used.get_or_create(&instance_label).set(used);
+            let _: i64 = self
+                .buffer_capacity
                 .get_or_create(&instance_label)
                 .set(capacity);
             for (origin, count) in [
                 (EndpointOrigin::Static, static_count),
                 (EndpointOrigin::Dynamic, dynamic_count),
             ] {
-                self.endpoints_active
+                let _: i64 = self
+                    .endpoints_active
                     .get_or_create(&EndpointLabels {
                         instance: instance_name.clone(),
                         kind: origin,
@@ -351,7 +364,7 @@ impl Metrics {
 
 impl Default for Metrics {
     fn default() -> Self {
-        Metrics::new()
+        Self::new()
     }
 }
 

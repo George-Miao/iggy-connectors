@@ -47,7 +47,10 @@ pub struct RuntimeContext {
     pub state_factory: Arc<dyn StateStorageFactory>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Startup passes the two plugin registries with their configurations and shared services"
+)]
 pub fn init(
     config: &ConnectorsRuntimeConfig,
     sinks_config: &HashMap<String, SinkConfig>,
@@ -69,8 +72,8 @@ pub fn init(
     let sinks = SinkManager::new(sink_details);
     let sources = SourceManager::new(source_details);
 
-    metrics.set_sinks_total(sinks_config.len() as u32);
-    metrics.set_sources_total(sources_config.len() as u32);
+    metrics.set_sinks_total(u32::try_from(sinks_config.len()).unwrap_or(u32::MAX));
+    metrics.set_sources_total(u32::try_from(sources_config.len()).unwrap_or(u32::MAX));
 
     RuntimeContext {
         sinks,
@@ -89,16 +92,16 @@ fn map_sinks(
     sink_wrappers: &[SinkConnectorWrapper],
 ) -> Vec<SinkDetails> {
     let mut sinks = vec![];
-    for sink_wrapper in sink_wrappers.iter() {
-        for sink_plugin in sink_wrapper.plugins.iter() {
-            let Some(sink_config) = sinks_config.get(&sink_plugin.key) else {
+    for sink_wrapper in sink_wrappers {
+        for sink_plugin in &sink_wrapper.plugins {
+            let Some(config) = sinks_config.get(&sink_plugin.key) else {
                 error!("Missing sink config for: {}", sink_plugin.key);
                 continue;
             };
 
             let status = if sink_plugin.error.is_some() {
                 ConnectorStatus::Error
-            } else if sink_config.enabled {
+            } else if config.enabled {
                 ConnectorStatus::Starting
             } else {
                 ConnectorStatus::Stopped
@@ -107,19 +110,19 @@ fn map_sinks(
             sinks.push(SinkDetails {
                 info: SinkInfo {
                     id: sink_plugin.id,
-                    key: sink_plugin.key.to_owned(),
-                    name: sink_plugin.name.to_owned(),
-                    path: sink_plugin.path.to_owned(),
-                    version: sink_plugin.version.to_owned(),
-                    enabled: sink_config.enabled,
+                    key: sink_plugin.key.clone(),
+                    name: sink_plugin.name.clone(),
+                    path: sink_plugin.path.clone(),
+                    version: sink_plugin.version.clone(),
+                    enabled: config.enabled,
                     status,
                     last_error: sink_plugin
                         .error
                         .as_ref()
-                        .map(|err| ConnectorError::new(&err.to_string())),
+                        .map(|err| ConnectorError::new(&err.clone())),
                     plugin_config_format: sink_plugin.config_format,
                 },
-                config: sink_config.clone(),
+                config: config.clone(),
                 shutdown_tx: None,
                 task_handles: vec![],
                 container: None,
@@ -135,16 +138,16 @@ fn map_sources(
     source_wrappers: &[SourceConnectorWrapper],
 ) -> Vec<SourceDetails> {
     let mut sources = vec![];
-    for source_wrapper in source_wrappers.iter() {
-        for source_plugin in source_wrapper.plugins.iter() {
-            let Some(source_config) = sources_config.get(&source_plugin.key) else {
+    for source_wrapper in source_wrappers {
+        for source_plugin in &source_wrapper.plugins {
+            let Some(config) = sources_config.get(&source_plugin.key) else {
                 error!("Missing source config for: {}", source_plugin.key);
                 continue;
             };
 
             let status = if source_plugin.error.is_some() {
                 ConnectorStatus::Error
-            } else if source_config.enabled {
+            } else if config.enabled {
                 ConnectorStatus::Starting
             } else {
                 ConnectorStatus::Stopped
@@ -153,19 +156,19 @@ fn map_sources(
             sources.push(SourceDetails {
                 info: SourceInfo {
                     id: source_plugin.id,
-                    key: source_plugin.key.to_owned(),
-                    name: source_plugin.name.to_owned(),
-                    path: source_plugin.path.to_owned(),
-                    version: source_plugin.version.to_owned(),
-                    enabled: source_config.enabled,
+                    key: source_plugin.key.clone(),
+                    name: source_plugin.name.clone(),
+                    path: source_plugin.path.clone(),
+                    version: source_plugin.version.clone(),
+                    enabled: config.enabled,
                     status,
                     last_error: source_plugin
                         .error
                         .as_ref()
-                        .map(|err| ConnectorError::new(&err.to_string())),
+                        .map(|err| ConnectorError::new(&err.clone())),
                     plugin_config_format: source_plugin.config_format,
                 },
-                config: source_config.clone(),
+                config: config.clone(),
                 handler_tasks: vec![],
                 container: None,
                 restart_guard: Arc::new(Mutex::new(())),

@@ -22,14 +22,22 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::error;
 
+/// Decoding options for `FlatBuffers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlatBufferConfig {
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Name of the root table in the schema.
     pub root_table_name: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Return a JSON document instead of the encoded bytes.
     pub extract_as_json: bool,
+    /// Requested policy for fields absent from the schema.
     pub preserve_unknown_fields: bool,
+    /// Check the buffer before decoding.
     pub verify_buffers: bool,
+    /// Directories to search for schema imports.
     pub include_paths: Vec<PathBuf>,
 }
 
@@ -47,19 +55,28 @@ impl Default for FlatBufferConfig {
     }
 }
 
+/// Reads messages encoded as `FlatBuffers`.
 pub struct FlatBufferStreamDecoder {
     config: FlatBufferConfig,
 }
 
 impl FlatBufferStreamDecoder {
-    pub fn new(config: FlatBufferConfig) -> Self {
+    /// Use the supplied format settings.
+    #[must_use]
+    pub const fn new(config: FlatBufferConfig) -> Self {
         Self { config }
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(FlatBufferConfig::default())
     }
 
+    /// Replace the codec settings.
+    ///
+    /// # Errors
+    /// This implementation accepts every configuration.
     pub fn update_config(&mut self, config: FlatBufferConfig) -> Result<(), Error> {
         self.config = config;
         Ok(())
@@ -83,24 +100,24 @@ impl FlatBufferStreamDecoder {
 
         let mut json_map = Box::new(simd_json::owned::Object::new());
 
-        json_map.insert(
+        let _: Option<_> = json_map.insert(
             "buffer_size".to_string(),
             simd_json::OwnedValue::from(data.len()),
         );
-        json_map.insert(
+        let _: Option<_> = json_map.insert(
             "has_root_table".to_string(),
             simd_json::OwnedValue::from(true),
         );
 
         if let Some(root_table_name) = &self.config.root_table_name {
-            json_map.insert(
+            let _: Option<_> = json_map.insert(
                 "root_table_type".to_string(),
                 simd_json::OwnedValue::from(root_table_name.clone()),
             );
         }
 
         let base64_data = base64::engine::general_purpose::STANDARD.encode(data);
-        json_map.insert(
+        let _: Option<_> = json_map.insert(
             "raw_data_base64".to_string(),
             simd_json::OwnedValue::from(base64_data),
         );
@@ -184,8 +201,9 @@ mod tests {
     #[test]
     fn decode_should_apply_field_mappings_when_configured() {
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("buffer_size".to_string(), "size".to_string());
-        field_mappings.insert("root_table_type".to_string(), "table_type".to_string());
+        let _: Option<_> = field_mappings.insert("buffer_size".to_string(), "size".to_string());
+        let _: Option<_> =
+            field_mappings.insert("root_table_type".to_string(), "table_type".to_string());
 
         let config = FlatBufferConfig {
             field_mappings: Some(field_mappings),

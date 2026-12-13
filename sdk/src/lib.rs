@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Plugin interfaces, message codecs and transformations for Apache Iggy connectors.
+
 use async_trait::async_trait;
 use base64::{self, Engine};
 use decoders::{
@@ -38,14 +40,20 @@ use tokio::runtime::Runtime;
 #[cfg(feature = "api")]
 pub mod api;
 pub mod convert;
+/// Wire formats accepted by sink pipelines.
 pub mod decoders;
+/// Wire formats produced by source pipelines.
 pub mod encoders;
 pub mod headers;
 pub mod json;
+/// Forwarding plugin logs to the host.
 pub mod log;
 pub mod retry;
+/// Sink plugin entry points and delivery callbacks.
 pub mod sink;
+/// Source plugin entry points and batch acknowledgments.
 pub mod source;
+/// Message transformations for source and sink pipelines.
 pub mod transforms;
 
 pub use convert::{owned_value_into_serde_json, owned_value_to_serde_json};
@@ -60,19 +68,29 @@ pub mod connector_macro_support {
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
+/// Return the Tokio runtime shared by this plugin's connector instances.
+///
+/// # Panics
+/// Panics if Tokio cannot initialize the plugin runtime.
+#[expect(
+    clippy::expect_used,
+    reason = "Plugin entry points require a shared runtime and this public accessor is infallible"
+)]
 pub fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
 }
 
 /// Connector state wrapper holding serialized state bytes.
-/// The inner bytes are serialized/deserialized using MessagePack via the helper methods.
+///
+/// The inner bytes are serialized/deserialized using `MessagePack` via the helper methods.
 /// Note: Serialize/Deserialize derives are required for FFI boundary (postcard serialization).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConnectorState(pub Vec<u8>);
 
 impl ConnectorState {
-    /// Deserializes the connector state into the specified type using MessagePack.
+    /// Deserializes the connector state into the specified type using `MessagePack`.
     /// Returns `None` if deserialization fails, logging the error.
+    #[must_use]
     pub fn deserialize<T: serde::de::DeserializeOwned>(
         self,
         connector_name: &str,
@@ -87,7 +105,7 @@ impl ConnectorState {
             .ok()
     }
 
-    /// Serializes the provided state into a `ConnectorState` using MessagePack.
+    /// Serializes the provided state into a `ConnectorState` using `MessagePack`.
     /// Returns `None` if serialization fails, logging the error.
     pub fn serialize<T: serde::Serialize>(
         state: &T,
@@ -106,6 +124,7 @@ impl ConnectorState {
 }
 
 /// The Source trait defines the interface for a source connector, responsible for producing the messages to the configured stream and topic.
+///
 /// Once the messages are produced (e.g. fetched from an external API), they will be sent further to the specified destination.
 #[async_trait]
 pub trait Source: Send + Sync {
@@ -143,6 +162,7 @@ pub trait Source: Send + Sync {
 }
 
 /// The Sink trait defines the interface for a sink connector, responsible for consuming the messages from the configured topics.
+///
 /// Once the messages are consumed (and optionally transformed before), they should be sent further to the specified destination.
 #[async_trait]
 pub trait Sink: Send + Sync {
@@ -165,6 +185,7 @@ pub trait Sink: Send + Sync {
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error>;
 
+    /// Whether this sink must be opened with at-least-once delivery.
     fn requires_at_least_once(&self) -> bool {
         false
     }
@@ -178,6 +199,9 @@ pub trait Sink: Send + Sync {
     /// partitions handed over so far.
     /// Return [`Error::Unsupported`] when the sink, or the configuration it was opened with,
     /// cannot keep that promise. The default does.
+    ///
+    /// # Errors
+    /// Returns `Error::Unsupported` if the sink cannot meet the delivery contract.
     fn enable_at_least_once(&mut self) -> Result<(), Error> {
         Err(Error::Unsupported(
             "this sink does not support at-least-once delivery".to_owned(),
@@ -210,13 +234,20 @@ pub trait Sink: Send + Sync {
     async fn close(&mut self) -> Result<(), Error>;
 }
 
+/// Message content after decoding or transformation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Payload {
+    /// A JSON document.
     Json(simd_json::OwnedValue),
+    /// Uninterpreted bytes.
     Raw(Vec<u8>),
+    /// UTF-8 text.
     Text(String),
+    /// Text representation of a protobuf payload.
     Proto(String),
+    /// A `FlatBuffers` buffer.
     FlatBuffer(Vec<u8>),
+    /// Avro data.
     Avro(Vec<u8>),
 }
 
@@ -225,19 +256,20 @@ impl Payload {
     ///
     /// Not the same thing as `StreamDecoder::schema`, which names the wire
     /// format a decoder reads rather than the variant it hands back: the Avro
-    /// and FlatBuffer decoders return `Payload::Json` whenever `extract_as_json`
+    /// and `FlatBuffer` decoders return `Payload::Json` whenever `extract_as_json`
     /// is set, and the Proto decoder returns `Payload::Json` or `Payload::Raw`
     /// depending on the path it takes. A transform may change the variant again
     /// after that. Anything tagging a payload for transport has to read the tag
     /// off the payload it actually holds.
+    #[must_use]
     pub const fn schema(&self) -> Schema {
         match self {
-            Payload::Json(_) => Schema::Json,
-            Payload::Raw(_) => Schema::Raw,
-            Payload::Text(_) => Schema::Text,
-            Payload::Proto(_) => Schema::Proto,
-            Payload::FlatBuffer(_) => Schema::FlatBuffer,
-            Payload::Avro(_) => Schema::Avro,
+            Self::Json(_) => Schema::Json,
+            Self::Raw(_) => Schema::Raw,
+            Self::Text(_) => Schema::Text,
+            Self::Proto(_) => Schema::Proto,
+            Self::FlatBuffer(_) => Schema::FlatBuffer,
+            Self::Avro(_) => Schema::Avro,
         }
     }
 
@@ -248,20 +280,23 @@ impl Payload {
     /// format a source plugin sent. The two disagree on `Schema::Proto`: it
     /// means protobuf wire bytes to a source and a `Payload::Proto` string
     /// here, so the sink path needs its own inverse to get its variant back.
+    ///
+    /// # Errors
+    /// Returns an error for invalid JSON or invalid UTF-8 in a text variant.
     pub fn try_from_schema(schema: Schema, mut value: Vec<u8>) -> Result<Self, Error> {
         match schema {
-            Schema::Json => Ok(Payload::Json(
+            Schema::Json => Ok(Self::Json(
                 crate::json::to_owned_value(&mut value).map_err(|_| Error::InvalidJsonPayload)?,
             )),
-            Schema::Raw => Ok(Payload::Raw(value)),
-            Schema::Text => Ok(Payload::Text(
+            Schema::Raw => Ok(Self::Raw(value)),
+            Schema::Text => Ok(Self::Text(
                 String::from_utf8(value).map_err(|_| Error::InvalidTextPayload)?,
             )),
-            Schema::Proto => Ok(Payload::Proto(
+            Schema::Proto => Ok(Self::Proto(
                 String::from_utf8(value).map_err(|_| Error::InvalidProtobufPayload)?,
             )),
-            Schema::FlatBuffer => Ok(Payload::FlatBuffer(value)),
-            Schema::Avro => Ok(Payload::Avro(value)),
+            Schema::FlatBuffer => Ok(Self::FlatBuffer(value)),
+            Schema::Avro => Ok(Self::Avro(value)),
         }
     }
 
@@ -274,16 +309,16 @@ impl Payload {
     /// `None` means the text has to be treated as text. Every other variant is
     /// `None`.
     ///
-    /// Proto text is parsed from a copy: simd_json mutates its buffer even when
+    /// Proto text is parsed from a copy: `simd_json` mutates its buffer even when
     /// the parse fails, and the text has to survive for the fallback.
     pub fn json_document(&self) -> Option<Cow<'_, simd_json::OwnedValue>> {
         match self {
-            Payload::Json(value) => Some(Cow::Borrowed(value)),
-            Payload::Proto(text) => {
+            Self::Json(value) => Some(Cow::Borrowed(value)),
+            Self::Proto(text) => {
                 let mut bytes = text.as_bytes().to_vec();
                 crate::json::to_owned_value(&mut bytes).ok().map(Cow::Owned)
             }
-            _ => None,
+            Self::Raw(_) | Self::Text(_) | Self::FlatBuffer(_) | Self::Avro(_) => None,
         }
     }
 
@@ -295,24 +330,25 @@ impl Payload {
     /// A `Payload::Json` already holds the document and is returned as it is,
     /// and proto text that is not JSON stays `Payload::Proto` for the sink's
     /// text handling. Every other variant is returned unchanged.
+    #[must_use]
     pub fn into_json_document(self) -> Self {
         match self.json_document() {
-            Some(Cow::Owned(document)) => Payload::Json(document),
+            Some(Cow::Owned(document)) => Self::Json(document),
             _ => self,
         }
     }
 
     /// Consuming conversion — transfers ownership of inner buffers.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization fails.
     pub fn try_into_vec(self) -> Result<Vec<u8>, Error> {
         match self {
-            Payload::Json(value) => {
+            Self::Json(value) => {
                 Ok(simd_json::to_vec(&value).map_err(|_| Error::InvalidJsonPayload)?)
             }
-            Payload::Raw(value) => Ok(value),
-            Payload::Text(text) => Ok(text.into_bytes()),
-            Payload::Proto(text) => Ok(text.into_bytes()),
-            Payload::FlatBuffer(value) => Ok(value),
-            Payload::Avro(value) => Ok(value),
+            Self::Raw(value) | Self::FlatBuffer(value) | Self::Avro(value) => Ok(value),
+            Self::Text(text) | Self::Proto(text) => Ok(text.into_bytes()),
         }
     }
 
@@ -323,7 +359,7 @@ impl Payload {
     /// - Raw: returns a copy of the inner bytes (unavoidable — caller
     ///   needs owned bytes and we only have a reference).
     /// - Text/Proto: copies the string bytes (same reasoning).
-    /// - FlatBuffer: copies the buffer bytes.
+    /// - `FlatBuffer`: copies the buffer bytes.
     ///
     /// For `Json` this replaces a deep clone of the entire `OwnedValue` tree
     /// with a single serialisation pass — O(n) work either way, but the clone
@@ -334,14 +370,14 @@ impl Payload {
     /// returns an owned `Vec<u8>` — following the Rust API guideline that
     /// `as_` implies a cheap borrowed view while `to_` implies an owned,
     /// potentially-allocating conversion.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization fails.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>, Error> {
         match self {
-            Payload::Json(value) => simd_json::to_vec(value).map_err(|_| Error::InvalidJsonPayload),
-            Payload::Raw(value) => Ok(value.clone()),
-            Payload::Text(text) => Ok(text.as_bytes().to_vec()),
-            Payload::Proto(text) => Ok(text.as_bytes().to_vec()),
-            Payload::FlatBuffer(value) => Ok(value.clone()),
-            Payload::Avro(value) => Ok(value.clone()),
+            Self::Json(value) => simd_json::to_vec(value).map_err(|_| Error::InvalidJsonPayload),
+            Self::Raw(value) | Self::FlatBuffer(value) | Self::Avro(value) => Ok(value.clone()),
+            Self::Text(text) | Self::Proto(text) => Ok(text.as_bytes().to_vec()),
         }
     }
 }
@@ -349,16 +385,16 @@ impl Payload {
 impl std::fmt::Display for Payload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Payload::Json(value) => write!(
+            Self::Json(value) => write!(
                 f,
                 "Json({})",
                 simd_json::to_string_pretty(value).unwrap_or_default()
             ),
-            Payload::Raw(value) => write!(f, "Raw({value:#?})"),
-            Payload::Text(text) => write!(f, "Text({text})"),
-            Payload::Proto(text) => write!(f, "Proto({text})"),
-            Payload::FlatBuffer(value) => write!(f, "FlatBuffer({} bytes)", value.len()),
-            Payload::Avro(value) => write!(f, "Avro({} bytes)", value.len()),
+            Self::Raw(value) => write!(f, "Raw({value:#?})"),
+            Self::Text(text) => write!(f, "Text({text})"),
+            Self::Proto(text) => write!(f, "Proto({text})"),
+            Self::FlatBuffer(value) => write!(f, "FlatBuffer({} bytes)", value.len()),
+            Self::Avro(value) => write!(f, "Avro({} bytes)", value.len()),
         }
     }
 }
@@ -367,19 +403,26 @@ impl std::fmt::Display for Payload {
 #[derive(
     Debug, Default, Copy, Clone, Eq, Hash, PartialEq, Serialize, Deserialize, Display, IntoStaticStr,
 )]
+/// Format tag for wire bytes or a decoded payload.
 #[serde(rename_all = "snake_case")]
 pub enum Schema {
+    /// A JSON document.
     #[default]
     #[strum(to_string = "json")]
     Json,
+    /// Uninterpreted bytes.
     #[strum(to_string = "raw")]
     Raw,
+    /// UTF-8 text.
     #[strum(to_string = "text")]
     Text,
+    /// Protobuf wire bytes on input or protobuf text in a decoded payload.
     #[strum(to_string = "proto")]
     Proto,
+    /// A `FlatBuffers` buffer.
     #[strum(to_string = "flatbuffer")]
     FlatBuffer,
+    /// Avro data.
     #[strum(to_string = "avro")]
     Avro,
 }
@@ -392,9 +435,12 @@ impl Schema {
     /// protobuf wire bytes and is read as a `prost_types::Any`. Use
     /// `Payload::try_from_schema` to invert a tag that came from
     /// `Payload::schema` instead.
+    ///
+    /// # Errors
+    /// Returns an error for invalid JSON or UTF-8 text.
     pub fn try_into_payload(self, value: Vec<u8>) -> Result<Payload, Error> {
         match self {
-            Schema::Proto => match prost_types::Any::decode(value.as_slice()) {
+            Self::Proto => match prost_types::Any::decode(value.as_slice()) {
                 Ok(any) => {
                     let json_value = simd_json::json!({
                         "type_url": any.type_url,
@@ -404,37 +450,46 @@ impl Schema {
                 }
                 Err(_) => Ok(Payload::Raw(value)),
             },
-            schema => Payload::try_from_schema(schema, value),
+            Self::Json | Self::Text | Self::Raw | Self::FlatBuffer | Self::Avro => {
+                Payload::try_from_schema(self, value)
+            }
         }
     }
 
+    /// Create a decoder with the default settings for this schema.
+    #[must_use]
     pub fn decoder(self) -> Arc<dyn StreamDecoder> {
         match self {
-            Schema::Json => Arc::new(JsonStreamDecoder),
-            Schema::Raw => Arc::new(RawStreamDecoder),
-            Schema::Text => Arc::new(TextStreamDecoder),
-            Schema::Proto => Arc::new(ProtoStreamDecoder::default()),
-            Schema::FlatBuffer => Arc::new(FlatBufferStreamDecoder::default()),
-            Schema::Avro => Arc::new(AvroStreamDecoder::default()),
+            Self::Json => Arc::new(JsonStreamDecoder),
+            Self::Raw => Arc::new(RawStreamDecoder),
+            Self::Text => Arc::new(TextStreamDecoder),
+            Self::Proto => Arc::new(ProtoStreamDecoder::default()),
+            Self::FlatBuffer => Arc::new(FlatBufferStreamDecoder::default()),
+            Self::Avro => Arc::new(AvroStreamDecoder::default()),
         }
     }
 
+    /// Create an encoder with the default settings for this schema.
+    #[must_use]
     pub fn encoder(self) -> Arc<dyn StreamEncoder> {
         match self {
-            Schema::Json => Arc::new(JsonStreamEncoder),
-            Schema::Raw => Arc::new(RawStreamEncoder),
-            Schema::Text => Arc::new(TextStreamEncoder),
-            Schema::Proto => Arc::new(ProtoStreamEncoder::default()),
-            Schema::FlatBuffer => Arc::new(FlatBufferStreamEncoder::default()),
-            Schema::Avro => Arc::new(AvroStreamEncoder::default()),
+            Self::Json => Arc::new(JsonStreamEncoder),
+            Self::Raw => Arc::new(RawStreamEncoder),
+            Self::Text => Arc::new(TextStreamEncoder),
+            Self::Proto => Arc::new(ProtoStreamEncoder::default()),
+            Self::FlatBuffer => Arc::new(FlatBufferStreamEncoder::default()),
+            Self::Avro => Arc::new(AvroStreamEncoder::default()),
         }
     }
 }
 
+/// Topic addressed by a sink call.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TopicMetadata {
+    /// Iggy stream identifier.
     pub stream: String,
+    /// Topic identifier within the stream.
     pub topic: String,
 }
 
@@ -460,134 +515,215 @@ pub struct MessagesMetadata {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlushPartition {
+    /// Partition whose writes must be flushed.
     pub partition_id: u32,
+    /// Inclusive upper bound for this flush.
     pub offset: u64,
 }
 
+/// Message polled from Iggy before decoding.
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceivedMessage {
+    /// Message identifier.
     pub id: u128,
+    /// Position in the topic partition.
     pub offset: u64,
+    /// Checksum of the message data.
     pub checksum: u64,
+    /// Message timestamp in microseconds.
     pub timestamp: u64,
+    /// Original producer timestamp in microseconds.
     pub origin_timestamp: u64,
+    /// Application headers carried with the message.
     pub headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
+    /// Message body.
     pub payload: Vec<u8>,
 }
 
+/// Batch returned by a single source poll.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProducedMessages {
+    /// Format shared by the batch.
     pub schema: Schema,
+    /// Messages in delivery order.
     pub messages: Vec<ProducedMessage>,
+    /// Source checkpoint associated with this batch.
     pub state: Option<ConnectorState>,
 }
 
+/// Message supplied by a source before runtime processing.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProducedMessage {
+    /// Message identifier.
     pub id: Option<u128>,
+    /// Checksum of the message data.
     pub checksum: Option<u64>,
+    /// Message timestamp in microseconds.
     pub timestamp: Option<u64>,
+    /// Original producer timestamp in microseconds.
     pub origin_timestamp: Option<u64>,
+    /// Application headers carried with the message.
     pub headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
+    /// Message body.
     pub payload: Vec<u8>,
 }
 
+/// Message available to transforms between decoding and encoding.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DecodedMessage {
+    /// Message identifier.
     pub id: Option<u128>,
+    /// Position in the topic partition.
     pub offset: Option<u64>,
+    /// Checksum of the message data.
     pub checksum: Option<u64>,
+    /// Message timestamp in microseconds.
     pub timestamp: Option<u64>,
+    /// Original producer timestamp in microseconds.
     pub origin_timestamp: Option<u64>,
+    /// Application headers carried with the message.
     pub headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
+    /// Message body.
     pub payload: Payload,
 }
 
+/// Batch serialized for a sink plugin.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RawMessages {
+    /// Format shared by the batch.
     pub schema: Schema,
+    /// Messages in delivery order.
     pub messages: Vec<RawMessage>,
 }
 
+/// Sink message with serialized headers and payload.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RawMessage {
+    /// Message identifier.
     pub id: u128,
+    /// Position in the topic partition.
     pub offset: u64,
+    /// Checksum of the message data.
     pub checksum: u64,
+    /// Message timestamp in microseconds.
     pub timestamp: u64,
+    /// Original producer timestamp in microseconds.
     pub origin_timestamp: u64,
+    /// Serialized message headers.
     pub headers: Vec<u8>,
+    /// Message body.
     pub payload: Vec<u8>,
 }
 
+/// Message handed to a sink after runtime processing.
 #[repr(C)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConsumedMessage {
+    /// Message identifier.
     pub id: u128,
+    /// Position in the topic partition.
     pub offset: u64,
+    /// Checksum of the message data.
     pub checksum: u64,
+    /// Message timestamp in microseconds.
     pub timestamp: u64,
+    /// Original producer timestamp in microseconds.
     pub origin_timestamp: u64,
+    /// Application headers carried with the message.
     pub headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
+    /// Message body.
     pub payload: Payload,
 }
 
+/// Reads a wire format into a payload for processing.
 pub trait StreamDecoder: Send + Sync {
+    /// Wire format used by this codec.
     fn schema(&self) -> Schema;
+    /// Decode a message body using this schema.
+    ///
+    /// # Errors
+    /// Returns an error if the decoder rejects the message body.
     fn decode(&self, payload: Vec<u8>) -> Result<Payload, Error>;
 }
 
+/// Writes a processed payload in a wire format.
 pub trait StreamEncoder: Send + Sync {
+    /// Wire format used by this codec.
     fn schema(&self) -> Schema;
+    /// Serialize the payload using this schema.
+    ///
+    /// # Errors
+    /// Returns an error if the codec cannot represent or serialize this payload.
     fn encode(&self, payload: Payload) -> Result<Vec<u8>, Error>;
 }
 
+/// Failures reported by plugins and the connector runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
 pub enum Error {
+    /// The connector configuration is invalid.
     #[error("Invalid config")]
     InvalidConfig,
+    /// A configuration value failed validation.
     #[error("Invalid config value: {0}")]
     InvalidConfigValue(String),
+    /// The record does not match the expected structure.
     #[error("Invalid record")]
     InvalidRecord,
+    /// A record contains an unsupported value.
     #[error("Invalid record value: {0}")]
     InvalidRecordValue(String),
+    /// The requested transform could not be configured.
     #[error("Invalid transformer")]
     InvalidTransformer,
+    /// An HTTP operation failed.
     #[error("HTTP request failed: {0}")]
     HttpRequestFailed(String),
+    /// Connector initialization failed.
     #[error("Init error: {0}")]
     InitError(String),
+    /// The operation does not accept this payload variant.
     #[error("Invalid payload type")]
     InvalidPayloadType,
+    /// The JSON document could not be read or written.
     #[error("Invalid JSON payload.")]
     InvalidJsonPayload,
+    /// The payload is not valid UTF-8 text.
     #[error("Invalid text payload.")]
     InvalidTextPayload,
+    /// The decoder rejected data in the specified format.
     #[error("Cannot decode schema {0}")]
     CannotDecode(Schema),
+    /// The storage backend reported an error.
     #[error("Storage error: {0}")]
     Storage(String),
+    /// Conversion to or from a serialized representation failed.
     #[error("Serialization error: {0}")]
     Serialization(String),
+    /// The payload is invalid for the protobuf codec.
     #[error("Invalid protobuf payload.")]
     InvalidProtobufPayload,
+    /// The checkpoint file could not be opened.
     #[error("Cannot open state file")]
     CannotOpenStateFile,
+    /// The checkpoint file could not be read.
     #[error("Cannot read state file")]
     CannotReadStateFile,
+    /// The checkpoint file could not be written.
     #[error("Cannot write state file")]
     CannotWriteStateFile,
+    /// The connector cannot use the supplied state.
     #[error("Invalid state")]
     InvalidState,
+    /// Communication with an external service failed.
     #[error("Connection error: {0}")]
     Connection(String),
+    /// The destination could not store the submitted data.
     #[error("Cannot store data: {0}")]
     CannotStoreData(String),
     /// A non-transient HTTP error (e.g. 400 Bad Request, 422 Unprocessable
@@ -641,37 +777,38 @@ pub enum Error {
 impl Error {
     /// Whether retrying the same messages cannot succeed. The runtime stops the delivery of an
     /// at-least-once sink on a permanent error and retries a transient one.
+    #[must_use]
     pub const fn is_permanent(&self) -> bool {
         match self {
-            Error::InvalidConfig
-            | Error::InvalidConfigValue(_)
-            | Error::InvalidRecord
-            | Error::InvalidRecordValue(_)
-            | Error::InvalidTransformer
-            | Error::InvalidPayloadType
-            | Error::InvalidJsonPayload
-            | Error::InvalidTextPayload
-            | Error::CannotDecode(_)
-            | Error::Serialization(_)
-            | Error::InvalidProtobufPayload
-            | Error::InvalidState
-            | Error::PermanentHttpError(_)
-            | Error::SchemaMismatch(_)
-            | Error::TransactionApplyError(_)
-            | Error::PermanentState(_)
-            | Error::StateLatched
-            | Error::Unsupported(_) => true,
-            Error::HttpRequestFailed(_)
-            | Error::InitError(_)
-            | Error::Storage(_)
-            | Error::CannotOpenStateFile
-            | Error::CannotReadStateFile
-            | Error::CannotWriteStateFile
-            | Error::Connection(_)
-            | Error::CannotStoreData(_)
-            | Error::WriteFailure(_)
-            | Error::CatalogCommitError(_)
-            | Error::TransientState(_) => false,
+            Self::InvalidConfig
+            | Self::InvalidConfigValue(_)
+            | Self::InvalidRecord
+            | Self::InvalidRecordValue(_)
+            | Self::InvalidTransformer
+            | Self::InvalidPayloadType
+            | Self::InvalidJsonPayload
+            | Self::InvalidTextPayload
+            | Self::CannotDecode(_)
+            | Self::Serialization(_)
+            | Self::InvalidProtobufPayload
+            | Self::InvalidState
+            | Self::PermanentHttpError(_)
+            | Self::SchemaMismatch(_)
+            | Self::TransactionApplyError(_)
+            | Self::PermanentState(_)
+            | Self::StateLatched
+            | Self::Unsupported(_) => true,
+            Self::HttpRequestFailed(_)
+            | Self::InitError(_)
+            | Self::Storage(_)
+            | Self::CannotOpenStateFile
+            | Self::CannotReadStateFile
+            | Self::CannotWriteStateFile
+            | Self::Connection(_)
+            | Self::CannotStoreData(_)
+            | Self::WriteFailure(_)
+            | Self::CatalogCommitError(_)
+            | Self::TransientState(_) => false,
         }
     }
 }

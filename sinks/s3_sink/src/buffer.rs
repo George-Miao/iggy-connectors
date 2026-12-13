@@ -18,7 +18,7 @@
 use crate::FileRotation;
 
 #[derive(Debug)]
-pub(crate) struct FileBuffer {
+pub struct FileBuffer {
     data: Vec<u8>,
     boundaries: Vec<usize>,
     message_count: u64,
@@ -28,8 +28,8 @@ pub(crate) struct FileBuffer {
 }
 
 impl FileBuffer {
-    pub fn new() -> Self {
-        FileBuffer {
+    pub const fn new() -> Self {
+        Self {
             data: Vec::new(),
             boundaries: Vec::new(),
             message_count: 0,
@@ -51,18 +51,23 @@ impl FileBuffer {
         self.last_offset = Some(offset);
     }
 
-    pub fn should_rotate(&self, rotation: FileRotation, max_size: u64, max_messages: u64) -> bool {
+    pub const fn should_rotate(
+        &self,
+        rotation: FileRotation,
+        max_size: u64,
+        max_messages: u64,
+    ) -> bool {
         match rotation {
             FileRotation::Size => self.data.len() as u64 >= max_size,
             FileRotation::Messages => self.message_count >= max_messages,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.boundaries.is_empty()
     }
 
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.data.len()
     }
 
@@ -73,7 +78,7 @@ impl FileBuffer {
     }
 
     /// Returns an iterator over individual entry slices without copying.
-    pub fn entries(&self) -> impl Iterator<Item = &[u8]> {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         let mut start = 0;
         self.boundaries.iter().map(move |&end| {
             let slice = &self.data[start..end];
@@ -90,11 +95,11 @@ impl FileBuffer {
         self.last_offset.unwrap_or(0)
     }
 
-    pub fn first_timestamp_micros(&self) -> u64 {
+    pub const fn first_timestamp_micros(&self) -> u64 {
         self.first_timestamp_micros
     }
 
-    pub fn message_count(&self) -> u64 {
+    pub const fn message_count(&self) -> u64 {
         self.message_count
     }
 

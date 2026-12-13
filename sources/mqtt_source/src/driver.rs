@@ -54,31 +54,33 @@ const MQTTS_DEFAULT_PORT: u16 = 8883;
 const MQTT_PROTOCOL_HEADER: &str = "mqtt.protocol";
 const MQTT_TOPIC_HEADER: &str = "mqtt.topic";
 
-static MQTT_PROTOCOL_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from(MQTT_PROTOCOL_HEADER).expect("MQTT protocol header key is valid")
-});
-static MQTT_TOPIC_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from(MQTT_TOPIC_HEADER).expect("MQTT topic header key is valid")
-});
-static MQTT_QOS_HEADER_KEY: LazyLock<HeaderKey> =
-    LazyLock::new(|| HeaderKey::try_from("mqtt.qos").expect("MQTT QoS header key is valid"));
-static MQTT_DUP_HEADER_KEY: LazyLock<HeaderKey> =
-    LazyLock::new(|| HeaderKey::try_from("mqtt.dup").expect("MQTT duplicate header key is valid"));
+static MQTT_PROTOCOL_HEADER_KEY: LazyLock<HeaderKey> =
+    LazyLock::new(|| static_header_key(MQTT_PROTOCOL_HEADER));
+static MQTT_TOPIC_HEADER_KEY: LazyLock<HeaderKey> =
+    LazyLock::new(|| static_header_key(MQTT_TOPIC_HEADER));
+static MQTT_QOS_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| static_header_key("mqtt.qos"));
+static MQTT_DUP_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| static_header_key("mqtt.dup"));
 static MQTT_RETAIN_HEADER_KEY: LazyLock<HeaderKey> =
-    LazyLock::new(|| HeaderKey::try_from("mqtt.retain").expect("MQTT retain header key is valid"));
+    LazyLock::new(|| static_header_key("mqtt.retain"));
 #[cfg(test)]
-static MQTT_PACKET_ID_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("mqtt.packet_id").expect("MQTT packet ID header key is valid")
-});
+static MQTT_PACKET_ID_HEADER_KEY: LazyLock<HeaderKey> =
+    LazyLock::new(|| static_header_key("mqtt.packet_id"));
 #[cfg(test)]
-static MQTT_RESPONSE_TOPIC_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("mqtt.response_topic").expect("MQTT response topic header key is valid")
-});
+static MQTT_RESPONSE_TOPIC_HEADER_KEY: LazyLock<HeaderKey> =
+    LazyLock::new(|| static_header_key("mqtt.response_topic"));
+
+#[expect(
+    clippy::expect_used,
+    reason = "The MQTT header literals are nonempty ASCII names within the header length limit"
+)]
+fn static_header_key(name: &'static str) -> HeaderKey {
+    HeaderKey::try_from(name).expect("MQTT header name is valid")
+}
 
 // Metadata is kept separate from the payload so protocol details can be
 // preserved in Iggy headers without changing the application bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MqttMessageMetadata {
+pub struct MqttMessageMetadata {
     pub(crate) qos: Qos,
     pub(crate) packet_id: Option<u16>,
     pub(crate) dup: bool,
@@ -87,7 +89,7 @@ pub(crate) struct MqttMessageMetadata {
 
 /// MQTT payload plus normalized topic metadata ready for Iggy headers.
 #[derive(Debug)]
-pub(crate) struct MqttMessage {
+pub struct MqttMessage {
     pub(crate) payload: Vec<u8>,
     pub(crate) topic: String,
     pub(crate) headers: BTreeMap<HeaderKey, HeaderValue>,
@@ -96,7 +98,7 @@ pub(crate) struct MqttMessage {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Mqtt5EnvelopeProperties {
+pub struct Mqtt5EnvelopeProperties {
     pub(crate) payload_format_indicator: Option<u8>,
     pub(crate) message_expiry_interval: Option<u32>,
     pub(crate) topic_alias: Option<u16>,
@@ -108,20 +110,20 @@ pub(crate) struct Mqtt5EnvelopeProperties {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct Mqtt5UserProperty {
+pub struct Mqtt5UserProperty {
     pub(crate) key: String,
     pub(crate) value: String,
 }
 
 /// A normalized MQTT message and its optional deferred acknowledgement token.
 #[derive(Debug)]
-pub(crate) struct ReceivedMessage {
+pub struct ReceivedMessage {
     pub(crate) message: MqttMessage,
     pub(crate) ack_token: Option<AckToken>,
 }
 
 #[derive(Debug)]
-pub(crate) enum AckToken {
+pub enum AckToken {
     Mqtt311 { qos: MqttQos, packet_id: u16 },
     Mqtt5 { qos: MqttQos, packet_id: u16 },
 }
@@ -154,7 +156,7 @@ struct BrokerUrl {
 }
 
 /// Protocol-specific MQTT client and event loop behind one common driver API.
-pub(crate) struct MqttDriver {
+pub struct MqttDriver {
     // Messages received while flushing acknowledgements are retained here rather
     // than dropped. The source batch size bounds this queue.
     connection: MqttConnection,
@@ -191,7 +193,7 @@ impl MqttDriver {
                 let mut options = Mqtt311Options::parse_url(&broker_url.url).map_err(|error| {
                     iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
                 })?;
-                options
+                let _: &mut _ = options
                     .set_client_id(client_id(config, id))
                     .set_clean_session(config.clean_start)
                     .set_keep_alive(keep_alive)
@@ -201,9 +203,9 @@ impl MqttDriver {
                     .set_ack_mode(Mqtt311AckMode::Manual);
                 set_mqtt311_credentials(&mut options, config);
                 if broker_url.tls {
-                    options.set_transport(Mqtt311Transport::tls_with_config(tls_configuration(
-                        config,
-                    )?));
+                    let _: &mut _ = options.set_transport(Mqtt311Transport::tls_with_config(
+                        tls_configuration(config)?,
+                    ));
                 }
 
                 let (client, mut event_loop) = Mqtt311Client::builder(options)
@@ -233,27 +235,7 @@ impl MqttDriver {
                 })
             }
             MqttProtocol::Mqtt5 => {
-                let mut options = Mqtt5Options::parse_url(&broker_url.url).map_err(|error| {
-                    iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
-                })?;
-                options
-                    .set_client_id(client_id(config, id))
-                    .set_clean_start(config.clean_start)
-                    .set_keep_alive(keep_alive)
-                    .set_request_channel_capacity(request_capacity)
-                    // MQTT 5 uses the same deferred-acknowledgement lifecycle;
-                    // rumqttc maps the token to PUBREC/PUBREL/PUBCOMP internally.
-                    .set_ack_mode(Mqtt5AckMode::Manual)
-                    // The source keeps no local session store, so after a restart the
-                    // broker's session is what redelivers unacknowledged publishes.
-                    .set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly)
-                    .set_session_expiry_interval(config.session_expiry_interval);
-                set_mqtt5_credentials(&mut options, config);
-                if broker_url.tls {
-                    options
-                        .set_transport(Mqtt5Transport::tls_with_config(tls_configuration(config)?));
-                }
-
+                let options = mqtt5_options(config, &broker_url, id, keep_alive, request_capacity)?;
                 let (client, mut event_loop) =
                     Mqtt5Client::builder(options).try_build().map_err(|error| {
                         iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
@@ -404,12 +386,12 @@ impl MqttDriver {
                         // rumqttc may need event-loop progress before try_ack can
                         // enqueue the acknowledgement. This also lets rumqttc
                         // reconnect before a retained acknowledgement is retried.
-                        if let Err(error) = self
+                        if let Err(progress_error) = self
                             .poll_for_ack_progress(poll_timeout, self.max_buffered_messages)
                             .await
                         {
-                            ack_tokens.drain(..acknowledged);
-                            return Err(error);
+                            drop(ack_tokens.drain(..acknowledged));
+                            return Err(progress_error);
                         }
                         if attempt == max_retries {
                             break;
@@ -419,7 +401,7 @@ impl MqttDriver {
             }
 
             if !acknowledged_token {
-                ack_tokens.drain(..acknowledged);
+                drop(ack_tokens.drain(..acknowledged));
                 return Err(last_error.unwrap_or(iggy_connector_sdk::Error::InvalidState));
             }
             acknowledged += 1;
@@ -575,7 +557,10 @@ impl MqttDriver {
 }
 
 fn install_rustls_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // A provider installed by the host takes precedence.
+    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
 }
 
 fn tls_configuration(
@@ -583,10 +568,10 @@ fn tls_configuration(
 ) -> Result<TlsConfiguration, iggy_connector_sdk::Error> {
     // A secure broker URL always gets TLS. The optional tls table supplies a
     // custom CA and client certificate, otherwise the system trust store is used.
-    let (ca_file, client_cert_file, client_key_file) = match &config.tls {
-        Some(tls) => (&tls.ca_file, &tls.client_cert_file, &tls.client_key_file),
-        None => (&None, &None, &None),
-    };
+    let (ca_file, client_cert_file, client_key_file) =
+        config.tls.as_ref().map_or((&None, &None, &None), |tls| {
+            (&tls.ca_file, &tls.client_cert_file, &tls.client_key_file)
+        });
 
     let ca = ca_file
         .as_deref()
@@ -745,9 +730,9 @@ fn broker_url_with_client_id(
         .collect::<Vec<_>>();
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in existing_query {
-        query.append_pair(&key, &value);
+        let _: &mut _ = query.append_pair(&key, &value);
     }
-    query.append_pair("client_id", &client_id(config, id));
+    let _: &mut _ = query.append_pair("client_id", &client_id(config, id));
     url.set_query(Some(&query.finish()));
     Ok(BrokerUrl {
         url: url.into(),
@@ -755,15 +740,48 @@ fn broker_url_with_client_id(
     })
 }
 
+fn mqtt5_options(
+    config: &MqttSourceConfig,
+    broker_url: &BrokerUrl,
+    id: u32,
+    keep_alive: u16,
+    request_capacity: usize,
+) -> Result<Mqtt5Options, iggy_connector_sdk::Error> {
+    let mut options = Mqtt5Options::parse_url(&broker_url.url).map_err(|error| {
+        iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
+    })?;
+    let _: &mut _ = options
+        .set_client_id(client_id(config, id))
+        .set_clean_start(config.clean_start)
+        .set_keep_alive(keep_alive)
+        .set_request_channel_capacity(request_capacity)
+        // MQTT 5 uses the same deferred-acknowledgement lifecycle;
+        // rumqttc maps the token to PUBREC/PUBREL/PUBCOMP internally.
+        .set_ack_mode(Mqtt5AckMode::Manual)
+        // The source keeps no local session store, so after a restart the
+        // broker's session is what redelivers unacknowledged publishes.
+        .set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnly)
+        .set_session_expiry_interval(config.session_expiry_interval);
+    set_mqtt5_credentials(&mut options, config);
+    if broker_url.tls {
+        let _: &mut _ =
+            options.set_transport(Mqtt5Transport::tls_with_config(tls_configuration(config)?));
+    }
+
+    Ok(options)
+}
+
 fn set_mqtt311_credentials(options: &mut Mqtt311Options, config: &MqttSourceConfig) {
     if let (Some(username), Some(password)) = (&config.username, &config.password) {
-        options.set_credentials(username.clone(), password.expose_secret().to_string());
+        let _: &mut _ =
+            options.set_credentials(username.clone(), password.expose_secret().to_string());
     }
 }
 
 fn set_mqtt5_credentials(options: &mut Mqtt5Options, config: &MqttSourceConfig) {
     if let (Some(username), Some(password)) = (&config.username, &config.password) {
-        options.set_credentials(username.clone(), password.expose_secret().to_string());
+        let _: &mut _ =
+            options.set_credentials(username.clone(), password.expose_secret().to_string());
     }
 }
 
@@ -823,7 +841,7 @@ async fn handle_mqtt311_event(
 ) -> Result<PollResult, iggy_connector_sdk::Error> {
     match event {
         Mqtt311Event::Incoming(Mqtt311Incoming::Publish(publish)) => {
-            Ok(PollResult::Message(Box::new(normalize_mqtt311(publish)?)))
+            Ok(PollResult::Message(Box::new(normalize_mqtt311(&publish)?)))
         }
         Mqtt311Event::Incoming(Mqtt311Incoming::ConnAck(connack)) if !connack.session_present => {
             subscribe_mqtt311(client, subscriptions).await?;
@@ -854,7 +872,7 @@ async fn handle_mqtt5_event(
 ) -> Result<PollResult, iggy_connector_sdk::Error> {
     match event {
         Mqtt5Event::Incoming(Mqtt5Incoming::Publish(publish)) => Ok(PollResult::Message(Box::new(
-            normalize_mqtt5(publish, include_metadata)?,
+            normalize_mqtt5(&publish, include_metadata)?,
         ))),
         Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) if !connack.session_present => {
             subscribe_mqtt5(client, subscriptions).await?;
@@ -916,7 +934,7 @@ async fn poll_mqtt311(
                             .to_string(),
                     ));
                 }
-                buffered_messages.push_back(normalize_mqtt311(publish)?);
+                buffered_messages.push_back(normalize_mqtt311(&publish)?);
             }
             Mqtt311Event::Outgoing(_) | Mqtt311Event::Incoming(_) => {}
         }
@@ -986,7 +1004,7 @@ async fn poll_mqtt5(
                             .to_string(),
                     ));
                 }
-                buffered_messages.push_back(normalize_mqtt5(publish, include_metadata)?);
+                buffered_messages.push_back(normalize_mqtt5(&publish, include_metadata)?);
             }
             Mqtt5Event::Outgoing(_) | Mqtt5Event::Incoming(_) | Mqtt5Event::Auth(_) => {}
         }
@@ -996,7 +1014,7 @@ async fn poll_mqtt5(
 }
 
 fn normalize_mqtt311(
-    publish: Mqtt311Publish,
+    publish: &Mqtt311Publish,
 ) -> Result<ReceivedMessage, iggy_connector_sdk::Error> {
     // Normalize both MQTT protocol versions into one source representation. Only
     // the acknowledgement token type remains protocol-specific.
@@ -1018,16 +1036,16 @@ fn normalize_mqtt311(
     };
     let ack_token = match publish.qos {
         MqttQos::AtMostOnce => None,
-        qos => Some(AckToken::Mqtt311 {
-            qos,
+        MqttQos::AtLeastOnce | MqttQos::ExactlyOnce => Some(AckToken::Mqtt311 {
+            qos: publish.qos,
             packet_id: publish.pkid,
         }),
     };
     Ok(ReceivedMessage { message, ack_token })
 }
 
-pub(crate) fn normalize_mqtt5(
-    publish: Mqtt5Publish,
+pub fn normalize_mqtt5(
+    publish: &Mqtt5Publish,
     include_metadata: bool,
 ) -> Result<ReceivedMessage, iggy_connector_sdk::Error> {
     // MQTT 5 properties are needed only for the optional JSON envelope.
@@ -1057,8 +1075,8 @@ pub(crate) fn normalize_mqtt5(
     };
     let ack_token = match publish.qos {
         MqttQos::AtMostOnce => None,
-        qos => Some(AckToken::Mqtt5 {
-            qos,
+        MqttQos::AtLeastOnce | MqttQos::ExactlyOnce => Some(AckToken::Mqtt5 {
+            qos: publish.qos,
             packet_id: publish.pkid,
         }),
     };
@@ -1110,9 +1128,9 @@ fn metadata_headers(
         MQTT_TOPIC_HEADER,
         topic,
     )?;
-    headers.insert(MQTT_QOS_HEADER_KEY.clone(), qos_value(metadata.qos).into());
-    headers.insert(MQTT_DUP_HEADER_KEY.clone(), metadata.dup.into());
-    headers.insert(MQTT_RETAIN_HEADER_KEY.clone(), metadata.retain.into());
+    let _: Option<_> = headers.insert(MQTT_QOS_HEADER_KEY.clone(), qos_value(metadata.qos).into());
+    let _: Option<_> = headers.insert(MQTT_DUP_HEADER_KEY.clone(), metadata.dup.into());
+    let _: Option<_> = headers.insert(MQTT_RETAIN_HEADER_KEY.clone(), metadata.retain.into());
     Ok(headers)
 }
 
@@ -1136,7 +1154,7 @@ fn insert_string_header(
             "invalid MQTT header value for {name}: {error}"
         ))
     })?;
-    headers.insert(key.clone(), header_value);
+    let _: Option<_> = headers.insert(key.clone(), header_value);
     Ok(())
 }
 
@@ -1151,7 +1169,7 @@ fn warn_omitted_header(name: &str, reason: &str, value_length: usize) {
     );
 }
 
-fn qos_value(qos: Qos) -> u8 {
+const fn qos_value(qos: Qos) -> u8 {
     match qos {
         Qos::Zero => 0,
         Qos::One => 1,
@@ -1184,6 +1202,11 @@ impl From<MqttQos> for Qos {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "Each test packet has separate metadata and the read only checks for success"
+)]
 mod tests {
     use super::*;
     use rumqttc_v5::mqttbytes::v5::PublishProperties;
@@ -1203,7 +1226,7 @@ mod tests {
     #[test]
     fn given_mqtt311_qos_zero_should_not_create_ack_token() {
         let publish = Mqtt311Publish::new("devices/test", MqttQos::AtMostOnce, b"payload");
-        let received = normalize_mqtt311(publish).expect("MQTT 3.1.1 publish should normalize");
+        let received = normalize_mqtt311(&publish).expect("MQTT 3.1.1 publish should normalize");
 
         assert!(received.ack_token.is_none());
         assert_eq!(received.message.metadata.qos, Qos::Zero);
@@ -1216,7 +1239,7 @@ mod tests {
         publish.dup = true;
         publish.retain = true;
 
-        let received = normalize_mqtt311(publish).expect("MQTT 3.1.1 publish should normalize");
+        let received = normalize_mqtt311(&publish).expect("MQTT 3.1.1 publish should normalize");
         let headers = &received.message.headers;
 
         assert_eq!(
@@ -1238,7 +1261,7 @@ mod tests {
         let topic = "t".repeat(MAX_HEADER_VALUE_LENGTH + 1);
         let publish = Mqtt311Publish::new(&topic, MqttQos::AtMostOnce, b"payload");
 
-        let received = normalize_mqtt311(publish).expect("oversized topic should be tolerated");
+        let received = normalize_mqtt311(&publish).expect("oversized topic should be tolerated");
 
         assert_eq!(received.message.payload, b"payload");
         assert!(
@@ -1268,7 +1291,7 @@ mod tests {
             Some(properties),
         );
 
-        let received = normalize_mqtt5(publish, true).expect("empty property should be tolerated");
+        let received = normalize_mqtt5(&publish, true).expect("empty property should be tolerated");
 
         assert_eq!(received.message.payload, b"payload");
         assert!(
@@ -1294,7 +1317,7 @@ mod tests {
             None,
         );
         publish.pkid = 42;
-        let received = normalize_mqtt5(publish, false).expect("MQTT 5 publish should normalize");
+        let received = normalize_mqtt5(&publish, false).expect("MQTT 5 publish should normalize");
 
         assert!(matches!(
             received.ack_token,
@@ -1311,7 +1334,7 @@ mod tests {
     fn given_mqtt311_qos_one_should_create_deferred_ack_token() {
         let mut publish = Mqtt311Publish::new("devices/test", MqttQos::AtLeastOnce, b"payload");
         publish.pkid = 17;
-        let received = normalize_mqtt311(publish).expect("MQTT 3.1.1 publish should normalize");
+        let received = normalize_mqtt311(&publish).expect("MQTT 3.1.1 publish should normalize");
 
         assert!(matches!(
             received.ack_token,
@@ -1327,7 +1350,7 @@ mod tests {
     #[test]
     fn given_mqtt311_qos_two_should_create_deferred_ack_token() {
         let publish = Mqtt311Publish::new("devices/test", MqttQos::ExactlyOnce, b"payload");
-        let received = normalize_mqtt311(publish).expect("MQTT 3.1.1 publish should normalize");
+        let received = normalize_mqtt311(&publish).expect("MQTT 3.1.1 publish should normalize");
 
         assert!(received.ack_token.is_some());
         assert_eq!(received.message.metadata.qos, Qos::Two);
@@ -1339,14 +1362,14 @@ mod tests {
         let mut first_publish =
             Mqtt311Publish::new("devices/first", MqttQos::AtLeastOnce, b"first");
         first_publish.pkid = 1;
-        let first = normalize_mqtt311(first_publish)
+        let first = normalize_mqtt311(&first_publish)
             .expect("first MQTT publish should normalize")
             .ack_token
             .expect("QoS 1 publish should have an acknowledgement token");
         let mut second_publish =
             Mqtt311Publish::new("devices/second", MqttQos::AtLeastOnce, b"second");
         second_publish.pkid = 2;
-        let second = normalize_mqtt311(second_publish)
+        let second = normalize_mqtt311(&second_publish)
             .expect("second MQTT publish should normalize")
             .ack_token
             .expect("QoS 1 publish should have an acknowledgement token");
@@ -1375,7 +1398,7 @@ mod tests {
             b"payload".as_slice(),
             None,
         );
-        let received = normalize_mqtt5(publish, false).expect("MQTT 5 publish should normalize");
+        let received = normalize_mqtt5(&publish, false).expect("MQTT 5 publish should normalize");
 
         assert!(received.ack_token.is_none());
         assert_eq!(received.message.metadata.qos, Qos::Zero);
@@ -1390,7 +1413,7 @@ mod tests {
             b"payload".as_slice(),
             None,
         );
-        let received = normalize_mqtt5(publish, false).expect("MQTT 5 publish should normalize");
+        let received = normalize_mqtt5(&publish, false).expect("MQTT 5 publish should normalize");
 
         assert!(received.ack_token.is_some());
         assert_eq!(received.message.metadata.qos, Qos::One);
@@ -1416,7 +1439,7 @@ mod tests {
             Some(properties),
         );
 
-        let received = normalize_mqtt5(publish, true).expect("MQTT 5 publish should normalize");
+        let received = normalize_mqtt5(&publish, true).expect("MQTT 5 publish should normalize");
         let properties = received
             .message
             .mqtt5_properties
@@ -1453,7 +1476,7 @@ mod tests {
             Some(properties),
         );
 
-        let received = normalize_mqtt5(publish, false).expect("MQTT 5 publish should normalize");
+        let received = normalize_mqtt5(&publish, false).expect("MQTT 5 publish should normalize");
 
         assert!(received.message.mqtt5_properties.is_none());
     }

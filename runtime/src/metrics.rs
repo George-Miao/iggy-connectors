@@ -32,17 +32,17 @@ pub struct ConnectorLabels {
     pub connector_type: ConnectorType,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ConnectorType {
     Source,
     Sink,
 }
 
 impl ConnectorType {
-    pub(crate) fn as_label(&self) -> &'static str {
+    pub(crate) const fn as_label(self) -> &'static str {
         match self {
-            ConnectorType::Source => "source",
-            ConnectorType::Sink => "sink",
+            Self::Source => "source",
+            Self::Sink => "sink",
         }
     }
 }
@@ -60,7 +60,7 @@ pub struct StageLabels {
     pub stage: Stage,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Stage {
     Prepare,
     Ffi,
@@ -71,14 +71,14 @@ pub enum Stage {
 }
 
 impl Stage {
-    fn as_label(&self) -> &'static str {
+    const fn as_label(self) -> &'static str {
         match self {
-            Stage::Prepare => "prepare",
-            Stage::Ffi => "ffi",
-            Stage::Decode => "decode",
-            Stage::IggySend => "iggy_send",
-            Stage::StateSave => "state_save",
-            Stage::Total => "total",
+            Self::Prepare => "prepare",
+            Self::Ffi => "ffi",
+            Self::Decode => "decode",
+            Self::IggySend => "iggy_send",
+            Self::StateSave => "state_save",
+            Self::Total => "total",
         }
     }
 }
@@ -281,43 +281,43 @@ impl Metrics {
     }
 
     pub fn set_sources_total(&self, count: u32) {
-        self.sources_total.set(count as i64);
+        let _: i64 = self.sources_total.set(i64::from(count));
     }
 
     pub fn set_sinks_total(&self, count: u32) {
-        self.sinks_total.set(count as i64);
+        let _: i64 = self.sinks_total.set(i64::from(count));
     }
 
     pub fn get_sources_total(&self) -> u32 {
-        self.sources_total.get() as u32
+        u32::try_from(self.sources_total.get()).unwrap_or_default()
     }
 
     pub fn get_sinks_total(&self) -> u32 {
-        self.sinks_total.get() as u32
+        u32::try_from(self.sinks_total.get()).unwrap_or_default()
     }
 
     pub fn get_sources_running(&self) -> u32 {
-        self.sources_running.get() as u32
+        u32::try_from(self.sources_running.get()).unwrap_or_default()
     }
 
     pub fn get_sinks_running(&self) -> u32 {
-        self.sinks_running.get() as u32
+        u32::try_from(self.sinks_running.get()).unwrap_or_default()
     }
 
     pub fn increment_sources_running(&self) {
-        self.sources_running.inc();
+        let _: i64 = self.sources_running.inc();
     }
 
     pub fn decrement_sources_running(&self) {
-        self.sources_running.dec();
+        let _: i64 = self.sources_running.dec();
     }
 
     pub fn increment_sinks_running(&self) {
-        self.sinks_running.inc();
+        let _: i64 = self.sinks_running.inc();
     }
 
     pub fn decrement_sinks_running(&self) {
-        self.sinks_running.dec();
+        let _: i64 = self.sinks_running.dec();
     }
 
     pub fn observe_stage_with_labels(&self, labels: &StageLabels, duration: Duration) {
@@ -413,39 +413,39 @@ impl Metrics {
     }
 
     pub fn inc_messages_produced_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.messages_produced.get_or_create(labels).inc_by(count);
+        let _: u64 = self.messages_produced.get_or_create(labels).inc_by(count);
     }
 
     pub fn inc_messages_sent_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.messages_sent.get_or_create(labels).inc_by(count);
+        let _: u64 = self.messages_sent.get_or_create(labels).inc_by(count);
     }
 
     pub fn inc_messages_consumed_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.messages_consumed.get_or_create(labels).inc_by(count);
+        let _: u64 = self.messages_consumed.get_or_create(labels).inc_by(count);
     }
 
     pub fn inc_messages_processed_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.messages_processed.get_or_create(labels).inc_by(count);
+        let _: u64 = self.messages_processed.get_or_create(labels).inc_by(count);
     }
 
     pub fn inc_messages_filtered_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.messages_filtered.get_or_create(labels).inc_by(count);
+        let _: u64 = self.messages_filtered.get_or_create(labels).inc_by(count);
     }
 
     pub fn inc_errors_with_labels(&self, labels: &ConnectorLabels) {
-        self.errors.get_or_create(labels).inc();
+        let _: u64 = self.errors.get_or_create(labels).inc();
     }
 
     /// Batched error increment - one `Family` lookup for a whole loop's worth
     /// of drops instead of one per message. No-op when `count == 0`.
     pub fn inc_errors_by_with_labels(&self, labels: &ConnectorLabels, count: u64) {
         if count > 0 {
-            self.errors.get_or_create(labels).inc_by(count);
+            let _: u64 = self.errors.get_or_create(labels).inc_by(count);
         }
     }
 
     pub fn inc_sink_runs_with_labels(&self, labels: &ConnectorLabels, count: u64) {
-        self.sink_runs.get_or_create(labels).inc_by(count);
+        let _: u64 = self.sink_runs.get_or_create(labels).inc_by(count);
     }
 
     /// Owned `errors` counter (Arc-shared atomic) for lookup-free hot-path increments.
@@ -548,7 +548,7 @@ mod tests {
 
     /// Every series the registry renders once each family holds a sample.
     /// Counters carry exactly one `_total`, gauges and histogram buckets carry
-    /// the suffixes the OpenMetrics encoder gives them.
+    /// the suffixes the `OpenMetrics` encoder gives them.
     const RENDERED_SERIES_NAMES: [&str; 14] = [
         "iggy_connectors_sources_total",
         "iggy_connectors_sources_running",
@@ -966,18 +966,14 @@ mod tests {
                 metrics.observe_stage_duration(
                     "src",
                     ConnectorType::Source,
-                    stage.clone(),
+                    *stage,
                     Duration::from_micros(100),
                 );
             }
         }
         for (stage, expected) in &cases {
             assert_eq!(
-                metrics.get_stage_duration_sample_count(
-                    "src",
-                    ConnectorType::Source,
-                    stage.clone(),
-                ),
+                metrics.get_stage_duration_sample_count("src", ConnectorType::Source, *stage,),
                 *expected
             );
         }

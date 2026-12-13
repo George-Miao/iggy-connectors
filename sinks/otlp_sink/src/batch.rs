@@ -33,7 +33,7 @@ use prost::Message;
 
 /// One encoded export request and the messages it carries.
 #[derive(Debug, Default)]
-pub(crate) struct Packed {
+pub struct Packed {
     pub body: Vec<u8>,
     pub messages: u64,
     pub log_records: u64,
@@ -61,7 +61,7 @@ impl Packed {
 
 /// The requests built from one `consume` call, plus what could not be turned into OTLP.
 #[derive(Debug)]
-pub(crate) struct Prepared {
+pub struct Prepared {
     pub requests: Vec<Packed>,
     pub dropped: u64,
     /// The offset of the first dropped message, and why it was dropped.
@@ -69,7 +69,7 @@ pub(crate) struct Prepared {
 }
 
 /// Check that each message holds one OTLP export request, then pack them.
-pub(crate) fn pack_requests(messages: Vec<ConsumedMessage>, max_request_bytes: usize) -> Prepared {
+pub fn pack_requests(messages: Vec<ConsumedMessage>, max_request_bytes: usize) -> Prepared {
     let mut requests = Vec::new();
     let mut current = Packed::default();
     let mut dropped = 0u64;
@@ -80,7 +80,7 @@ pub(crate) fn pack_requests(messages: Vec<ConsumedMessage>, max_request_bytes: u
             Ok(checked) => checked,
             Err(error) => {
                 dropped += 1;
-                first_dropped.get_or_insert((offset, error));
+                let _: &mut _ = first_dropped.get_or_insert((offset, error));
                 continue;
             }
         };

@@ -47,7 +47,7 @@ pub type LogCallback = extern "C" fn(
 pub(crate) fn init_plugin_logging(callback: LogCallback) {
     _ = Registry::default()
         .with(CallbackLayer::new(callback))
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .try_init();
     // Each plugin library has its own `log` logger, and records sent to an unset one vanish.
     _ = LogTracer::builder()
@@ -55,11 +55,13 @@ pub(crate) fn init_plugin_logging(callback: LogCallback) {
         .init();
 }
 
+/// Tracing layer that sends plugin events to the host.
 pub struct CallbackLayer {
     callback: LogCallback,
 }
 
 impl CallbackLayer {
+    /// Forward events to the supplied host callback.
     pub fn new(callback: LogCallback) -> Self {
         Self { callback }
     }
@@ -109,7 +111,7 @@ impl Visit for MessageVisitor {
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" || self.message.is_empty() {
-            self.message = format!("{:?}", value);
+            self.message = format!("{value:?}");
         }
     }
 }

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends batches of JSON documents to the Quickwit ingest API.
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -43,6 +45,7 @@ const DEFAULT_TIMEOUT: &str = "30s";
 const MAX_INGEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const ESTIMATED_RECORD_BYTES: usize = 512;
 
+/// Creates the configured index on open if it does not exist.
 #[derive(Debug)]
 pub struct QuickwitSink {
     id: u32,
@@ -73,7 +76,7 @@ pub struct QuickwitSinkConfig {
     /// Maximum retry delay cap as a human-readable duration string, e.g. "5s" (default: 5s).
     pub retry_max_delay: Option<String>,
     /// Startup attempt budget shared by health and ingest readiness (default: 10).
-    /// Each check runs once, with up to max_open_retries - 1 retries shared between them.
+    /// Each check runs once, with up to `max_open_retries` - 1 retries shared between them.
     /// Values of 0 or 1 disable retries.
     pub max_open_retries: Option<u32>,
     /// Maximum retry delay cap when opening the sink, e.g. "30s" (default: 30s).
@@ -87,7 +90,33 @@ struct IndexConfig {
     index_id: String,
 }
 
+impl QuickwitSinkConfig {
+    fn parse_target(&self) -> Result<(IndexConfig, Url), Error> {
+        let index_config = serde_yaml_ng::from_str::<IndexConfig>(&self.index)
+            .map_err(|error| Error::InvalidConfigValue(format!("index: {error}")))?;
+        if index_config.index_id.trim().is_empty() {
+            return Err(Error::InvalidConfigValue(
+                "index_id must not be empty".into(),
+            ));
+        }
+        let base_url = Url::parse(self.url.trim_end_matches('/'))
+            .map_err(|error| Error::InvalidConfigValue(format!("url: {error}")))?;
+        if !matches!(base_url.scheme(), "http" | "https")
+            || !base_url.has_host()
+            || base_url.query().is_some()
+            || base_url.fragment().is_some()
+        {
+            return Err(Error::InvalidConfigValue(
+                "url must be an HTTP(S) base URL with a host and no query or fragment".into(),
+            ));
+        }
+        Ok((index_config, base_url))
+    }
+}
+
 impl QuickwitSink {
+    /// Defers client setup and index validation until the runtime opens the sink.
+    #[must_use]
     pub fn new(id: u32, config: QuickwitSinkConfig) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
         Self {
@@ -310,7 +339,7 @@ impl QuickwitSink {
         }
     }
 
-    fn extract_json_payloads(&self, messages: Vec<ConsumedMessage>) -> Vec<OwnedValue> {
+    fn extract_json_payloads(messages: Vec<ConsumedMessage>) -> Vec<OwnedValue> {
         let mut json_payloads = Vec::with_capacity(messages.len());
         for message in messages {
             let payload = message.payload.into_json_document();
@@ -359,24 +388,7 @@ impl QuickwitSink {
 impl Sink for QuickwitSink {
     async fn open(&mut self) -> Result<(), Error> {
         let result = async {
-            let index_config = serde_yaml_ng::from_str::<IndexConfig>(&self.config.index)
-                .map_err(|error| Error::InvalidConfigValue(format!("index: {error}")))?;
-            if index_config.index_id.trim().is_empty() {
-                return Err(Error::InvalidConfigValue(
-                    "index_id must not be empty".into(),
-                ));
-            }
-            let base_url = Url::parse(self.config.url.trim_end_matches('/'))
-                .map_err(|error| Error::InvalidConfigValue(format!("url: {error}")))?;
-            if !matches!(base_url.scheme(), "http" | "https")
-                || !base_url.has_host()
-                || base_url.query().is_some()
-                || base_url.fragment().is_some()
-            {
-                return Err(Error::InvalidConfigValue(
-                    "url must be an HTTP(S) base URL with a host and no query or fragment".into(),
-                ));
-            }
+            let (index_config, base_url) = self.config.parse_target()?;
             let retry_delay = parse_duration(
                 self.config.retry_delay.as_deref(),
                 DEFAULT_RETRY_DELAY,
@@ -484,7 +496,7 @@ impl Sink for QuickwitSink {
             );
         }
 
-        let json_payloads = self.extract_json_payloads(messages);
+        let json_payloads = Self::extract_json_payloads(messages);
         if json_payloads.is_empty() {
             return Ok(());
         }
@@ -512,7 +524,8 @@ fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Dur
 
 fn endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url, Error> {
     let mut url = base_url.clone();
-    url.path_segments_mut()
+    let _: &mut _ = url
+        .path_segments_mut()
         .map_err(|()| Error::InvalidConfigValue("url cannot be used as a base URL".into()))?
         .pop_if_empty()
         .extend(segments);
@@ -638,7 +651,6 @@ mod tests {
 
     #[test]
     fn given_payload_variants_when_extracted_should_preserve_object_and_text_documents() {
-        let sink = QuickwitSink::new(1, test_config());
         let object = simd_json::json!({"key": "value"});
         let raw_object = b" \n{\"key\": \"value\"}".to_vec();
         let messages = vec![
@@ -649,7 +661,7 @@ mod tests {
             test_message(Payload::Text("hello quickwit".to_string())),
             test_message(Payload::Proto("hello quickwit".to_string())),
         ];
-        let extracted = sink.extract_json_payloads(messages);
+        let extracted = QuickwitSink::extract_json_payloads(messages);
         assert_eq!(
             &extracted[..4],
             &[object.clone(), object.clone(), object.clone(), object]
@@ -660,13 +672,12 @@ mod tests {
 
     #[test]
     fn given_proto_text_holding_json_when_extracted_should_preserve_the_document() {
-        let sink = QuickwitSink::new(1, test_config());
         let messages = vec![
             test_message(Payload::Proto(r#"{"key": "value"}"#.to_string())),
             test_message(Payload::Proto("[1, 2]".to_string())),
         ];
 
-        let extracted = sink.extract_json_payloads(messages);
+        let extracted = QuickwitSink::extract_json_payloads(messages);
 
         assert_eq!(
             extracted,
@@ -679,7 +690,6 @@ mod tests {
 
     #[test]
     fn given_raw_nonobjects_when_extracted_should_preserve_original_bytes() {
-        let sink = QuickwitSink::new(1, test_config());
         for raw_text in [
             "42",
             "\"text\"",
@@ -690,7 +700,7 @@ mod tests {
             "plain text",
             r#"{"message":"escaped\ntext","broken":}"#,
         ] {
-            let extracted = sink.extract_json_payloads(vec![test_message(Payload::Raw(
+            let extracted = QuickwitSink::extract_json_payloads(vec![test_message(Payload::Raw(
                 raw_text.as_bytes().to_vec(),
             ))]);
             assert_eq!(
@@ -705,7 +715,7 @@ mod tests {
         }
         let binary = vec![0, 15, 255];
         let extracted =
-            sink.extract_json_payloads(vec![test_message(Payload::Raw(binary.clone()))]);
+            QuickwitSink::extract_json_payloads(vec![test_message(Payload::Raw(binary.clone()))]);
         assert_eq!(
             extracted,
             vec![simd_json::json!({
@@ -718,7 +728,6 @@ mod tests {
 
     #[test]
     fn given_json_nonobjects_when_extracted_should_wrap_original_values() {
-        let sink = QuickwitSink::new(1, test_config());
         for value in [
             simd_json::json!(42),
             simd_json::json!("text"),
@@ -726,8 +735,9 @@ mod tests {
             simd_json::json!(null),
             simd_json::json!(true),
         ] {
-            let extracted =
-                sink.extract_json_payloads(vec![test_message(Payload::Json(value.clone()))]);
+            let extracted = QuickwitSink::extract_json_payloads(vec![test_message(Payload::Json(
+                value.clone(),
+            ))]);
             assert_eq!(
                 extracted,
                 vec![simd_json::json!({"data": value, "data_type": "json"})]
@@ -793,7 +803,7 @@ mod tests {
             let mut sink = QuickwitSink::new(1, config);
             assert!(matches!(sink.open().await, Err(Error::InitError(_))));
             assert!(sink.client.is_none());
-            server.await.expect("test server should finish");
+            let _: Vec<_> = server.await.expect("test server should finish");
         });
     }
 

@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Avro decoder.
 pub mod avro;
+/// `FlatBuffers` decoder.
 pub mod flatbuffer;
+/// JSON decoder.
 pub mod json;
+/// Protobuf decoder.
 pub mod proto;
+/// Pass-through byte decoder.
 pub mod raw;
+/// UTF-8 text decoder.
 pub mod text;

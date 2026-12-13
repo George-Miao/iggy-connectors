@@ -114,7 +114,7 @@ impl Display for TelemetryTracesConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Display, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Display, Copy, Clone)]
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryTransport {
     #[display("grpc")]
@@ -127,8 +127,8 @@ impl FromStr for TelemetryTransport {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "grpc" => Ok(TelemetryTransport::Grpc),
-            "http" => Ok(TelemetryTransport::Http),
+            "grpc" => Ok(Self::Grpc),
+            "http" => Ok(Self::Http),
             _ => Err(format!("Invalid telemetry transport: {s}")),
         }
     }
@@ -330,7 +330,10 @@ pub struct ResponseConfig {
     pub error_path: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The runtime holds a single state provider configuration"
+)]
 #[derive(Debug, Clone, Deserialize, Serialize, ConfigEnv)]
 #[config_env(tag = "config_type")]
 #[serde(tag = "config_type", rename_all = "lowercase")]
@@ -452,10 +455,10 @@ fn state_url_label(value: &str) -> String {
         return "<invalid URL>".to_string();
     };
     if !url.username().is_empty() {
-        let _ = url.set_username("redacted");
+        let _redacted_user = url.set_username("redacted");
     }
     if url.password().is_some() {
-        let _ = url.set_password(Some("redacted"));
+        let _redacted_password = url.set_password(Some("redacted"));
     }
     if url.query().is_some() {
         url.set_query(Some("redacted"));
@@ -485,7 +488,7 @@ pub enum HttpStateMethod {
     Patch,
 }
 
-fn default_state_save_method() -> HttpStateMethod {
+const fn default_state_save_method() -> HttpStateMethod {
     HttpStateMethod::Put
 }
 
@@ -507,6 +510,10 @@ fn serialize_redacted_secret_map<S: serde::Serializer>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod state_config_tests {
     use super::*;
 
@@ -515,7 +522,7 @@ mod state_config_tests {
         let parsed: StateConfig = toml::from_str(r#"path = "local_state""#).expect("parse state");
         assert_eq!(parsed.path, "local_state");
         assert_eq!(parsed.storage, StateStorageKind::File);
-        assert!(parsed.http.url.is_empty());
+        assert_eq!(parsed.http.url, "");
         assert_eq!(parsed.http.load_method, HttpStateMethod::Get);
         assert_eq!(parsed.http.save_method, HttpStateMethod::Put);
         assert_eq!(parsed.http.timeout.get_duration(), Duration::from_secs(5));
@@ -607,12 +614,8 @@ impl Display for IggyConfig {
             "{{ address: {}, username: {}, password: {}, token: {}, tls: {} }}",
             self.address,
             self.username,
-            if !self.password.is_empty() {
-                "****"
-            } else {
-                ""
-            },
-            if !self.token.is_empty() { "****" } else { "" },
+            if self.password.is_empty() { "" } else { "****" },
+            if self.token.is_empty() { "" } else { "****" },
             self.tls
         )
     }
@@ -631,12 +634,12 @@ impl Display for IggyTlsConfig {
 impl Display for ConnectorsConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConnectorsConfig::Local(config) => write!(
+            Self::Local(config) => write!(
                 f,
                 "{{ type: \"file\", config_dir: {:?} }}",
                 config.config_dir
             ),
-            ConnectorsConfig::Http(config) => write!(f, "{config}",),
+            Self::Http(config) => write!(f, "{config}"),
         }
     }
 }
@@ -657,7 +660,7 @@ impl Default for IggyConfig {
             address: "localhost:8090".to_owned(),
             username: DEFAULT_ROOT_USERNAME.to_owned(),
             password: DEFAULT_ROOT_PASSWORD.to_owned(),
-            token: "".to_owned(),
+            token: String::new(),
             tls: IggyTlsConfig::default(),
         }
     }

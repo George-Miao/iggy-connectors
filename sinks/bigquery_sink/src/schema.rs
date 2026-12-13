@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! BigQuery table schema model and its mapping to Arrow.
+//! `BigQuery` table schema model and its mapping to Arrow.
 //!
 //! The schema comes from the `tables.get` REST call as JSON. It is parsed
 //! with local serde types rather than a client library model so that every
-//! BigQuery type (GEOGRAPHY, RANGE, ...) deserializes, and the unsupported
+//! `BigQuery` type (GEOGRAPHY, RANGE, ...) deserializes, and the unsupported
 //! ones can be rejected with a clear message in `open()`.
 //!
 //! Arrow types follow the Storage Write API Arrow mapping:
@@ -51,12 +51,12 @@ use serde::Deserialize;
 
 use crate::{Settings, WriteMode};
 
-pub(crate) const UTC: &str = "UTC";
+pub const UTC: &str = "UTC";
 const LIST_ITEM: &str = "item";
 
 /// One table column, recursively for RECORD types.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Column {
+pub struct Column {
     pub name: String,
     pub bq_type: BqType,
     pub mode: Mode,
@@ -64,7 +64,7 @@ pub(crate) struct Column {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum BqType {
+pub enum BqType {
     String,
     Bytes,
     Int64,
@@ -82,7 +82,7 @@ pub(crate) enum BqType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     Nullable,
     Required,
     Repeated,
@@ -90,7 +90,7 @@ pub(crate) enum Mode {
 
 /// Iggy metadata written next to the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MetaColumn {
+pub enum MetaColumn {
     Stream,
     Topic,
     PartitionId,
@@ -102,7 +102,7 @@ pub(crate) enum MetaColumn {
 
 /// What the `raw` mode payload column holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RawKind {
+pub enum RawKind {
     Json,
     String,
     Bytes,
@@ -111,7 +111,7 @@ pub(crate) enum RawKind {
 /// The validated mapping from messages to the target table, built once in
 /// `open()`.
 #[derive(Debug)]
-pub(crate) struct TableLayout {
+pub struct TableLayout {
     /// Payload columns in table order. Empty in `raw` mode.
     pub columns: Vec<Column>,
     /// Arrow field for each entry of `columns`, same index.
@@ -125,7 +125,7 @@ pub(crate) struct TableLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SchemaError {
+pub enum SchemaError {
     Malformed(String),
     EmptySchema,
     UnsupportedType {
@@ -147,21 +147,21 @@ pub(crate) enum SchemaError {
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SchemaError::Malformed(reason) => write!(f, "malformed table schema: {reason}"),
-            SchemaError::EmptySchema => write!(f, "table has no columns"),
-            SchemaError::UnsupportedType { column, bq_type } => write!(
+            Self::Malformed(reason) => write!(f, "malformed table schema: {reason}"),
+            Self::EmptySchema => write!(f, "table has no columns"),
+            Self::UnsupportedType { column, bq_type } => write!(
                 f,
                 "column '{column}' has type {bq_type}, which the BigQuery sink does not support"
             ),
-            SchemaError::MissingColumn { column, hint } => {
+            Self::MissingColumn { column, hint } => {
                 write!(f, "column '{column}' is missing from the table. {hint}")
             }
-            SchemaError::WrongType {
+            Self::WrongType {
                 column,
                 expected,
                 actual,
             } => write!(f, "column '{column}' must be {expected}, found {actual}"),
-            SchemaError::UnfillableColumn(column) => write!(
+            Self::UnfillableColumn(column) => write!(
                 f,
                 "column '{column}' is REQUIRED without a default value and raw mode never writes it"
             ),
@@ -170,64 +170,66 @@ impl fmt::Display for SchemaError {
 }
 
 impl MetaColumn {
-    pub(crate) const ALL: [MetaColumn; 7] = [
-        MetaColumn::Stream,
-        MetaColumn::Topic,
-        MetaColumn::PartitionId,
-        MetaColumn::Offset,
-        MetaColumn::Timestamp,
-        MetaColumn::Id,
-        MetaColumn::Headers,
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Stream,
+        Self::Topic,
+        Self::PartitionId,
+        Self::Offset,
+        Self::Timestamp,
+        Self::Id,
+        Self::Headers,
     ];
 
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
-            MetaColumn::Stream => "iggy_stream",
-            MetaColumn::Topic => "iggy_topic",
-            MetaColumn::PartitionId => "iggy_partition_id",
-            MetaColumn::Offset => "iggy_offset",
-            MetaColumn::Timestamp => "iggy_timestamp",
-            MetaColumn::Id => "iggy_id",
-            MetaColumn::Headers => "iggy_headers",
+            Self::Stream => "iggy_stream",
+            Self::Topic => "iggy_topic",
+            Self::PartitionId => "iggy_partition_id",
+            Self::Offset => "iggy_offset",
+            Self::Timestamp => "iggy_timestamp",
+            Self::Id => "iggy_id",
+            Self::Headers => "iggy_headers",
         }
     }
 
-    fn ddl_type(self) -> &'static str {
+    const fn ddl_type(self) -> &'static str {
         match self {
-            MetaColumn::Stream | MetaColumn::Topic | MetaColumn::Id => "STRING",
-            MetaColumn::PartitionId | MetaColumn::Offset => "INT64",
-            MetaColumn::Timestamp => "TIMESTAMP",
-            MetaColumn::Headers => "JSON",
+            Self::Stream | Self::Topic | Self::Id => "STRING",
+            Self::PartitionId | Self::Offset => "INT64",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Headers => "JSON",
         }
     }
 
-    fn accepts(self, bq_type: &BqType) -> bool {
+    const fn accepts(self, bq_type: &BqType) -> bool {
         match self {
-            MetaColumn::Stream | MetaColumn::Topic | MetaColumn::Id => {
+            Self::Stream | Self::Topic | Self::Id => {
                 matches!(bq_type, BqType::String)
             }
-            MetaColumn::PartitionId | MetaColumn::Offset => matches!(bq_type, BqType::Int64),
-            MetaColumn::Timestamp => matches!(bq_type, BqType::Timestamp),
-            MetaColumn::Headers => matches!(bq_type, BqType::Json | BqType::String),
+            Self::PartitionId | Self::Offset => matches!(bq_type, BqType::Int64),
+            Self::Timestamp => matches!(bq_type, BqType::Timestamp),
+            Self::Headers => matches!(bq_type, BqType::Json | BqType::String),
         }
     }
 
-    fn enabled(self, settings: &Settings) -> bool {
+    const fn enabled(self, settings: &Settings) -> bool {
         match self {
-            MetaColumn::Headers => settings.include_headers,
-            _ => settings.include_metadata,
+            Self::Headers => settings.include_headers,
+            Self::Stream
+            | Self::Topic
+            | Self::PartitionId
+            | Self::Offset
+            | Self::Timestamp
+            | Self::Id => settings.include_metadata,
         }
     }
 }
 
 /// Parse the body of a `tables.get` response.
-pub(crate) fn parse_table_schema(body: &[u8]) -> Result<Vec<Column>, SchemaError> {
+pub fn parse_table_schema(body: &[u8]) -> Result<Vec<Column>, SchemaError> {
     let resource: TableResource =
         serde_json::from_slice(body).map_err(|e| SchemaError::Malformed(e.to_string()))?;
-    let fields = resource
-        .schema
-        .map(|schema| schema.fields)
-        .unwrap_or_default();
+    let fields = resource.schema.map_or_default(|schema| schema.fields);
     if fields.is_empty() {
         return Err(SchemaError::EmptySchema);
     }
@@ -235,7 +237,7 @@ pub(crate) fn parse_table_schema(body: &[u8]) -> Result<Vec<Column>, SchemaError
 }
 
 impl TableLayout {
-    pub(crate) fn build(columns: Vec<Column>, settings: &Settings) -> Result<Self, SchemaError> {
+    pub(crate) fn build(columns: &[Column], settings: &Settings) -> Result<Self, SchemaError> {
         let mut by_name: HashMap<&str, &Column> =
             columns.iter().map(|c| (c.name.as_str(), c)).collect();
 
@@ -265,8 +267,8 @@ impl TableLayout {
         }
 
         match settings.mode {
-            WriteMode::Raw => Self::build_raw(&columns, by_name, metadata, settings),
-            WriteMode::Mapped => Ok(Self::build_mapped(&columns, &metadata)),
+            WriteMode::Raw => Self::build_raw(columns, by_name, metadata, settings),
+            WriteMode::Mapped => Ok(Self::build_mapped(columns, &metadata)),
         }
     }
 
@@ -307,7 +309,7 @@ impl TableLayout {
         }
 
         let field = Arc::new(column.arrow_field());
-        Ok(TableLayout {
+        Ok(Self {
             columns: Vec::new(),
             fields: Vec::new(),
             index: HashMap::new(),
@@ -331,7 +333,7 @@ impl TableLayout {
             .enumerate()
             .map(|(i, c)| (c.name.clone(), i))
             .collect();
-        TableLayout {
+        Self {
             columns: payload_columns,
             fields,
             index,
@@ -344,7 +346,7 @@ impl TableLayout {
 impl Column {
     /// Arrow field as the Storage Write API expects it. REQUIRED maps to a
     /// non-nullable field. REPEATED maps to a list whose items are
-    /// non-nullable, because BigQuery arrays cannot hold NULL.
+    /// non-nullable, because `BigQuery` arrays cannot hold NULL.
     pub(crate) fn arrow_field(&self) -> Field {
         let element = self.bq_type.arrow_type();
         match self.mode {
@@ -362,7 +364,7 @@ impl Column {
         let base = self.bq_type.label();
         match self.mode {
             Mode::Repeated => format!("REPEATED {base}"),
-            _ => base.to_owned(),
+            Mode::Nullable | Mode::Required => base.to_owned(),
         }
     }
 }
@@ -370,39 +372,39 @@ impl Column {
 impl BqType {
     fn arrow_type(&self) -> DataType {
         match self {
-            BqType::String | BqType::Geography | BqType::Json => DataType::Utf8,
-            BqType::Bytes => DataType::Binary,
-            BqType::Int64 => DataType::Int64,
-            BqType::Float64 => DataType::Float64,
-            BqType::Bool => DataType::Boolean,
-            BqType::Numeric { precision, scale } => DataType::Decimal128(*precision, *scale),
-            BqType::BigNumeric { precision, scale } => DataType::Decimal256(*precision, *scale),
-            BqType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
-            BqType::Datetime => DataType::Timestamp(TimeUnit::Microsecond, None),
-            BqType::Date => DataType::Date32,
-            BqType::Time => DataType::Time64(TimeUnit::Microsecond),
-            BqType::Record(children) => DataType::Struct(Fields::from(
+            Self::String | Self::Geography | Self::Json => DataType::Utf8,
+            Self::Bytes => DataType::Binary,
+            Self::Int64 => DataType::Int64,
+            Self::Float64 => DataType::Float64,
+            Self::Bool => DataType::Boolean,
+            Self::Numeric { precision, scale } => DataType::Decimal128(*precision, *scale),
+            Self::BigNumeric { precision, scale } => DataType::Decimal256(*precision, *scale),
+            Self::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
+            Self::Datetime => DataType::Timestamp(TimeUnit::Microsecond, None),
+            Self::Date => DataType::Date32,
+            Self::Time => DataType::Time64(TimeUnit::Microsecond),
+            Self::Record(children) => DataType::Struct(Fields::from(
                 children.iter().map(Column::arrow_field).collect::<Vec<_>>(),
             )),
         }
     }
 
-    fn label(&self) -> &'static str {
+    const fn label(&self) -> &'static str {
         match self {
-            BqType::String => "STRING",
-            BqType::Bytes => "BYTES",
-            BqType::Int64 => "INT64",
-            BqType::Float64 => "FLOAT64",
-            BqType::Bool => "BOOL",
-            BqType::Numeric { .. } => "NUMERIC",
-            BqType::BigNumeric { .. } => "BIGNUMERIC",
-            BqType::Timestamp => "TIMESTAMP",
-            BqType::Datetime => "DATETIME",
-            BqType::Date => "DATE",
-            BqType::Time => "TIME",
-            BqType::Geography => "GEOGRAPHY",
-            BqType::Json => "JSON",
-            BqType::Record(_) => "RECORD",
+            Self::String => "STRING",
+            Self::Bytes => "BYTES",
+            Self::Int64 => "INT64",
+            Self::Float64 => "FLOAT64",
+            Self::Bool => "BOOL",
+            Self::Numeric { .. } => "NUMERIC",
+            Self::BigNumeric { .. } => "BIGNUMERIC",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Datetime => "DATETIME",
+            Self::Date => "DATE",
+            Self::Time => "TIME",
+            Self::Geography => "GEOGRAPHY",
+            Self::Json => "JSON",
+            Self::Record(_) => "RECORD",
         }
     }
 }
@@ -410,11 +412,9 @@ impl BqType {
 impl MetaColumn {
     fn arrow_field(self, mode: Mode) -> Field {
         let data_type = match self {
-            MetaColumn::Stream | MetaColumn::Topic | MetaColumn::Id | MetaColumn::Headers => {
-                DataType::Utf8
-            }
-            MetaColumn::PartitionId | MetaColumn::Offset => DataType::Int64,
-            MetaColumn::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
+            Self::Stream | Self::Topic | Self::Id | Self::Headers => DataType::Utf8,
+            Self::PartitionId | Self::Offset => DataType::Int64,
+            Self::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
         };
         Field::new(self.name(), data_type, mode != Mode::Required)
     }
@@ -441,7 +441,7 @@ struct RestField {
     field_type: String,
     mode: Option<String>,
     #[serde(default)]
-    fields: Vec<RestField>,
+    fields: Vec<Self>,
     default_value_expression: Option<String>,
     precision: Option<String>,
     scale: Option<String>,
@@ -482,7 +482,7 @@ impl TryFrom<&RestField> for Column {
                     field
                         .fields
                         .iter()
-                        .map(Column::try_from)
+                        .map(Self::try_from)
                         .collect::<Result<_, _>>()?,
                 )
             }
@@ -509,7 +509,7 @@ impl TryFrom<&RestField> for Column {
                 )));
             }
         };
-        Ok(Column {
+        Ok(Self {
             name: field.name.clone(),
             bq_type,
             mode,
@@ -525,13 +525,14 @@ fn decimal_parameters(
 ) -> Result<(u8, i8), SchemaError> {
     let precision = parse_decimal_parameter(field, "precision", field.precision.as_deref())?
         .unwrap_or(default_precision);
-    let scale = parse_decimal_parameter(field, "scale", field.scale.as_deref())?.unwrap_or(
-        if field.precision.is_some() {
-            0
-        } else {
-            default_scale
-        },
-    );
+    let scale =
+        parse_decimal_parameter(field, "scale", field.scale.as_deref())?.unwrap_or_else(|| {
+            if field.precision.is_some() {
+                0
+            } else {
+                default_scale
+            }
+        });
     let max_integer_digits = default_precision - default_scale;
     let max_precision = default_precision.min(scale.saturating_add(max_integer_digits));
     if precision == 0 || precision > max_precision || scale > default_scale || scale > precision {
@@ -540,7 +541,10 @@ fn decimal_parameters(
             field.name, field.field_type
         )));
     }
-    Ok((precision, scale as i8))
+    Ok((
+        precision,
+        i8::try_from(scale).map_err(|error| SchemaError::Malformed(error.to_string()))?,
+    ))
 }
 
 fn parse_decimal_parameter(
@@ -736,7 +740,7 @@ mod tests {
             r#"{{"name":"user_id","type":"INT64"}},{METADATA_FIELDS},{{"name":"event","type":"STRING"}}"#
         ));
         let layout = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Mapped, true),
         )
         .unwrap();
@@ -756,7 +760,7 @@ mod tests {
     fn given_metadata_enabled_but_column_missing_should_fail_with_hint() {
         let body = schema_json(r#"{"name":"user_id","type":"INT64"}"#);
         let result = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Mapped, true),
         );
         let Err(SchemaError::MissingColumn { column, hint }) = result else {
@@ -774,7 +778,7 @@ mod tests {
                {"name":"iggy_partition_id","type":"STRING"}"#,
         );
         let result = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Mapped, true),
         );
         assert!(matches!(
@@ -787,11 +791,11 @@ mod tests {
     fn given_metadata_disabled_should_treat_iggy_columns_as_payload() {
         let body = schema_json(r#"{"name":"iggy_offset","type":"INT64"}"#);
         let layout = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Mapped, false),
         )
         .unwrap();
-        assert!(layout.metadata.is_empty());
+        assert_eq!(layout.metadata, []);
         assert_eq!(layout.columns.len(), 1);
     }
 
@@ -801,21 +805,21 @@ mod tests {
             r#"{{"name":"payload","type":"JSON"}},{METADATA_FIELDS}"#
         ));
         let layout = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Raw, true),
         )
         .unwrap();
         let (kind, field) = layout.raw.as_ref().unwrap();
         assert_eq!(*kind, RawKind::Json);
         assert_eq!(field.data_type(), &DataType::Utf8);
-        assert!(layout.columns.is_empty());
+        assert_eq!(layout.columns.len(), 0);
     }
 
     #[test]
     fn given_raw_mode_without_payload_column_should_fail() {
         let body = schema_json(r#"{"name":"data","type":"BYTES"}"#);
         let result = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Raw, false),
         );
         assert!(matches!(
@@ -828,7 +832,7 @@ mod tests {
     fn given_raw_mode_with_numeric_payload_column_should_fail() {
         let body = schema_json(r#"{"name":"payload","type":"INT64"}"#);
         let result = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Raw, false),
         );
         assert!(matches!(result, Err(SchemaError::WrongType { .. })));
@@ -841,7 +845,7 @@ mod tests {
                {"name":"tenant","type":"STRING","mode":"REQUIRED"}"#,
         );
         let result = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Raw, false),
         );
         assert_eq!(
@@ -857,7 +861,7 @@ mod tests {
                {"name":"tenant","type":"STRING","mode":"REQUIRED","defaultValueExpression":"'acme'"}"#,
         );
         let layout = TableLayout::build(
-            parse_table_schema(&body).unwrap(),
+            &parse_table_schema(&body).unwrap(),
             &settings(WriteMode::Raw, false),
         )
         .unwrap();

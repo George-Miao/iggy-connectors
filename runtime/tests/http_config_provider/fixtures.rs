@@ -30,8 +30,7 @@ const WIREMOCK_TAG: &str = "3.13.2";
 const WIREMOCK_PORT: u16 = 8080;
 
 struct WireMockContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     base_url: String,
 }
 
@@ -94,13 +93,13 @@ impl WireMockContainer {
         let base_url = format!("http://{host}:{host_port}");
 
         Ok(Self {
-            container,
+            _container: container,
             base_url,
         })
     }
 }
 
-/// WireMock fixture for "direct" response format tests.
+/// `WireMock` fixture for "direct" response format tests.
 pub struct WireMockDirectFixture {
     container: WireMockContainer,
 }
@@ -122,7 +121,7 @@ impl TestFixture for WireMockDirectFixture {
     }
 }
 
-/// WireMock fixture for "wrapped" response format tests.
+/// `WireMock` fixture for "wrapped" response format tests.
 pub struct WireMockWrappedFixture {
     container: WireMockContainer,
 }

@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks random source state persistence and runtime statistics across restarts.
+
+#![expect(
+    clippy::expect_used,
+    reason = "Test helpers stop on setup errors and timeouts"
+)]
+
 mod random_source;
 
 integration::install_log_capture!();

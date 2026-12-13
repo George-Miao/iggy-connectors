@@ -76,8 +76,7 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
 
 /// Base container management for PostgreSQL fixtures.
 pub struct PostgresContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub connection_string: String,
 }
 
@@ -114,7 +113,7 @@ impl PostgresContainer {
         let connection_string = format!("postgres://postgres:postgres@localhost:{host_port}");
 
         Ok(Self {
-            container,
+            _container: container,
             connection_string,
         })
     }
@@ -132,8 +131,7 @@ impl PostgresContainer {
 }
 
 pub struct RedshiftContainer {
-    #[allow(dead_code)]
-    accept_task: JoinHandle<()>,
+    _accept_task: JoinHandle<()>,
     pub connection_string: String,
 }
 
@@ -157,7 +155,6 @@ impl RedshiftContainer {
             SECRET_KEY,
             STAGING_REGION,
         )
-        .await
         .map_err(|e| TestBinaryError::FixtureSetup {
             fixture_type: "RedshiftContainer".to_string(),
             message: format!("failed to create S3 client: {e}"),
@@ -207,7 +204,7 @@ impl RedshiftContainer {
         });
 
         Ok(Self {
-            accept_task,
+            _accept_task: accept_task,
             connection_string: format!("postgres://postgres@localhost:{host_port}/postgres"),
         })
     }

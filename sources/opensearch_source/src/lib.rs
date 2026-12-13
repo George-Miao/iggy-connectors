@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls ordered search hits from an `OpenSearch` index and checkpoints the sort cursor.
+
 use async_trait::async_trait;
 use iggy_common::{DateTime, HeaderKey, HeaderValue, Utc};
 use iggy_connector_sdk::retry::{CircuitBreaker, RetryPolicy, parse_duration, retry_async};
@@ -66,9 +68,17 @@ const MISSING_LAST_SORT_VALUE: i64 = i64::MAX;
 const MISSING_FIRST_SORT_VALUE: i64 = i64::MIN;
 const NEGATIVE_INFINITY_SORT_VALUE: &str = "-Infinity";
 
+#[expect(
+    clippy::expect_used,
+    reason = "The header key is a validated string literal"
+)]
 static DOCUMENT_ID_HEADER_KEY: std::sync::LazyLock<HeaderKey> = std::sync::LazyLock::new(|| {
     HeaderKey::try_from(DOCUMENT_ID_HEADER).expect("document id header key is a valid literal")
 });
+#[expect(
+    clippy::expect_used,
+    reason = "The header key is a validated string literal"
+)]
 static INDEX_HEADER_KEY: std::sync::LazyLock<HeaderKey> = std::sync::LazyLock::new(|| {
     HeaderKey::try_from(INDEX_HEADER).expect("index header key is a valid literal")
 });
@@ -90,7 +100,7 @@ struct State {
     #[serde(default)]
     error_count: usize,
     /// Hits published at the watermark, skipped when the next scan reads them again. The
-    /// state is MessagePack without field names, so new fields must stay at the end.
+    /// state is `MessagePack` without field names, so new fields must stay at the end.
     #[serde(default)]
     watermark_hits: Vec<HitKey>,
     /// Identifies the index, timestamp field and query the cursor belongs to. A cursor from
@@ -109,6 +119,10 @@ mod sort_tuple_as_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
     use serde_json::Value;
 
+    #[expect(
+        clippy::ref_option,
+        reason = "Serde passes a reference to the complete optional field"
+    )]
     pub fn serialize<S: Serializer>(
         tuple: &Option<Vec<Value>>,
         serializer: S,
@@ -156,34 +170,34 @@ struct HitKey {
 // `Deserialize` only: nothing re-serializes a plugin config, and omitting `Serialize`
 // keeps `password` from ever being written out as plaintext.
 #[derive(Debug, Clone, Deserialize)]
-pub struct OpenSearchSourceConfig {
-    pub url: String,
-    pub index: String,
-    pub username: Option<String>,
-    pub password: Option<SecretString>,
-    pub query: Option<Value>,
-    pub polling_interval: Option<String>,
-    pub batch_size: Option<usize>,
-    pub timestamp_field: Option<String>,
+struct OpenSearchSourceConfig {
+    url: String,
+    index: String,
+    username: Option<String>,
+    password: Option<SecretString>,
+    query: Option<Value>,
+    polling_interval: Option<String>,
+    batch_size: Option<usize>,
+    timestamp_field: Option<String>,
     /// Unique `keyword` field with doc values that breaks timestamp ties. Defaults to `_id`,
-    /// which OpenSearch sorts through heap-backed fielddata.
-    pub tiebreaker_field: Option<String>,
+    /// which `OpenSearch` sorts through heap-backed fielddata.
+    tiebreaker_field: Option<String>,
     /// Limit per HTTP request, from connecting to the last byte of the response body.
-    pub request_timeout: Option<String>,
-    pub verbose_logging: Option<bool>,
+    request_timeout: Option<String>,
+    verbose_logging: Option<bool>,
     /// Total poll-phase attempt count (not retry count); 1 = no retries, 3 = 2 retries.
-    pub max_retries: Option<u32>,
-    pub retry_delay: Option<String>,
-    pub retry_max_delay: Option<String>,
+    max_retries: Option<u32>,
+    retry_delay: Option<String>,
+    retry_max_delay: Option<String>,
     /// Total open-phase attempt count (not retry count); 1 = no retries, 5 = 4 retries.
-    pub max_open_retries: Option<u32>,
-    pub open_retry_max_delay: Option<String>,
-    pub circuit_breaker_threshold: Option<u32>,
-    pub circuit_breaker_cool_down: Option<String>,
+    max_open_retries: Option<u32>,
+    open_retry_max_delay: Option<String>,
+    circuit_breaker_threshold: Option<u32>,
+    circuit_breaker_cool_down: Option<String>,
 }
 
 #[derive(Debug)]
-pub struct OpenSearchSource {
+struct OpenSearchSource {
     id: u32,
     config: OpenSearchSourceConfig,
     client: Option<OpenSearch>,
@@ -223,7 +237,8 @@ struct Page {
 }
 
 impl OpenSearchSource {
-    pub fn new(id: u32, config: OpenSearchSourceConfig, state: Option<ConnectorState>) -> Self {
+    #[must_use]
+    fn new(id: u32, config: OpenSearchSourceConfig, state: Option<ConnectorState>) -> Self {
         let polling_interval =
             parse_duration(config.polling_interval.as_deref(), DEFAULT_POLLING_INTERVAL);
         let request_timeout =
@@ -257,7 +272,7 @@ impl OpenSearchSource {
             ),
         };
 
-        OpenSearchSource {
+        Self {
             id,
             config,
             poll_retry_policy,
@@ -332,7 +347,7 @@ impl OpenSearchSource {
                     .exists(opensearch::indices::IndicesExistsParts::Index(&[index]))
                     .send()
                     .await
-                    .map_err(RequestFailure::transport)?;
+                    .map_err(RequestFailure::from)?;
                 RequestFailure::check(response).await.map(drop)
             },
         )
@@ -373,7 +388,7 @@ impl OpenSearchSource {
                     )
                     .send()
                     .await
-                    .map_err(RequestFailure::transport)?;
+                    .map_err(RequestFailure::from)?;
                 RequestFailure::read_text(response).await
             },
         )
@@ -406,7 +421,7 @@ impl OpenSearchSource {
                     .body(search_body)
                     .send()
                     .await
-                    .map_err(RequestFailure::transport)?;
+                    .map_err(RequestFailure::from)?;
                 RequestFailure::read_text(response).await
             },
         )
@@ -473,7 +488,7 @@ impl OpenSearchSource {
             }
             None => None,
         };
-        let (last_sort, watermark_hits) = new_watermark.unzip();
+        let (next_sort, next_hits) = new_watermark.unzip();
 
         Ok(SearchOutcome {
             scan_cursor: if page.full {
@@ -482,8 +497,8 @@ impl OpenSearchSource {
                 None
             },
             messages: page.messages,
-            last_sort,
-            watermark_hits: watermark_hits.unwrap_or_default(),
+            last_sort: next_sort,
+            watermark_hits: next_hits.unwrap_or_default(),
             last_poll_timestamp: page.last_poll_timestamp,
         })
     }
@@ -514,8 +529,7 @@ impl OpenSearchSource {
             .get_mut("hits")
             .and_then(|h| h.get_mut("hits"))
             .and_then(|arr| arr.as_array_mut())
-            .map(std::mem::take)
-            .unwrap_or_default())
+            .map_or_default(std::mem::take))
     }
 
     fn read_page(
@@ -558,16 +572,15 @@ impl OpenSearchSource {
             let already_published = watermark == sort.first() && published.contains(&key);
             if !already_published {
                 page.fresh.push(page.sorts.len());
-                match hit.get_mut("_source").map(Value::take) {
-                    Some(source) => {
-                        self.push_message(&mut page, &hit, &key, &source, timestamp_field)?;
-                    }
-                    None => warn!(
+                if let Some(source) = hit.get_mut("_source").map(Value::take) {
+                    self.push_message(&mut page, &hit, &key, &source, timestamp_field)?;
+                } else {
+                    warn!(
                         connector_id = self.id,
                         hit_id = key.id,
                         hit_index = key.index,
                         "Skipping OpenSearch hit without _source"
-                    ),
+                    );
                 }
             }
             page.sorts.push(sort);
@@ -659,7 +672,7 @@ impl OpenSearchSource {
     }
 
     #[cfg(test)]
-    fn client_initialized(&self) -> bool {
+    const fn client_initialized(&self) -> bool {
         self.client.is_some()
     }
 
@@ -707,7 +720,7 @@ fn ensure_keyword_with_doc_values(mappings: &Value, field: &str) -> Result<(), E
     for (index, entry) in indices {
         let Some(mapping) = entry
             .get("mappings")
-            .and_then(|mappings| mappings.get(field))
+            .and_then(|properties| properties.get(field))
             .and_then(|mapped| mapped.get("mapping"))
             .and_then(Value::as_object)
             .and_then(|by_leaf_name| by_leaf_name.values().next())
@@ -762,7 +775,7 @@ fn is_missing_value(value: &Value) -> bool {
         Value::Null => true,
         Value::String(text) => text == NEGATIVE_INFINITY_SORT_VALUE,
         Value::Number(number) => number.as_i64() == Some(MISSING_FIRST_SORT_VALUE),
-        _ => false,
+        Value::Array(_) | Value::Object(_) | Value::Bool(_) => false,
     }
 }
 
@@ -909,15 +922,14 @@ fn validate_open_config(config: &OpenSearchSourceConfig) -> Result<(), Error> {
 /// Strips credentials and query from a URL before it reaches a log line, since a URL can
 /// carry `user:password@` or an access token.
 fn redacted_url(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_query(None);
-            parsed.to_string()
-        }
-        Err(_) => "<invalid url>".to_string(),
-    }
+    let Ok(mut parsed) = Url::parse(url) else {
+        return "<invalid url>".to_string();
+    };
+    // URLs without an authority cannot carry credentials or accept these setters.
+    let _: Option<()> = parsed.set_username("").ok();
+    let _: Option<()> = parsed.set_password(None).ok();
+    parsed.set_query(None);
+    parsed.to_string()
 }
 
 /// Stable 128-bit id, so a consumer can drop a document replayed after a NACK or a lost state
@@ -925,8 +937,8 @@ fn redacted_url(url: &str) -> String {
 fn message_id(index: &str, document_id: &str) -> u128 {
     let mut hasher = blake3::Hasher::new();
     for part in [index, document_id] {
-        hasher.update(&(part.len() as u64).to_le_bytes());
-        hasher.update(part.as_bytes());
+        let _: &mut blake3::Hasher = hasher.update(&(part.len() as u64).to_le_bytes());
+        let _: &mut blake3::Hasher = hasher.update(part.as_bytes());
     }
     let mut id = [0u8; 16];
     hasher.finalize_xof().fill(&mut id);
@@ -955,13 +967,13 @@ fn document_headers(
             continue;
         }
         if let Ok(header_value) = HeaderValue::try_from(value) {
-            headers.insert(key.clone(), header_value);
+            let _: Option<_> = headers.insert(key.clone(), header_value);
         }
     }
     (!headers.is_empty()).then_some(headers)
 }
 
-/// OpenSearch addresses nested fields by dotted path, while `_source` may hold the value
+/// `OpenSearch` addresses nested fields by dotted path, while `_source` may hold the value
 /// under that literal key or under nested objects.
 fn field_value<'a>(source: &'a Value, path: &str) -> Option<&'a Value> {
     source.get(path).or_else(|| {
@@ -985,7 +997,7 @@ fn parse_document_timestamp(value: &Value) -> Option<DateTime<Utc>> {
             };
             DateTime::from_timestamp_millis(millis).map(|timestamp| timestamp.with_timezone(&Utc))
         }
-        _ => None,
+        Value::Null | Value::Array(_) | Value::Object(_) | Value::Bool(_) => None,
     }
 }
 
@@ -1149,6 +1161,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Callers construct temporary mapping objects"
+    )]
     fn mapping_of(index: &str, field: &str, mapping: Value) -> Value {
         json!({ index: { "mappings": { field: { "mapping": { field: mapping } } } } })
     }

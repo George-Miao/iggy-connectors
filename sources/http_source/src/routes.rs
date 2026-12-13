@@ -67,7 +67,7 @@ pub enum EndpointOrigin {
 impl EndpointOrigin {
     /// Deliberately not `Display`: the metrics encoder wants a `&str` and
     /// would allocate one per series on every scrape.
-    pub const fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Static => "static",
             Self::Dynamic => "dynamic",
@@ -91,6 +91,10 @@ impl EndpointOrigin {
 /// missing element must fail the decode rather than read as an active,
 /// unauthenticated endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "The endpoint_id field is part of the persisted endpoint format"
+)]
 pub struct Endpoint {
     pub endpoint_id: EndpointId,
     // No default, for symmetry with `state` rather than because it can save
@@ -116,7 +120,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn is_active(&self) -> bool {
+    pub const fn is_active(&self) -> bool {
         matches!(self.state, EndpointState::Active)
     }
 
@@ -143,7 +147,7 @@ impl Endpoint {
 
 impl From<&StaticEndpointConfig> for Endpoint {
     fn from(config: &StaticEndpointConfig) -> Self {
-        Endpoint {
+        Self {
             endpoint_id: config.endpoint_id.clone(),
             auth_type: config.auth_type,
             auth_secret: config.auth_secret.clone(),
@@ -283,7 +287,7 @@ impl RouteTable {
         instances: &[Arc<SharedState>],
         candidate: Option<(u32, &EndpointRegistry)>,
     ) -> Result<Self, RouteConflict> {
-        let mut table = RouteTable::default();
+        let mut table = Self::default();
         for instance in instances {
             if let Some(topic_path) = &instance.config.topic_path {
                 match table.named_paths.entry(topic_path.clone()) {
@@ -295,7 +299,7 @@ impl RouteTable {
                         });
                     }
                     Entry::Vacant(vacant) => {
-                        vacant.insert(Arc::clone(instance));
+                        let _: &mut _ = vacant.insert(Arc::clone(instance));
                     }
                 }
             }
@@ -323,7 +327,7 @@ impl RouteTable {
                         // empty secret arriving from an older build or from the
                         // state store has to fail closed. `authorize` already
                         // rejects every signed request when the key is `None`.
-                        let hmac_key = if is_usable_secret(&endpoint.auth_secret) {
+                        let hmac_key = if is_usable_secret(endpoint.auth_secret.as_ref()) {
                             endpoint
                                 .auth_type
                                 .hmac_algorithm()
@@ -332,7 +336,7 @@ impl RouteTable {
                         } else {
                             None
                         };
-                        vacant.insert(RouteEntry {
+                        let _: &mut _ = vacant.insert(RouteEntry {
                             instance: Arc::clone(instance),
                             endpoint: endpoint.clone(),
                             hmac_key,
@@ -397,6 +401,10 @@ impl Display for RouteConflict {
 impl std::error::Error for RouteConflict {}
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Fixtures exercise state transitions and check the resulting routes and responses"
+)]
 mod tests {
     use super::*;
     use crate::test_support::{ENDPOINT_ONE, ENDPOINT_TWO, endpoint_id, instance};

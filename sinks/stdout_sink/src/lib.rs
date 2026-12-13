@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Logs batch metadata and optionally the payload of each consumed message.
+
 use async_trait::async_trait;
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
@@ -30,6 +32,7 @@ struct State {
     invocations_count: usize,
 }
 
+/// Counts batches per connector instance and logs them through the runtime.
 #[derive(Debug)]
 pub struct StdoutSink {
     id: u32,
@@ -37,14 +40,21 @@ pub struct StdoutSink {
     state: Mutex<State>,
 }
 
+/// Payload logging is opt-in because messages can contain sensitive data.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StdoutSinkConfig {
     print_payload: Option<bool>,
 }
 
 impl StdoutSink {
+    /// Starts a new batch counter for the connector with the given ID.
+    #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The SDK passes the deserialized configuration by value"
+    )]
     pub fn new(id: u32, config: StdoutSinkConfig) -> Self {
-        StdoutSink {
+        Self {
             id,
             print_payload: config.print_payload.unwrap_or(false),
             state: Mutex::new(State {

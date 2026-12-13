@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The only place with `unsafe`: a runtime-loaded binding to the Oracle Call Interface functions that XStream Out
+//! The only place with `unsafe`: a runtime-loaded binding to the Oracle Call Interface functions that `XStream` Out
 //! needs. Nothing here links against Oracle, so the crate builds without an Oracle installation.
 
 mod loader;

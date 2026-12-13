@@ -69,7 +69,7 @@ async fn measure_cdc_backlog_throughput_and_ack_latency() {
         let mut messages = 0usize;
         let mut bytes = 0usize;
         let mut times = Vec::new();
-        while messages < (TRANSACTIONS * ROWS_PER_TRANSACTION) as usize {
+        while messages < usize::try_from(TRANSACTIONS * ROWS_PER_TRANSACTION).unwrap() {
             let begin = Instant::now();
             let batch = source.poll().await.unwrap();
             let count = batch.messages.len();
@@ -98,7 +98,10 @@ async fn measure_cdc_backlog_throughput_and_ack_latency() {
             );
         }
         let elapsed = start.elapsed();
-        assert_eq!(messages, (TRANSACTIONS * ROWS_PER_TRANSACTION) as usize);
+        assert_eq!(
+            messages,
+            usize::try_from(TRANSACTIONS * ROWS_PER_TRANSACTION).unwrap()
+        );
         let lag_after = lag().await.unwrap();
         times.sort();
         let percentile =
@@ -107,7 +110,7 @@ async fn measure_cdc_backlog_throughput_and_ack_latency() {
             "{backend} rows={messages} payload_bytes={bytes} batches={} seconds={:.3} rows_per_second={:.0} poll_ack_ms_p50={:.2} poll_ack_ms_p95={:.2} poll_ack_ms_p99={:.2} lag_before_bytes={lag_before} lag_after_bytes={lag_after}",
             times.len(),
             elapsed.as_secs_f64(),
-            messages as f64 / elapsed.as_secs_f64(),
+            f64::from(u32::try_from(messages).unwrap()) / elapsed.as_secs_f64(),
             percentile(50),
             percentile(95),
             percentile(99)

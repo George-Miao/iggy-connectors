@@ -39,17 +39,17 @@ enum Coercion {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CoercionTree {
+pub struct CoercionTree {
     root: HashMap<String, CoercionNode>,
 }
 
 /// Returns a [`CoercionTree`] so the schema can be walked efficiently level by level when performing conversions.
-pub(crate) fn create_coercion_tree(schema: &DeltaSchema) -> CoercionTree {
+pub fn create_coercion_tree(schema: &DeltaSchema) -> CoercionTree {
     let mut root = HashMap::new();
 
     for field in schema.fields() {
         if let Some(node) = build_coercion_node(field.data_type()) {
-            root.insert(field.name().to_string(), node);
+            let _: Option<_> = root.insert(field.name().clone(), node);
         }
     }
 
@@ -63,26 +63,38 @@ fn build_coercion_node(data_type: &DataType) -> Option<CoercionNode> {
             PrimitiveType::Timestamp | PrimitiveType::TimestampNtz => {
                 Some(CoercionNode::Coercion(Coercion::ToTimestamp))
             }
-            _ => None,
+            PrimitiveType::Long
+            | PrimitiveType::Integer
+            | PrimitiveType::Short
+            | PrimitiveType::Byte
+            | PrimitiveType::Float
+            | PrimitiveType::Double
+            | PrimitiveType::Boolean
+            | PrimitiveType::Binary
+            | PrimitiveType::Date
+            | PrimitiveType::Void
+            | PrimitiveType::IntervalYearMonth
+            | PrimitiveType::IntervalDayTime
+            | PrimitiveType::Decimal(_) => None,
         },
         DataType::Struct(st) => {
             let nested_context = create_coercion_tree(st);
-            if !nested_context.root.is_empty() {
-                Some(CoercionNode::Tree(nested_context))
-            } else {
+            if nested_context.root.is_empty() {
                 None
+            } else {
+                Some(CoercionNode::Tree(nested_context))
             }
         }
         DataType::Array(array) => {
             build_coercion_node(array.element_type()).and_then(|node| match node {
                 CoercionNode::Coercion(c) => Some(CoercionNode::ArrayPrimitive(c)),
                 CoercionNode::Tree(t) => Some(CoercionNode::ArrayTree(t)),
-                _ => None,
+                CoercionNode::ArrayTree(_) | CoercionNode::ArrayPrimitive(_) => None,
             })
         }
         // TODO: Map and Variant column types are not coerced. Values inside these columns
         // pass through to the Delta writer unchanged. Add support if these types are needed.
-        _ => None,
+        DataType::Map(_) | DataType::Variant(_) => None,
     }
 }
 
@@ -91,9 +103,9 @@ fn build_coercion_node(data_type: &DataType) -> Option<CoercionNode> {
 /// Returns an error if a string value in a timestamp field cannot be parsed as a timestamp.
 /// The caller should reject the record (or batch) on error rather than forwarding an
 /// unparsable string to Arrow, which would produce an opaque `ArrowError::JsonError`.
-pub(crate) fn coerce(value: &mut OwnedValue, coercion_tree: &CoercionTree) -> Result<(), String> {
-    if let Some(context) = value.as_object_mut() {
-        for (field_name, coercion) in coercion_tree.root.iter() {
+pub fn coerce(document: &mut OwnedValue, coercion_tree: &CoercionTree) -> Result<(), String> {
+    if let Some(context) = document.as_object_mut() {
+        for (field_name, coercion) in &coercion_tree.root {
             if let Some(value) = context.get_mut(field_name) {
                 apply_coercion(value, coercion, field_name)?;
             }
@@ -102,24 +114,28 @@ pub(crate) fn coerce(value: &mut OwnedValue, coercion_tree: &CoercionTree) -> Re
     Ok(())
 }
 
-fn apply_coercion(value: &mut OwnedValue, node: &CoercionNode, path: &str) -> Result<(), String> {
-    match node {
+fn apply_coercion(
+    input: &mut OwnedValue,
+    coercion_node: &CoercionNode,
+    path: &str,
+) -> Result<(), String> {
+    match coercion_node {
         CoercionNode::Coercion(Coercion::ToString) => {
-            if !value.is_null() && !value.is_str() {
-                *value = OwnedValue::String(value.encode());
+            if !input.is_null() && !input.is_str() {
+                *input = OwnedValue::String(input.encode());
             }
         }
         CoercionNode::Coercion(Coercion::ToTimestamp) => {
-            if let Some(as_str) = value.as_str() {
-                *value = string_to_timestamp(as_str, path)?;
-            } else if value.is_i64() || value.is_u64() {
+            if let Some(as_str) = input.as_str() {
+                *input = string_to_timestamp(as_str, path)?;
+            } else if input.is_i64() || input.is_u64() {
                 // Already epoch microseconds — valid timestamp representation, pass through.
             }
         }
         CoercionNode::Tree(tree) => {
-            for (name, node) in tree.root.iter() {
+            for (name, node) in &tree.root {
                 let child_path = format!("{path}.{name}");
-                let fields = value.as_object_mut();
+                let fields = input.as_object_mut();
                 if let Some(fields) = fields
                     && let Some(value) = fields.get_mut(name)
                 {
@@ -128,7 +144,7 @@ fn apply_coercion(value: &mut OwnedValue, node: &CoercionNode, path: &str) -> Re
             }
         }
         CoercionNode::ArrayPrimitive(coercion) => {
-            if let Some(values) = value.as_array_mut() {
+            if let Some(values) = input.as_array_mut() {
                 let node = CoercionNode::Coercion(coercion.clone());
                 for (i, value) in values.iter_mut().enumerate() {
                     apply_coercion(value, &node, &format!("{path}[{i}]"))?;
@@ -136,9 +152,9 @@ fn apply_coercion(value: &mut OwnedValue, node: &CoercionNode, path: &str) -> Re
             }
         }
         CoercionNode::ArrayTree(tree) => {
-            if let Some(values) = value.as_array_mut() {
+            if let Some(values) = input.as_array_mut() {
                 for (i, value) in values.iter_mut().enumerate() {
-                    for (name, node) in tree.root.iter() {
+                    for (name, node) in &tree.root {
                         let child_path = format!("{path}[{i}].{name}");
                         if let Some(fields) = value.as_object_mut()
                             && let Some(field_value) = fields.get_mut(name)
@@ -174,6 +190,10 @@ fn string_to_timestamp(string: &str, path: &str) -> Result<OwnedValue, String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Each conversion case uses its own input tree and expected value"
+)]
 mod tests {
     use super::*;
     use simd_json::json;
@@ -371,7 +391,7 @@ mod tests {
                 "level1_string": "a",
                 "level1_integer": 0,
                 // Timestamp passed in as an i64. We won't coerce it, but it will work anyway.
-                "level1_timestamp": 1636668718000000i64,
+                "level1_timestamp": 1_636_668_718_000_000_i64,
                 "level2": {
                     "level2_string": { "x": "x", "y": "y" },
                     "level2_timestamp": "2021-11-11T22:11:58Z"
@@ -388,7 +408,7 @@ mod tests {
                     {
                         "level2_string": { "a": 2 },
                         "level2_int": 2,
-                        "level2_timestamp": 1637107202000000i64
+                        "level2_timestamp": 1_637_107_202_000_000_i64
                     },
                 ]
             }),
@@ -415,7 +435,7 @@ mod tests {
             }),
         ];
 
-        for message in messages.iter_mut() {
+        for message in &mut messages {
             coerce(message, &coercion_tree).unwrap();
         }
 
@@ -424,24 +444,24 @@ mod tests {
                 "level1_string": "a",
                 "level1_integer": 0,
                 // Timestamp passed in as an i64. We won't coerce it, but it will work anyway.
-                "level1_timestamp": 1636668718000000i64,
+                "level1_timestamp": 1_636_668_718_000_000_i64,
                 "level2": {
                     "level2_string": r#"{"x":"x","y":"y"}"#,
-                    "level2_timestamp": 1636668718000000i64
+                    "level2_timestamp": 1_636_668_718_000_000_i64
                 },
-                "array_timestamp": [1637110923000000i64, 1637114584000000i64],
+                "array_timestamp": [1_637_110_923_000_000_i64, 1_637_114_584_000_000_i64],
                 "array_string": ["a", "b", r#"{"a":1}"#],
                 "array_int": [1, 2, 3],
                 "array_struct": [
                     {
                         "level2_string": "{\"a\":1}",
                         "level2_int": 1,
-                        "level2_timestamp": 1637107201000000i64
+                        "level2_timestamp": 1_637_107_201_000_000_i64
                     },
                     {
                         "level2_string": r#"{"a":2}"#,
                         "level2_int": 2,
-                        "level2_timestamp": 1637107202000000i64
+                        "level2_timestamp": 1_637_107_202_000_000_i64
                     },
                 ]
             }),
@@ -449,22 +469,22 @@ mod tests {
                 "level1_string": r#"{"a":"a","b":"b"}"#,
                 "level1_integer": 42,
                 // Complies with ISO 8601 and RFC 3339. We WILL coerce it.
-                "level1_timestamp": 1636668718000000i64
+                "level1_timestamp": 1_636_668_718_000_000_i64
             }),
             json!({
                 "level1_integer": 99,
             }),
             json!({
                 // Complies with ISO 8601 and RFC 3339. We WILL coerce it.
-                "level1_timestamp": 1636668718000000i64
+                "level1_timestamp": 1_636_668_718_000_000_i64
             }),
             json!({
                 // RFC 3339 but not ISO 8601. We WILL coerce it.
-                "level1_timestamp": 1636668718000000i64
+                "level1_timestamp": 1_636_668_718_000_000_i64
             }),
             json!({
                 // Space-separated (SQL/Java style) — coerced to epoch microseconds.
-                "level1_timestamp": 1636668718000000i64,
+                "level1_timestamp": 1_636_668_718_000_000_i64,
             }),
         ];
 
@@ -614,7 +634,7 @@ mod tests {
         let delta_schema: DeltaSchema = serde_json::from_value(SCHEMA.clone()).unwrap();
         let tree = create_coercion_tree(&delta_schema);
 
-        let epoch_micros = 1636668718000000i64;
+        let epoch_micros = 1_636_668_718_000_000_i64;
         let mut value = json!({ "level1_timestamp": epoch_micros });
         coerce(&mut value, &tree).unwrap();
 

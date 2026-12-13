@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unsafe_code,
+    reason = "The session owns OCI handles and copies borrowed data before the next receive"
+)]
+
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,10 +61,10 @@ const MORE_ROW_DATA: u64 = 1;
 const COLUMN_AL16UTF16: u64 = 0x10;
 /// Oracle character set id of AL32UTF8. Passing it to `OCIEnvNlsCreate` makes the client independent of `NLS_LANG`.
 const CHARSET_AL32UTF8: u16 = 873;
-const POSITION_CAPACITY: usize = 256;
-const ERROR_MESSAGE_CAPACITY: usize = 1024;
+const POSITION_CAPACITY: u16 = 256;
+const ERROR_MESSAGE_CAPACITY: u32 = 1024;
 /// Oracle allows at most 1000 columns per table.
-const MAX_COLUMNS: usize = 1000;
+const MAX_COLUMNS: u16 = 1000;
 const OCI_DATE_BUFFER: usize = 16;
 const DETACH_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest time one OCI call waits for the database. Without it a receive on a connection that died without a reset
@@ -72,7 +77,7 @@ const COMMAND_INSERT: &str = "INSERT";
 const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
-/// One attached XStream Out session. All raw handles are owned here and released in `Drop`.
+/// One attached `XStream` Out session. All raw handles are owned here and released in `Drop`.
 ///
 /// OCI calls are made from whichever blocking thread the caller picks, one call at a time: the source moves the
 /// session out of its mutex for the duration of a call, so two threads never use the handles together.
@@ -84,7 +89,7 @@ pub struct Session {
     service: Handle,
     user: Handle,
     server_attached: bool,
-    session_begun: bool,
+    authenticated: bool,
     buffers: ColumnBuffers,
     /// Database that this attachment accepts: the saved one, or the one named by the first LCR. An empty name means
     /// that none is known yet.
@@ -93,6 +98,10 @@ pub struct Session {
 
 // SAFETY: the handles are plain OCI pointers with no thread affinity when the environment is created with
 // OCI_THREADED, and the owner never uses them from two threads at once (see the type documentation).
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "OCI_THREADED allows the sole owner to move handles between worker threads"
+)]
 unsafe impl Send for Session {}
 
 struct ColumnBuffers {
@@ -110,15 +119,15 @@ struct ColumnBuffers {
 impl ColumnBuffers {
     fn new() -> Self {
         Self {
-            names: vec![null_mut(); MAX_COLUMNS],
-            name_lengths: vec![0; MAX_COLUMNS],
-            dtypes: vec![0; MAX_COLUMNS],
-            values: vec![null_mut(); MAX_COLUMNS],
-            indicators: vec![0; MAX_COLUMNS],
-            lengths: vec![0; MAX_COLUMNS],
-            charset_forms: vec![0; MAX_COLUMNS],
-            flags: vec![0; MAX_COLUMNS],
-            charset_ids: vec![0; MAX_COLUMNS],
+            names: vec![null_mut(); MAX_COLUMNS as usize],
+            name_lengths: vec![0; MAX_COLUMNS as usize],
+            dtypes: vec![0; MAX_COLUMNS as usize],
+            values: vec![null_mut(); MAX_COLUMNS as usize],
+            indicators: vec![0; MAX_COLUMNS as usize],
+            lengths: vec![0; MAX_COLUMNS as usize],
+            charset_forms: vec![0; MAX_COLUMNS as usize],
+            flags: vec![0; MAX_COLUMNS as usize],
+            charset_ids: vec![0; MAX_COLUMNS as usize],
         }
     }
 }
@@ -181,7 +190,7 @@ impl Session {
             service: null_mut(),
             user: null_mut(),
             server_attached: false,
-            session_begun: false,
+            authenticated: false,
             buffers: ColumnBuffers::new(),
             source_database: expected_database.unwrap_or_default().to_owned(),
         };
@@ -198,8 +207,8 @@ impl Session {
         // SAFETY: every pointer passed below is either null where OCI documents null, or a handle allocated
         // in this function, or a buffer that outlives the call.
         unsafe {
-            let rc = (client.env_nls_create)(
-                &mut self.env,
+            let env_status = (client.env_nls_create)(
+                &raw mut self.env,
                 OCI_THREADED | OCI_OBJECT,
                 null_mut(),
                 null_mut(),
@@ -210,10 +219,10 @@ impl Session {
                 CHARSET_AL32UTF8,
                 CHARSET_AL32UTF8,
             );
-            if !succeeded(rc) {
+            if !succeeded(env_status) {
                 return Err(StreamError::Oci {
                     operation: "OCIEnvNlsCreate",
-                    code: rc,
+                    code: env_status,
                     message: "cannot create the OCI environment (check the client installation)"
                         .to_owned(),
                 });
@@ -239,7 +248,11 @@ impl Session {
                     self.server,
                     self.error,
                     connect.as_ptr(),
-                    connect.len() as i32,
+                    i32::try_from(connect.len()).map_err(|_| {
+                        StreamError::Protocol(
+                            "connect string exceeds the OCI length limit".to_owned(),
+                        )
+                    })?,
                     OCI_DEFAULT,
                 ),
                 "OCIServerAttach",
@@ -253,8 +266,10 @@ impl Session {
                 let rc = (client.attr_set)(
                     self.user,
                     HTYPE_SESSION,
-                    text.as_ptr() as Handle,
-                    text.len() as u32,
+                    text.as_ptr().cast_mut().cast(),
+                    u32::try_from(text.len()).map_err(|_| {
+                        StreamError::Protocol("credential exceeds the OCI length limit".to_owned())
+                    })?,
                     kind,
                     self.error,
                 );
@@ -270,7 +285,7 @@ impl Session {
                 ),
                 "OCISessionBegin",
             )?;
-            self.session_begun = true;
+            self.authenticated = true;
             self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")?;
             let mut call_timeout = CALL_TIMEOUT_MS;
             self.check(
@@ -284,17 +299,28 @@ impl Session {
                 ),
                 "OCIAttrSet call timeout",
             )?;
-            let name = config.outbound_server.as_bytes();
-            let (position_ptr, position_len) = match position {
-                Some(bytes) => (bytes.as_ptr(), bytes.len() as u16),
-                None => (null(), 0),
-            };
+        }
+        self.attach(&config.outbound_server, position)
+    }
+
+    fn attach(&self, server: &str, position: Option<&[u8]>) -> Result<(), StreamError> {
+        let name = server.as_bytes();
+        let position_ptr = position.map_or(null(), <[u8]>::as_ptr);
+        let position_len = u16::try_from(position.unwrap_or_default().len()).map_err(|_| {
+            StreamError::Protocol("position exceeds the OCI length limit".to_owned())
+        })?;
+        // SAFETY: the live session owns both handles and the borrowed buffers outlive the call.
+        unsafe {
             self.check(
-                (client.out_attach)(
+                (self.client.out_attach)(
                     self.service,
                     self.error,
                     name.as_ptr(),
-                    name.len() as u16,
+                    u16::try_from(name.len()).map_err(|_| {
+                        StreamError::Protocol(
+                            "outbound server name exceeds the OCI length limit".to_owned(),
+                        )
+                    })?,
                     position_ptr,
                     position_len,
                     OCI_DEFAULT,
@@ -322,16 +348,16 @@ impl Session {
             return Ok(());
         }
         let mut code = 0i32;
-        let mut message = [0u8; ERROR_MESSAGE_CAPACITY];
+        let mut message = [0u8; ERROR_MESSAGE_CAPACITY as usize];
         // SAFETY: `error` is a live error handle and `message` is a writable buffer of the stated size.
         unsafe {
-            (self.client.error_get)(
+            let _: Sword = (self.client.error_get)(
                 self.error,
                 1,
                 null_mut(),
-                &mut code,
+                &raw mut code,
                 message.as_mut_ptr(),
-                message.len() as u32,
+                ERROR_MESSAGE_CAPACITY,
                 HTYPE_ERROR,
             );
         }
@@ -365,19 +391,19 @@ impl Session {
             (self.client.ddl_info_get)(
                 self.service,
                 self.error,
-                &mut object_type.pointer,
-                &mut object_type.length,
-                &mut statement,
-                &mut statement_len,
-                &mut logon_user.pointer,
-                &mut logon_user.length,
-                &mut current_schema.pointer,
-                &mut current_schema.length,
-                &mut base_owner.pointer,
-                &mut base_owner.length,
-                &mut base_name.pointer,
-                &mut base_name.length,
-                &mut flag,
+                &raw mut object_type.pointer,
+                &raw mut object_type.length,
+                &raw mut statement,
+                &raw mut statement_len,
+                &raw mut logon_user.pointer,
+                &raw mut logon_user.length,
+                &raw mut current_schema.pointer,
+                &raw mut current_schema.length,
+                &raw mut base_owner.pointer,
+                &raw mut base_owner.length,
+                &raw mut base_name.pointer,
+                &raw mut base_name.length,
+                &raw mut flag,
                 lcr,
                 OCI_DEFAULT,
             )
@@ -407,24 +433,24 @@ impl Session {
             (self.client.header_get)(
                 self.service,
                 self.error,
-                &mut source_db.pointer,
-                &mut source_db.length,
-                &mut command.pointer,
-                &mut command.length,
-                &mut owner.pointer,
-                &mut owner.length,
-                &mut object.pointer,
-                &mut object.length,
-                &mut tag.pointer,
-                &mut tag.length,
-                &mut transaction.pointer,
-                &mut transaction.length,
+                &raw mut source_db.pointer,
+                &raw mut source_db.length,
+                &raw mut command.pointer,
+                &raw mut command.length,
+                &raw mut owner.pointer,
+                &raw mut owner.length,
+                &raw mut object.pointer,
+                &raw mut object.length,
+                &raw mut tag.pointer,
+                &raw mut tag.length,
+                &raw mut transaction.pointer,
+                &raw mut transaction.length,
                 date.as_mut_ptr() as Handle,
-                &mut old_columns,
-                &mut new_columns,
-                &mut position.pointer,
-                &mut position.length,
-                &mut flags,
+                &raw mut old_columns,
+                &raw mut new_columns,
+                &raw mut position.pointer,
+                &raw mut position.length,
+                &raw mut flags,
                 lcr,
                 OCI_DEFAULT,
             )
@@ -469,7 +495,7 @@ impl Session {
                 self.service,
                 self.error,
                 value_type,
-                &mut count,
+                &raw mut count,
                 buffers.names.as_mut_ptr(),
                 buffers.name_lengths.as_mut_ptr(),
                 buffers.dtypes.as_mut_ptr(),
@@ -480,13 +506,13 @@ impl Session {
                 buffers.flags.as_mut_ptr(),
                 buffers.charset_ids.as_mut_ptr(),
                 lcr,
-                MAX_COLUMNS as u16,
+                MAX_COLUMNS,
                 OCI_DEFAULT,
             )
         };
         self.check(rc, "OCILCRRowColumnInfoGet")?;
         let mut columns = Vec::with_capacity(usize::from(count));
-        for index in 0..usize::from(count).min(MAX_COLUMNS) {
+        for index in 0..usize::from(count).min(usize::from(MAX_COLUMNS)) {
             // SAFETY: index < count, and OCI filled the first `count` entries of each array.
             let name = unsafe {
                 TextOut::new(self.buffers.names[index], self.buffers.name_lengths[index]).text()
@@ -531,36 +557,38 @@ impl Session {
         let (mut hour, mut minute, mut second, mut nanoseconds) = (0u8, 0u8, 0u8, 0u32);
         let (mut offset_hours, mut offset_minutes) = (0i8, 0i8);
         // SAFETY: `descriptor` is a datetime descriptor owned by the active LCR; the outputs are live locals.
-        let (date_rc, time_rc, offset_rc) = unsafe {
+        let statuses = unsafe {
             let date_rc = (self.client.date_time_get_date)(
-                self.env, self.error, descriptor, &mut year, &mut month, &mut day,
+                self.env,
+                self.error,
+                descriptor,
+                &raw mut year,
+                &raw mut month,
+                &raw mut day,
             );
             let time_rc = (self.client.date_time_get_time)(
                 self.env,
                 self.error,
                 descriptor,
-                &mut hour,
-                &mut minute,
-                &mut second,
-                &mut nanoseconds,
+                &raw mut hour,
+                &raw mut minute,
+                &raw mut second,
+                &raw mut nanoseconds,
             );
             let offset_rc = if dtype == SQLT_TIMESTAMP_TZ {
                 (self.client.date_time_get_offset)(
                     self.env,
                     self.error,
                     descriptor,
-                    &mut offset_hours,
-                    &mut offset_minutes,
+                    &raw mut offset_hours,
+                    &raw mut offset_minutes,
                 )
             } else {
                 OCI_SUCCESS
             };
-            (date_rc, time_rc, offset_rc)
+            [date_rc, time_rc, offset_rc]
         };
-        if [date_rc, time_rc, offset_rc]
-            .iter()
-            .any(|rc| *rc != OCI_SUCCESS)
-        {
+        if statuses.iter().any(|rc| *rc != OCI_SUCCESS) {
             return Value::Unsupported;
         }
         Value::Timestamp(format_timestamp(&DateTimeParts {
@@ -575,7 +603,7 @@ impl Session {
         }))
     }
 
-    /// Reads every pending chunk of an LCR that carries LOB, LONG or XMLType data. Those values are not
+    /// Reads every pending chunk of an LCR that carries LOB, LONG or `XMLType` data. Those values are not
     /// forwarded, so only the column names are kept, to report them.
     fn drain_chunks(&self) -> Result<Vec<String>, StreamError> {
         let mut names = Vec::new();
@@ -590,14 +618,14 @@ impl Session {
                 (self.client.chunk_receive)(
                     self.service,
                     self.error,
-                    &mut name.pointer,
-                    &mut name.length,
-                    &mut dtype,
-                    &mut flags,
-                    &mut charset_id,
-                    &mut length,
-                    &mut data,
-                    &mut more,
+                    &raw mut name.pointer,
+                    &raw mut name.length,
+                    &raw mut dtype,
+                    &raw mut flags,
+                    &raw mut charset_id,
+                    &raw mut length,
+                    &raw mut data,
+                    &raw mut more,
                     OCI_DEFAULT,
                 )
             };
@@ -665,18 +693,18 @@ impl LcrStream for Session {
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
         let mut lcr: Handle = null_mut();
         let (mut lcr_type, mut flags) = (0u8, 0u64);
-        let mut fetch_position = [0u8; POSITION_CAPACITY];
-        let mut fetch_len = POSITION_CAPACITY as u16;
+        let mut fetch_position = [0u8; POSITION_CAPACITY as usize];
+        let mut fetch_len = POSITION_CAPACITY;
         // SAFETY: the out parameters are live locals and the position buffer has the stated capacity.
         let rc = unsafe {
             (self.client.out_receive)(
                 self.service,
                 self.error,
-                &mut lcr,
-                &mut lcr_type,
-                &mut flags,
+                &raw mut lcr,
+                &raw mut lcr_type,
+                &raw mut flags,
                 fetch_position.as_mut_ptr(),
-                &mut fetch_len,
+                &raw mut fetch_len,
                 OCI_DEFAULT,
             )
         };
@@ -692,7 +720,7 @@ impl LcrStream for Session {
         if let Some(other) = header.other_database.take() {
             // Pending chunks must be received before the next LCR, whatever the command.
             if flags & MORE_ROW_DATA != 0 {
-                self.drain_chunks()?;
+                let _: Vec<_> = self.drain_chunks()?;
             }
             return Ok(Received::OtherDatabase {
                 first: self.source_database.clone(),
@@ -731,7 +759,7 @@ impl LcrStream for Session {
                 let table = format!("{}.{}", header.owner, header.object);
                 // Pending chunks must be received before the next LCR, whatever the command.
                 if more_row_data {
-                    self.drain_chunks()?;
+                    let _: Vec<_> = self.drain_chunks()?;
                 }
                 if !wanted(&table) {
                     return Ok(Received::Skipped);
@@ -746,7 +774,7 @@ impl LcrStream for Session {
         if !wanted(&table) {
             // Pending chunks must be received before the next LCR, wanted or not.
             if more_row_data {
-                self.drain_chunks()?;
+                let _: Vec<_> = self.drain_chunks()?;
             }
             return Ok(Received::Skipped);
         }
@@ -763,7 +791,9 @@ impl LcrStream for Session {
                 self.service,
                 self.error,
                 position.as_ptr(),
-                position.len() as u16,
+                u16::try_from(position.len()).map_err(|_| {
+                    StreamError::Protocol("position exceeds the OCI length limit".to_owned())
+                })?,
                 OCI_DEFAULT,
             )
         };
@@ -793,11 +823,12 @@ impl Drop for Session {
         let client = &self.client;
         // SAFETY: each handle is released at most once, in reverse order of creation, and only if it was created.
         unsafe {
-            if self.session_begun {
-                (client.session_end)(self.service, self.error, self.user, OCI_DEFAULT);
+            if self.authenticated {
+                let _: Sword =
+                    (client.session_end)(self.service, self.error, self.user, OCI_DEFAULT);
             }
             if self.server_attached {
-                (client.server_detach)(self.server, self.error, OCI_DEFAULT);
+                let _: Sword = (client.server_detach)(self.server, self.error, OCI_DEFAULT);
             }
             for (handle, kind) in [
                 (self.service, HTYPE_SVCCTX),
@@ -807,7 +838,7 @@ impl Drop for Session {
                 (self.env, HTYPE_ENV),
             ] {
                 if !handle.is_null() {
-                    (client.handle_free)(handle, kind);
+                    let _: Sword = (client.handle_free)(handle, kind);
                 }
             }
         }
@@ -820,7 +851,7 @@ fn mark_unsupported(columns: &mut [Column], name: &str) {
     }
 }
 
-fn succeeded(rc: Sword) -> bool {
+const fn succeeded(rc: Sword) -> bool {
     rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO
 }
 
@@ -838,7 +869,7 @@ impl Default for TextOut {
 }
 
 impl TextOut {
-    fn new(pointer: Text, length: u16) -> Self {
+    const fn new(pointer: Text, length: u16) -> Self {
         Self { pointer, length }
     }
 
@@ -890,7 +921,7 @@ mod tests {
     fn given_statement_with_terminating_nul_when_reading_should_drop_the_nul() {
         let mut raw = b"ALTER TABLE t ADD (c NUMBER)\0".to_vec();
         // SAFETY: the pointer and length describe the live vector.
-        let statement = unsafe { text_long(raw.as_mut_ptr(), raw.len() as u32) };
+        let statement = unsafe { text_long(raw.as_mut_ptr(), u32::try_from(raw.len()).unwrap()) };
         assert_eq!(statement, "ALTER TABLE t ADD (c NUMBER)");
     }
 

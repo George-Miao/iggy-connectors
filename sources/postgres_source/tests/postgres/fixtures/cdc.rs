@@ -70,33 +70,12 @@ impl PostgresSourceCdcFixture {
             .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn insert_row(
         &self,
         pool: &Pool<Postgres>,
-        id: i32,
-        name: &str,
-        count: i32,
-        amount: f64,
-        active: bool,
-        timestamp: i64,
+        row: &iggy_connector_testing::TestMessage,
     ) {
-        let tag = format!("{:<10}", format!("tag_{id}"));
-        let query = format!(
-            "INSERT INTO {} (id, name, count, amount, active, timestamp, tag) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            Self::TABLE
-        );
-        sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(id)
-            .bind(name)
-            .bind(count)
-            .bind(amount)
-            .bind(active)
-            .bind(timestamp)
-            .bind(&tag)
-            .execute(pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+        super::insert_message(pool, Self::TABLE, row).await;
     }
 
     pub async fn update_row(&self, pool: &Pool<Postgres>, id: i32, new_count: i32) {

@@ -27,6 +27,7 @@ use iggy_common::MessageClient;
 use integration::harness::seeds;
 use integration::iggy_harness;
 use serde_json::Value;
+use std::fmt::Write;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -39,7 +40,7 @@ fn build_expected_record_id(message_id: u128, offset: u64) -> String {
     id.push_str("_p0_o");
     id.push_str(&offset.to_string());
     id.push_str("_m");
-    id.push_str(&format!("{message_id:032x}"));
+    write!(id, "{message_id:032x}").expect("writing to a string succeeds");
     id
 }
 

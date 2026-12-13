@@ -132,7 +132,7 @@ async fn small_max_request_bytes_keeps_every_request_within_limit(
     let requests: Vec<ExportLogsServiceRequest> = (0..5)
         .map(|i| logs_request("http-proto", &[format!("{i}-{}", "x".repeat(120))]))
         .collect();
-    let single_message = requests[0].encoded_len() as u64;
+    let single_message = requests[0].encoded_len();
     assert!(
         single_message <= SMALL_MAX_REQUEST_BYTES && 2 * single_message > SMALL_MAX_REQUEST_BYTES,
         "the payload must fit the limit alone but not in pairs, got {single_message} bytes"
@@ -284,7 +284,7 @@ async fn message_above_max_request_bytes_is_retried_after_a_transient_failure(
     fixture: OtlpHttpMockSmallRequestsFixture,
 ) {
     fixture.respond_with(&[503, 200]).await;
-    let body = "x".repeat(2 * SMALL_MAX_REQUEST_BYTES as usize);
+    let body = "x".repeat(2 * SMALL_MAX_REQUEST_BYTES);
     let payload = logs_request("http-mock", &[body]).encode_to_vec();
     send_payloads(harness, [payload.clone()]).await;
 
@@ -460,9 +460,12 @@ fn log_bodies(exports: &[ExportLogsServiceRequest]) -> Vec<String> {
         .flat_map(|export| &export.resource_logs)
         .flat_map(|resource| &resource.scope_logs)
         .flat_map(|scope| &scope.log_records)
-        .filter_map(|record| match record.body.as_ref()?.value.as_ref()? {
-            any_value::Value::StringValue(body) => Some(body.clone()),
-            _ => None,
+        .filter_map(|record| {
+            if let any_value::Value::StringValue(body) = record.body.as_ref()?.value.as_ref()? {
+                Some(body.clone())
+            } else {
+                None
+            }
         })
         .collect()
 }

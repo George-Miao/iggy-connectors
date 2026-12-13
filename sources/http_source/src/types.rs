@@ -131,12 +131,12 @@ impl std::error::Error for EndpointIdError {}
 /// Message accepted by an HTTP handler, queued for `poll()` to drain.
 ///
 /// `Clone` exists so a batch can be held aside until the runtime acknowledges
-/// it: the bridge drain in `poll()` is destructive, so a NACKed batch has no
+/// it: the bridge drain in `poll()` is destructive, so a `NACKed` batch has no
 /// other copy to fall back on.
 #[derive(Debug, Clone)]
 pub struct QueuedMessage {
     /// Minted when the request is accepted and carried through a replay, so a
-    /// batch the runtime NACKed and `poll()` re-sends arrives with the same id
+    /// batch the runtime `NACKed` and `poll()` re-sends arrives with the same id
     /// it had the first time. Without it every message went out as wire id 0
     /// and a consumer had nothing stable to dedupe the duplicate on.
     pub id: u128,
@@ -149,7 +149,7 @@ pub struct QueuedMessage {
 
 impl From<QueuedMessage> for ProducedMessage {
     fn from(message: QueuedMessage) -> Self {
-        ProducedMessage {
+        Self {
             // The gateway's own id, not the sender's: a webhook body carries no
             // identifier this connector can trust. It is stable across a replay,
             // which is what makes the at-least-once duplicate window dedupable.
@@ -170,12 +170,7 @@ impl From<QueuedMessage> for ProducedMessage {
 pub fn unix_now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        // A clock behind the epoch is the only way this fails, and defaulting
-        // to 0 would make every `expires_at` lie in the future, quietly
-        // reviving endpoints that expired. Saturating instead expires
-        // everything, which is the direction a broken clock should fail.
-        .unwrap_or(u64::MAX)
+        .map_or(u64::MAX, |elapsed| elapsed.as_secs())
 }
 
 /// Clamps a forwarded header value to the Iggy `HeaderValue` limit on a

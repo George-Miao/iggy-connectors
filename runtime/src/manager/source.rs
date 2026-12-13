@@ -54,13 +54,13 @@ impl SourceManager {
             sources: DashMap::from_iter(
                 sources
                     .into_iter()
-                    .map(|source| (source.info.key.to_owned(), Arc::new(Mutex::new(source))))
+                    .map(|source| (source.info.key.clone(), Arc::new(Mutex::new(source))))
                     .collect::<HashMap<_, _>>(),
             ),
         }
     }
 
-    pub async fn get(&self, key: &str) -> Option<Arc<Mutex<SourceDetails>>> {
+    pub fn get(&self, key: &str) -> Option<Arc<Mutex<SourceDetails>>> {
         self.sources.get(key).map(|entry| entry.value().clone())
     }
 
@@ -190,7 +190,7 @@ impl SourceManager {
         // treats callback failures during Stopping as expected shutdown.
         if let Some(container) = &container {
             info!("Closing source connector with ID: {plugin_id} for plugin: {key}");
-            (container.iggy_source_close)(plugin_id);
+            let _: i32 = (container.iggy_source_close)(plugin_id);
             info!("Closed source connector with ID: {plugin_id} for plugin: {key}");
         }
 
@@ -205,7 +205,7 @@ impl SourceManager {
                     "Timed out waiting for source task to finish (plugin_id: {plugin_id}); aborting to prevent stale collisions with the next start."
                 );
                 handle.abort();
-                let _ = handle.await;
+                let _cancelled = handle.await;
             }
         }
 
@@ -242,18 +242,21 @@ impl SourceManager {
         let plugin_id = PLUGIN_ID.fetch_add(1, Ordering::SeqCst);
 
         let state_storage = context.state_factory.storage_for(key)?;
-        let state = state_storage
-            .load()
-            .await
-            .map_err(|load_error| match load_error {
+        let state = state_storage.load().await.map_err(|load_error| {
+            if matches!(
+                load_error,
                 iggy_connector_sdk::Error::TransientState(_)
-                | iggy_connector_sdk::Error::PermanentState(_)
-                | iggy_connector_sdk::Error::StateLatched => RuntimeError::StateLoadFailed {
-                    connector_key: key.to_string(),
+                    | iggy_connector_sdk::Error::PermanentState(_)
+                    | iggy_connector_sdk::Error::StateLatched
+            ) {
+                RuntimeError::StateLoadFailed {
+                    connector_key: key.to_owned(),
                     source: load_error,
-                },
-                other => RuntimeError::ConnectorSdkError(other),
-            })?;
+                }
+            } else {
+                RuntimeError::ConnectorSdkError(load_error)
+            }
+        })?;
         // An exactly-once source keeps its producer around the plugin's bytes.
         let stored = crate::exactly_once::StoredState::split(state)
             .map_err(RuntimeError::ConnectorSdkError)?;
@@ -262,7 +265,7 @@ impl SourceManager {
             &container,
             &config.plugin_config.clone().unwrap_or_default(),
             plugin_id,
-            stored.plugin_state(),
+            stored.plugin.as_ref(),
         )?;
         info!("Source connector with ID: {plugin_id} for plugin: {key} initialized successfully.");
         // Armed from here until the id is recorded below. `PluginInstanceGuard`
@@ -429,11 +432,16 @@ impl fmt::Debug for SourceDetails {
             .field("info", &self.info)
             .field("config", &self.config)
             .field("container", &self.container.as_ref().map(|_| "..."))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::configs::connectors::SourceConfig;
@@ -484,7 +492,7 @@ mod tests {
     async fn should_get_existing_source() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
 
-        let source = manager.get("pg").await;
+        let source = manager.get("pg");
         assert!(source.is_some());
         let binding = source.unwrap();
         let details = binding.lock().await;
@@ -496,7 +504,7 @@ mod tests {
     async fn should_return_none_for_unknown_key() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
 
-        assert!(manager.get("nonexistent").await.is_none());
+        assert!(manager.get("nonexistent").is_none());
     }
 
     #[tokio::test]
@@ -539,7 +547,7 @@ mod tests {
             .update_status("pg", ConnectorStatus::Stopped, None)
             .await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
     }
@@ -574,7 +582,7 @@ mod tests {
                 .await,
             StopReport::NewError
         );
-        let source = manager.get("pg").await.expect("source exists");
+        let source = manager.get("pg").expect("source exists");
         let source = source.lock().await;
         assert_eq!(source.info.status, ConnectorStatus::Error);
         assert_eq!(metrics.get_sources_running(), 0);
@@ -601,7 +609,7 @@ mod tests {
             StopReport::AlreadyError
         );
         assert_eq!(metrics.get_sources_running(), 0);
-        let source = manager.get("pg").await.expect("source exists");
+        let source = manager.get("pg").expect("source exists");
         let source = source.lock().await;
         assert_eq!(source.info.status, ConnectorStatus::Error);
         assert!(source.info.last_error.is_some());
@@ -626,7 +634,7 @@ mod tests {
                 .await,
             StopReport::Ignored
         );
-        let source = manager.get("pg").await.expect("source exists");
+        let source = manager.get("pg").expect("source exists");
         let source = source.lock().await;
         assert_eq!(source.info.status, ConnectorStatus::Stopping);
         assert!(source.info.last_error.is_none());
@@ -689,7 +697,7 @@ mod tests {
             .set_error("pg", "producer setup failed", Some(&metrics))
             .await;
 
-        let source = manager.get("pg").await.expect("source must exist");
+        let source = manager.get("pg").expect("source must exist");
         let source = source.lock().await;
         assert_eq!(source.info.status, ConnectorStatus::Error);
         assert_eq!(
@@ -748,7 +756,7 @@ mod tests {
             .update_status("pg", ConnectorStatus::Running, None)
             .await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert!(details.info.last_error.is_none());
     }
@@ -759,7 +767,7 @@ mod tests {
 
         manager.set_error("pg", "connection failed", None).await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Error);
         assert!(details.info.last_error.is_some());
@@ -773,7 +781,7 @@ mod tests {
 
         manager.recover_from_error("pg", None).await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopping);
     }
@@ -785,7 +793,7 @@ mod tests {
 
         manager.recover_from_error("pg", None).await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Running);
         assert!(details.info.last_error.is_none());
@@ -814,7 +822,7 @@ mod tests {
         let result = manager.stop_connector("pg", &metrics).await;
         assert!(result.is_ok());
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
         assert!(details.handler_tasks.is_empty());
@@ -852,7 +860,7 @@ mod tests {
             .update_status("pg", ConnectorStatus::Stopped, None)
             .await;
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Stopped);
         assert!(details.info.last_error.is_none());
@@ -868,7 +876,7 @@ mod tests {
 
         manager.stop_connector("pg", &metrics).await.unwrap();
 
-        let source = manager.get("pg").await.unwrap();
+        let source = manager.get("pg").unwrap();
         let details = source.lock().await;
         assert!(details.info.last_error.is_none());
     }

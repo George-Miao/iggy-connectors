@@ -16,7 +16,7 @@
 // under the License.
 
 //! Integration tests that exercise every `payload_format` branch of the
-//! InfluxDB sink connector, plus metadata-flag permutations, precision modes,
+//! `InfluxDB` sink connector, plus metadata-flag permutations, precision modes,
 //! and line-protocol escaping.  These tests are the primary driver for the
 //! ~40 percentage-point coverage gap between the existing suite (~40 %) and
 //! the 80 % target.
@@ -45,7 +45,7 @@ use integration::iggy_harness;
 
 // ─── PayloadFormat::Text ──────────────────────────────────────────────────────
 
-/// Sends plain UTF-8 text payloads; verifies points land in InfluxDB.
+/// Sends plain UTF-8 text payloads; verifies points land in `InfluxDB`.
 /// Covers: `PayloadFormat::Text` branch in `append_line`, `write_field_string`
 /// with printable ASCII.
 #[iggy_harness(
@@ -57,11 +57,11 @@ async fn influxdb_sink_text_writes_points(harness: &TestHarness, fixture: Influx
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (1u32..=TEST_MESSAGE_COUNT as u32)
+    let mut messages: Vec<IggyMessage> = (1u32..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
         .map(|i| {
             let text = format!("temperature reading {i}");
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(text.into_bytes()))
                 .build()
                 .expect("Failed to build message")
@@ -85,7 +85,7 @@ async fn influxdb_sink_text_writes_points(harness: &TestHarness, fixture: Influx
 }
 
 /// Sends text that contains the quote character `"`, which must be escaped to
-/// `\"` inside the InfluxDB line-protocol string field.
+/// `\"` inside the `InfluxDB` line-protocol string field.
 /// Covers: `write_field_string` quote-escape branch.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/influxdb/sink_text.toml")),
@@ -220,12 +220,12 @@ async fn influxdb_sink_base64_writes_points(
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (1u32..=TEST_MESSAGE_COUNT as u32)
+    let mut messages: Vec<IggyMessage> = (1u32..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
         .map(|i| {
             // Arbitrary binary data — not valid UTF-8.
-            let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, i as u8];
+            let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, u8::try_from(i).unwrap()];
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(payload))
                 .build()
                 .unwrap()
@@ -354,11 +354,11 @@ async fn influxdb_sink_no_metadata_writes_points(
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (1u32..=TEST_MESSAGE_COUNT as u32)
+    let mut messages: Vec<IggyMessage> = (1u32..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
         .map(|i| {
             let payload = serde_json::to_vec(&serde_json::json!({"v": i})).expect("json serialize");
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(payload))
                 .build()
                 .unwrap()
@@ -425,7 +425,7 @@ async fn influxdb_sink_no_metadata_bulk(
 
 // ─── precision = "ns" ─────────────────────────────────────────────────────────
 
-/// Verifies that nanosecond precision is accepted by InfluxDB (the timestamp
+/// Verifies that nanosecond precision is accepted by `InfluxDB` (the timestamp
 /// field is multiplied by 1 000 relative to microseconds).
 /// Covers: `"ns"` arm of `to_precision_timestamp`.
 #[iggy_harness(
@@ -440,11 +440,11 @@ async fn influxdb_sink_ns_precision_writes_points(
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
 
-    let mut messages: Vec<IggyMessage> = (1u32..=TEST_MESSAGE_COUNT as u32)
+    let mut messages: Vec<IggyMessage> = (1u32..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
         .map(|i| {
             let payload = serde_json::to_vec(&serde_json::json!({"ns_seq": i})).unwrap();
             IggyMessage::builder()
-                .id(i as u128)
+                .id(u128::from(i))
                 .payload(Bytes::from(payload))
                 .build()
                 .unwrap()
@@ -514,9 +514,9 @@ async fn influxdb_sink_json_nested_payload(harness: &TestHarness, fixture: Influ
 
 /// Sends a text payload containing a literal newline character (`\n`).
 ///
-/// In InfluxDB line protocol the newline byte is the record delimiter.
+/// In `InfluxDB` line protocol the newline byte is the record delimiter.
 /// `write_field_string` must escape it as `\\n` so the batch is not split.
-/// This test verifies the point lands in InfluxDB (i.e. the line protocol
+/// This test verifies the point lands in `InfluxDB` (i.e. the line protocol
 /// was valid after escaping).
 /// Covers: `'\n' => buf.push_str("\\n")` branch in `write_field_string`.
 #[iggy_harness(

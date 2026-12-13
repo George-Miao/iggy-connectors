@@ -29,12 +29,12 @@ use uuid::Uuid;
 
 /// Snapshot summary property naming the append, so that a retry can tell
 /// whether the catalog applied an earlier attempt whose response was lost.
-pub(crate) const COMMIT_ID_PROPERTY: &str = "iggy.commit-id";
+pub const COMMIT_ID_PROPERTY: &str = "iggy.commit-id";
 
 /// Appends `data_files` to `table` in one snapshot, with `properties` in its summary, and
 /// retries a failed commit with `retry`. Every retry first looks for the snapshot of an earlier
 /// attempt.
-pub(crate) async fn commit_data_files(
+pub async fn commit_data_files(
     table: &Table,
     catalog: &dyn Catalog,
     data_files: Vec<DataFile>,
@@ -42,7 +42,7 @@ pub(crate) async fn commit_data_files(
     retry: RetryPolicy,
 ) -> Result<(), Error> {
     let commit_id = Uuid::new_v4().to_string();
-    properties.insert(COMMIT_ID_PROPERTY.to_owned(), commit_id.clone());
+    let _: Option<_> = properties.insert(COMMIT_ID_PROPERTY.to_owned(), commit_id.clone());
     let transaction = Transaction::new(table);
     // The check reads every manifest of the table at once on each commit, and the data files
     // carry fresh UUID names it could never match.
@@ -99,14 +99,14 @@ pub(crate) async fn commit_data_files(
 /// A catalog call that could not reach the catalog, or that the catalog failed or throttled, can
 /// pass on another attempt. A commit conflict is not retried here: `Transaction::commit` has
 /// already retried it as far as the table's `commit.retry.*` properties allow.
-pub(crate) fn is_transient(error: &iceberg::Error) -> bool {
+pub fn is_transient(error: &iceberg::Error) -> bool {
     error.kind() == ErrorKind::Unexpected && response_status(error).is_none_or(is_transient_status)
 }
 
 /// The error for a table that does not load from the catalog. An unreachable, failing or
 /// throttling catalog is transient. A missing table, or any other refusal such as denied access,
 /// fails the same way until the configuration or the catalog changes.
-pub(crate) fn table_load_error(table: &str, error: &iceberg::Error) -> Error {
+pub fn table_load_error(table: &str, error: &iceberg::Error) -> Error {
     let reason = format!(
         "Failed to load Iceberg table {table} from the catalog: {}",
         format_error_chain(error)
@@ -121,7 +121,7 @@ pub(crate) fn table_load_error(table: &str, error: &iceberg::Error) -> Error {
 }
 
 /// Whether a table load failed because the table or its namespace does not exist.
-pub(crate) fn is_missing(error: &iceberg::Error) -> bool {
+pub fn is_missing(error: &iceberg::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::TableNotFound | ErrorKind::NamespaceNotFound
@@ -156,7 +156,7 @@ async fn commit_once(
             return Ok(());
         }
     }
-    transaction.clone().commit(catalog).await?;
+    let _: Table = transaction.clone().commit(catalog).await?;
     Ok(())
 }
 
@@ -171,7 +171,13 @@ fn holds_commit(table: &Table, commit_id: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "Tests inspect catalog state and tolerate disconnects from the mock commit server"
+)]
+pub mod tests {
     use super::*;
     use crate::InvalidRows;
     use crate::router::redelivery::{Append, HeldMessages, snapshot_properties};
@@ -202,16 +208,14 @@ pub(crate) mod tests {
         max_delay: Duration::from_millis(1),
     };
 
-    pub(crate) const SINGLE_ATTEMPT: RetryPolicy = RetryPolicy {
+    pub const SINGLE_ATTEMPT: RetryPolicy = RetryPolicy {
         max_attempts: 1,
         ..FAST_RETRY
     };
 
     /// A memory catalog holding the table `test.events`, created with `properties`, whose rows
     /// hold one required `id` column.
-    pub(crate) async fn catalog_with_table(
-        properties: HashMap<String, String>,
-    ) -> (MemoryCatalog, Table) {
+    pub async fn catalog_with_table(properties: HashMap<String, String>) -> (MemoryCatalog, Table) {
         let catalog = MemoryCatalogBuilder::default()
             .load(
                 "memory",
@@ -248,7 +252,7 @@ pub(crate) mod tests {
     }
 
     /// A message at `offset`, with an ID and a timestamp that tell it apart.
-    pub(crate) fn message(offset: u64) -> ConsumedMessage {
+    pub fn message(offset: u64) -> ConsumedMessage {
         ConsumedMessage {
             id: u128::from(offset) + 100,
             offset,
@@ -260,7 +264,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn messages(offsets: RangeInclusive<u64>) -> Vec<ConsumedMessage> {
+    pub fn messages(offsets: RangeInclusive<u64>) -> Vec<ConsumedMessage> {
         offsets.map(message).collect()
     }
 
@@ -621,7 +625,7 @@ pub(crate) mod tests {
     }
 
     /// A REST catalog whose server answers every request with `status` and no body.
-    pub(crate) async fn rest_catalog_answering(status: StatusCode) -> RestCatalog {
+    pub async fn rest_catalog_answering(status: StatusCode) -> RestCatalog {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("Failed to bind the catalog server");

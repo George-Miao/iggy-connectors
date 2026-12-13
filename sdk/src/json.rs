@@ -19,7 +19,7 @@
 //!
 //! `simd_json::to_owned_value` and `simd_json::to_borrowed_value` keep every copy of a key that
 //! repeats in an object of up to 32 keys, and only the last value in a larger object. Readers
-//! then disagree: `get` returns the first copy, serde_json and most backends take the last, and
+//! then disagree: `get` returns the first copy, `serde_json` and most backends take the last, and
 //! Elasticsearch rejects the document. `to_owned_value` parses with simd-json and then keeps the
 //! last value of each repeated key.
 
@@ -27,8 +27,11 @@ use simd_json::{OwnedValue, owned};
 
 /// Parse `json` in place. A key that repeats in an object keeps its last value, at the position
 /// of that value.
+///
+/// # Errors
+/// Returns a parse error if the input is not valid JSON.
 pub fn to_owned_value(json: &mut [u8]) -> simd_json::Result<OwnedValue> {
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "the pass below removes repeated keys"
     )]
@@ -71,7 +74,7 @@ fn keep_last_owned(root: &mut OwnedValue) {
                 if let Some(child) = parent.next_container() {
                     break child;
                 }
-                open.pop();
+                let _: Option<_> = open.pop();
             },
         };
     }
@@ -93,7 +96,7 @@ impl<'v, F: Iterator<Item = &'v mut OwnedValue>> Children<'v, F> {
     }
 }
 
-fn is_container(value: &OwnedValue) -> bool {
+const fn is_container(value: &OwnedValue) -> bool {
     matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
 }
 
@@ -145,10 +148,14 @@ fn repeats_a_key<'k>(keys: impl Iterator<Item = &'k str>) -> bool {
 mod tests {
     use super::*;
     use simd_json::prelude::*;
+    use std::fmt::Write as _;
 
     /// `env` twice, with `others` distinct keys between the two copies.
     fn repeated_env(others: usize) -> Vec<u8> {
-        let fields: String = (0..others).map(|i| format!(r#""k{i}":{i},"#)).collect();
+        let mut fields = String::new();
+        for i in 0..others {
+            write!(fields, r#""k{i}":{i},"#).unwrap();
+        }
         format!(r#"{{"env":"staging",{fields}"env":"prod"}}"#).into_bytes()
     }
 
@@ -160,7 +167,7 @@ mod tests {
             let owned = to_owned_value(&mut repeated_env(others)).expect("valid JSON");
 
             assert_eq!(
-                owned.as_object().map(|o| o.len()),
+                owned.as_object().map(simd_json::owned::Object::len),
                 Some(others + 1),
                 "{others}"
             );
@@ -234,7 +241,7 @@ mod tests {
     // Debug output names the variant, so `I64(1)` and `U64(1)` do not compare equal, and an
     // object of up to 32 keys prints in insertion order.
     #[test]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "compares the result with the parse that this module replaces"
     )]
@@ -270,7 +277,8 @@ mod tests {
                 let arrays = format!("{}{}", "[".repeat(1024), "]".repeat(1024));
                 let objects = format!("{}null{}", r#"{"a":"#.repeat(1024), "}".repeat(1024));
                 for document in [arrays, objects] {
-                    to_owned_value(&mut document.into_bytes()).expect("valid JSON");
+                    let _: simd_json::OwnedValue =
+                        to_owned_value(&mut document.into_bytes()).expect("valid JSON");
                 }
             })
             .expect("spawn a thread with a worker stack")

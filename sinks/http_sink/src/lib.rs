@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Delivers message batches to HTTP endpoints with configurable payload encoding.
+
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -63,7 +65,7 @@ const ENCODING_BASE64: &str = "base64";
 /// HTTP method enum — validated at deserialization, prevents invalid values like "DELEET" or "GETX".
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub enum HttpMethod {
+enum HttpMethod {
     Get,
     Head,
     #[default]
@@ -78,15 +80,15 @@ pub enum HttpMethod {
     Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum_macros::Display,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum BatchMode {
-    /// One HTTP request per message (default). Note: with batch_length=50, this produces 50
-    /// sequential HTTP round trips per poll cycle. Use ndjson or json_array for higher throughput.
+enum BatchMode {
+    /// One HTTP request per message (default). Note: with `batch_length=50`, this produces 50
+    /// sequential HTTP round trips per poll cycle. Use ndjson or `json_array` for higher throughput.
     #[default]
     #[strum(to_string = "individual")]
     Individual,
     /// All messages in one request, newline-delimited JSON.
     /// Note: `rename = "ndjson"` overrides the enum-level `rename_all = "snake_case"` which
-    /// would produce "and_json". Industry standard is "ndjson" (one word, per ndjson.org).
+    /// would produce "`and_json`". Industry standard is "ndjson" (one word, per ndjson.org).
     #[serde(rename = "ndjson")]
     #[strum(to_string = "NDJSON")]
     NdJson,
@@ -100,11 +102,11 @@ pub enum BatchMode {
 
 impl BatchMode {
     /// Determine the Content-Type header based on batch mode.
-    fn content_type(&self) -> &'static str {
+    const fn content_type(self) -> &'static str {
         match self {
-            BatchMode::Individual | BatchMode::JsonArray => "application/json",
-            BatchMode::NdJson => "application/x-ndjson",
-            BatchMode::Raw => "application/octet-stream",
+            Self::Individual | Self::JsonArray => "application/json",
+            Self::NdJson => "application/x-ndjson",
+            Self::Raw => "application/octet-stream",
         }
     }
 }
@@ -123,6 +125,10 @@ struct MetadataEnvelope {
 /// is intentional — HTTP endpoints follow standard JSON conventions, not ES-specific ones.
 /// A follow-up to unify the convention across sinks may be worthwhile.
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "The iggy_ prefix is part of the serialized metadata contract"
+)]
 struct IggyMetadata {
     iggy_id: String,
     iggy_offset: u64,
@@ -154,45 +160,45 @@ struct EncodedHeader {
 
 /// Configuration for the HTTP sink connector, deserialized from `[plugin_config]` in config.toml.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct HttpSinkConfig {
+struct HttpSinkConfig {
     /// Target URL for HTTP requests (required).
-    pub url: String,
+    url: String,
     /// HTTP method (default: POST).
-    pub method: Option<HttpMethod>,
+    method: Option<HttpMethod>,
     /// Request timeout as a human-readable duration string, e.g. "30s" (default: 30s).
-    pub timeout: Option<String>,
+    timeout: Option<String>,
     /// Maximum HTTP body size in bytes (default: 10MB). Set to 0 to disable.
-    pub max_payload_size_bytes: Option<u64>,
+    max_payload_size_bytes: Option<u64>,
     /// Custom HTTP headers.
-    pub headers: Option<HashMap<String, String>>,
+    headers: Option<HashMap<String, String>>,
     /// Payload formatting mode (default: individual).
-    pub batch_mode: Option<BatchMode>,
+    batch_mode: Option<BatchMode>,
     /// Include Iggy metadata envelope in payload (default: true).
-    pub include_metadata: Option<bool>,
+    include_metadata: Option<bool>,
     /// Include message checksum in metadata (default: false).
-    pub include_checksum: Option<bool>,
+    include_checksum: Option<bool>,
     /// Include origin timestamp in metadata (default: false).
-    pub include_origin_timestamp: Option<bool>,
-    /// Enable health check request in open() (default: false).
-    pub health_check_enabled: Option<bool>,
+    include_origin_timestamp: Option<bool>,
+    /// Enable health check request in `open()` (default: false).
+    health_check_enabled: Option<bool>,
     /// HTTP method for health check (default: HEAD).
-    pub health_check_method: Option<HttpMethod>,
+    health_check_method: Option<HttpMethod>,
     /// Maximum number of retries for transient errors (default: 3).
-    pub max_retries: Option<u32>,
+    max_retries: Option<u32>,
     /// Retry delay as a human-readable duration string, e.g. "1s" (default: 1s).
-    pub retry_delay: Option<String>,
+    retry_delay: Option<String>,
     /// Backoff multiplier for exponential retry delay (default: 2).
-    pub retry_backoff_multiplier: Option<u32>,
+    retry_backoff_multiplier: Option<u32>,
     /// Maximum retry delay cap as a human-readable duration string (default: 30s).
-    pub max_retry_delay: Option<String>,
+    max_retry_delay: Option<String>,
     /// HTTP status codes considered successful (default: [200, 201, 202, 204]).
-    pub success_status_codes: Option<Vec<u16>>,
+    success_status_codes: Option<Vec<u16>>,
     /// Accept invalid TLS certificates (default: false). Named to signal danger.
-    pub tls_danger_accept_invalid_certs: Option<bool>,
+    tls_danger_accept_invalid_certs: Option<bool>,
     /// Maximum idle connections per host (default: 10).
-    pub max_connections: Option<usize>,
+    max_connections: Option<usize>,
     /// Enable verbose request/response logging (default: false).
-    pub verbose_logging: Option<bool>,
+    verbose_logging: Option<bool>,
 }
 
 /// HTTP sink connector that delivers consumed messages to any HTTP endpoint.
@@ -202,7 +208,11 @@ pub struct HttpSinkConfig {
 /// settings (timeout, TLS, connection pool) are applied. This matches the
 /// MongoDB/Elasticsearch/PostgreSQL sink initialization pattern.
 #[derive(Debug)]
-pub struct HttpSink {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Metadata fields and delivery settings are independently configurable"
+)]
+struct HttpSink {
     id: u32,
     url: String,
     /// URL with userinfo (user:password) stripped for safe logging.
@@ -241,7 +251,7 @@ pub struct HttpSink {
 }
 
 impl HttpSink {
-    pub fn new(id: u32, config: HttpSinkConfig) -> Self {
+    fn new(id: u32, config: HttpSinkConfig) -> Self {
         let url = config.url;
         let log_url = sanitize_url_for_log(&url);
         let method = config.method.unwrap_or_default();
@@ -309,7 +319,7 @@ impl HttpSink {
             );
         }
 
-        HttpSink {
+        Self {
             id,
             url,
             log_url,
@@ -341,7 +351,66 @@ impl HttpSink {
         }
     }
 
-    /// Build the `reqwest::Client` wrapped with retry and tracing middleware.
+    fn validate_endpoint(&self) -> Result<(), Error> {
+        const TRANSIENT_CODES: &[u16] = &[429, 500, 502, 503, 504];
+        // Validate success_status_codes — empty would cause every response to be treated as failure
+        if self.success_status_codes.is_empty() {
+            return Err(Error::InitError(
+                "success_status_codes must not be empty — would cause retry storms against healthy endpoints".to_string(),
+            ));
+        }
+        for &code in &self.success_status_codes {
+            if !(200..=599).contains(&code) {
+                return Err(Error::InitError(format!(
+                    "Invalid status code {code} in success_status_codes — must be 200-599",
+                )));
+            }
+        }
+
+        // Warn if success codes overlap with transient retry codes — these will be treated
+        // as success, silently disabling retry for those status codes.
+
+        let overlap: Vec<u16> = self
+            .success_status_codes
+            .iter()
+            .filter(|c| TRANSIENT_CODES.contains(c))
+            .copied()
+            .collect();
+        if !overlap.is_empty() {
+            warn!(
+                "HTTP sink ID: {} — success_status_codes {:?} overlap with transient retry codes. \
+                 These will be treated as success, disabling retry.",
+                self.id, overlap
+            );
+        }
+
+        // Validate URL
+        if self.url.is_empty() {
+            return Err(Error::InitError(
+                "HTTP sink URL is empty — 'url' is required in [plugin_config]".to_string(),
+            ));
+        }
+        match reqwest::Url::parse(&self.url) {
+            Ok(parsed) => {
+                let scheme = parsed.scheme();
+                if scheme != "http" && scheme != "https" {
+                    return Err(Error::InitError(format!(
+                        "HTTP sink URL scheme '{}' is not allowed — only 'http' and 'https' are supported (url: '{}')",
+                        scheme, self.log_url,
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(Error::InitError(format!(
+                    "HTTP sink URL '{}' is not a valid URL: {}",
+                    self.log_url, e,
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     fn build_client(&self) -> Result<ClientWithMiddleware, Error> {
         let raw_client = reqwest::Client::builder()
             .timeout(self.timeout)
@@ -385,7 +454,7 @@ impl HttpSink {
     ///
     /// Note: All current `Payload` variants produce infallible conversions.
     /// The `Result` return type exists as a safety net for future variants.
-    fn payload_to_json(&self, payload: Payload) -> Result<serde_json::Value, Error> {
+    fn payload_to_json(payload: Payload) -> Result<serde_json::Value, Error> {
         let payload = payload.into_json_document();
         match payload {
             Payload::Json(value) => Ok(owned_value_into_serde_json(value)),
@@ -396,7 +465,7 @@ impl HttpSink {
                     iggy_payload_encoding: ENCODING_BASE64,
                 };
                 serde_json::to_value(encoded)
-                    .map_err(|e| Error::Serialization(format!("EncodedPayload: {}", e)))
+                    .map_err(|e| Error::Serialization(format!("EncodedPayload: {e}")))
             }
             Payload::Avro(bytes) => {
                 let encoded = EncodedPayload {
@@ -404,7 +473,7 @@ impl HttpSink {
                     iggy_payload_encoding: ENCODING_BASE64,
                 };
                 serde_json::to_value(encoded)
-                    .map_err(|e| Error::Serialization(format!("EncodedPayload: {}", e)))
+                    .map_err(|e| Error::Serialization(format!("EncodedPayload: {e}")))
             }
         }
     }
@@ -429,7 +498,7 @@ impl HttpSink {
                             iggy_header_encoding: ENCODING_BASE64,
                         };
                         serde_json::to_value(encoded)
-                            .map_err(|e| Error::Serialization(format!("EncodedHeader: {}", e)))?
+                            .map_err(|e| Error::Serialization(format!("EncodedHeader: {e}")))?
                     } else {
                         serde_json::Value::String(v.to_string_value())
                     };
@@ -485,7 +554,7 @@ impl HttpSink {
         };
 
         serde_json::to_value(envelope)
-            .map_err(|e| Error::Serialization(format!("MetadataEnvelope: {}", e)))
+            .map_err(|e| Error::Serialization(format!("MetadataEnvelope: {e}")))
     }
 
     /// Record a successful request timestamp.
@@ -516,7 +585,7 @@ impl HttpSink {
             );
         }
 
-        self.send_attempts.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.send_attempts.fetch_add(1, Ordering::Relaxed);
 
         let response = build_request(self.method, client, &self.url)
             .headers(headers.clone())
@@ -525,7 +594,7 @@ impl HttpSink {
             .send()
             .await
             .map_err(|e| {
-                self.errors_count.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                 error!(
                     "HTTP sink ID: {} — request to {} failed after middleware retries: {:#}",
                     self.id, self.log_url, e
@@ -550,8 +619,8 @@ impl HttpSink {
 
         // Non-success status after middleware exhausted retries — read body for diagnostics
         let response_body = match response.text().await {
-            Ok(body) => body,
-            Err(e) => format!("<body read error: {}>", e),
+            Ok(text) => text,
+            Err(e) => format!("<body read error: {e}>"),
         };
 
         error!(
@@ -560,7 +629,7 @@ impl HttpSink {
             status.as_u16(),
             truncate_response(&response_body, 500),
         );
-        self.errors_count.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
         let failure = format!("HTTP {} — status: {}", self.log_url, status.as_u16());
         if is_retried_status(status.as_u16()) {
             Err(Error::HttpRequestFailed(failure))
@@ -602,7 +671,7 @@ impl HttpSink {
                         "HTTP sink ID: {} — failed to build {} body at offset {}: {}",
                         self.id, self.batch_mode, offset, e
                     );
-                    self.errors_count.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                     serialization_failures += 1;
                     last_error = Some(e);
                     if self.at_least_once {
@@ -621,7 +690,7 @@ impl HttpSink {
                     body.len(),
                     self.max_payload_size_bytes,
                 );
-                self.errors_count.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                 serialization_failures += 1;
                 last_error = Some(Error::InvalidRecordValue(format!(
                     "Payload exceeds max size: {} bytes",
@@ -663,32 +732,26 @@ impl HttpSink {
                              ({} remaining messages skipped)",
                             self.id, self.batch_mode, consecutive_failures, skipped,
                         );
-                        self.errors_count.fetch_add(skipped, Ordering::Relaxed);
+                        let _: u64 = self.errors_count.fetch_add(skipped, Ordering::Relaxed);
                         break;
                     }
                 }
             }
         }
 
-        self.messages_delivered
+        let _: u64 = self
+            .messages_delivered
             .fetch_add(delivered, Ordering::Relaxed);
 
-        match last_error {
-            Some(e) => {
-                error!(
-                    "HTTP sink ID: {} — partial {} delivery: {}/{} delivered, \
+        if let Some(e) = last_error {
+            error!(
+                "HTTP sink ID: {} — partial {} delivery: {}/{} delivered, \
                      {} HTTP failures, {} serialization errors",
-                    self.id,
-                    self.batch_mode,
-                    delivered,
-                    total,
-                    http_failures,
-                    serialization_failures,
-                );
-                Err(e)
-            }
-            None => Ok(()),
+                self.id, self.batch_mode, delivered, total, http_failures, serialization_failures,
+            );
+            return Err(e);
         }
+        Ok(())
     }
 
     /// Send messages in `individual` mode — one HTTP request per message.
@@ -700,11 +763,11 @@ impl HttpSink {
     ) -> Result<(), Error> {
         self.send_per_message(messages, self.batch_mode.content_type(), |mut message| {
             let payload = std::mem::replace(&mut message.payload, Payload::Raw(vec![]));
-            let payload_json = self.payload_to_json(payload)?;
+            let payload_json = Self::payload_to_json(payload)?;
             let envelope =
                 self.build_envelope(&message, topic_metadata, messages_metadata, payload_json)?;
             serde_json::to_vec(&envelope)
-                .map_err(|e| Error::Serialization(format!("Envelope serialize: {}", e)))
+                .map_err(|e| Error::Serialization(format!("Envelope serialize: {e}")))
         })
         .await
     }
@@ -726,7 +789,8 @@ impl HttpSink {
             // returning Err (at line ~568 for middleware errors, or ~603 for non-success status).
             // We add the remaining (count - 1) messages that were serialized but not delivered.
             // If this invariant changes, error accounting will silently miscount.
-            self.errors_count
+            let _: u64 = self
+                .errors_count
                 .fetch_add(count.saturating_sub(1), Ordering::Relaxed);
             if skipped > 0 {
                 error!(
@@ -736,7 +800,7 @@ impl HttpSink {
             }
             return Err(e);
         }
-        self.messages_delivered.fetch_add(count, Ordering::Relaxed);
+        let _: u64 = self.messages_delivered.fetch_add(count, Ordering::Relaxed);
         if skipped > 0 {
             warn!(
                 "HTTP sink ID: {} — {} batch: {} delivered, {} skipped (serialization errors)",
@@ -762,14 +826,14 @@ impl HttpSink {
 
         for mut message in messages {
             let payload = std::mem::replace(&mut message.payload, Payload::Raw(vec![]));
-            let payload_json = match self.payload_to_json(payload) {
+            let payload_json = match Self::payload_to_json(payload) {
                 Ok(json) => json,
                 Err(e) => {
                     error!(
                         "HTTP sink ID: {} — skipping message at offset {} in NDJSON batch: {}",
                         self.id, message.offset, e
                     );
-                    self.errors_count.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                     if self.at_least_once {
                         return Err(e);
                     }
@@ -789,7 +853,7 @@ impl HttpSink {
                         "HTTP sink ID: {} — skipping message at offset {} in NDJSON batch (envelope): {}",
                         self.id, message.offset, e
                     );
-                    self.errors_count.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                     if self.at_least_once {
                         return Err(e);
                     }
@@ -804,7 +868,7 @@ impl HttpSink {
                     "HTTP sink ID: {} — skipping message at offset {} in NDJSON batch (serialize): {}",
                     self.id, message.offset, e
                 );
-                self.errors_count.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                 if self.at_least_once {
                     return Err(Error::Serialization(format!(
                         "Envelope serialize at offset {}: {e}",
@@ -832,7 +896,7 @@ impl HttpSink {
                 self.max_payload_size_bytes,
             );
             // Count all successfully-serialized messages as errors (skipped already counted individually)
-            self.errors_count.fetch_add(count, Ordering::Relaxed);
+            let _: u64 = self.errors_count.fetch_add(count, Ordering::Relaxed);
             return Err(Error::InvalidRecordValue(format!(
                 "NDJSON batch exceeds max size: {} bytes",
                 body.len()
@@ -856,14 +920,14 @@ impl HttpSink {
 
         for mut message in messages {
             let payload = std::mem::replace(&mut message.payload, Payload::Raw(vec![]));
-            let payload_json = match self.payload_to_json(payload) {
+            let payload_json = match Self::payload_to_json(payload) {
                 Ok(json) => json,
                 Err(e) => {
                     error!(
                         "HTTP sink ID: {} — skipping message at offset {} in JSON array batch: {}",
                         self.id, message.offset, e
                     );
-                    self.errors_count.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                     if self.at_least_once {
                         return Err(e);
                     }
@@ -883,7 +947,7 @@ impl HttpSink {
                         "HTTP sink ID: {} — skipping message at offset {} in JSON array batch (envelope): {}",
                         self.id, message.offset, e
                     );
-                    self.errors_count.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.errors_count.fetch_add(1, Ordering::Relaxed);
                     if self.at_least_once {
                         return Err(e);
                     }
@@ -914,7 +978,7 @@ impl HttpSink {
                     e,
                 );
                 // Count all successfully-built envelopes as errors (skipped already counted individually)
-                self.errors_count.fetch_add(count, Ordering::Relaxed);
+                let _: u64 = self.errors_count.fetch_add(count, Ordering::Relaxed);
                 return Err(Error::Serialization(format!(
                     "JSON array serialize ({} envelopes): {}",
                     envelopes.len(),
@@ -931,7 +995,7 @@ impl HttpSink {
                 self.max_payload_size_bytes,
             );
             // Count all successfully-serialized messages as errors (skipped already counted individually)
-            self.errors_count.fetch_add(count, Ordering::Relaxed);
+            let _: u64 = self.errors_count.fetch_add(count, Ordering::Relaxed);
             return Err(Error::InvalidRecordValue(format!(
                 "JSON array batch exceeds max size: {} bytes",
                 body.len()
@@ -948,27 +1012,32 @@ impl HttpSink {
             message
                 .payload
                 .try_into_vec()
-                .map_err(|e| Error::Serialization(format!("Raw payload convert: {}", e)))
+                .map_err(|e| Error::Serialization(format!("Raw payload convert: {e}")))
         })
         .await
     }
 }
 
 /// Parse a human-readable duration string, falling back to a default on failure.
+#[expect(
+    clippy::expect_used,
+    reason = "Fallback durations are fixed, tested configuration literals"
+)]
 fn parse_duration(input: Option<&str>, default: &str) -> Duration {
     let raw = input.unwrap_or(default);
-    HumanDuration::from_str(raw)
-        .map(|d| *d)
-        .unwrap_or_else(|e| {
+    HumanDuration::from_str(raw).map_or_else(
+        |e| {
             warn!(
                 "Invalid duration '{}': {}, using default '{}'",
                 raw, e, default
             );
             *HumanDuration::from_str(default).expect("default duration must be valid")
-        })
+        },
+        |d| *d,
+    )
 }
 
-/// Custom retry strategy that respects user-configured success_status_codes.
+/// Custom retry strategy that respects user-configured `success_status_codes`.
 ///
 /// Codes in the success set are never retried (even if normally transient like 429).
 /// Remaining 429/5xx are classified as transient for retry.
@@ -1005,7 +1074,7 @@ impl RetryableStrategy for HttpSinkRetryStrategy {
 
 /// The statuses that the middleware retries. A request that still ends on one of them fails
 /// transiently, and on any other status permanently, so the runtime and the middleware agree.
-fn is_retried_status(status: u16) -> bool {
+const fn is_retried_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
@@ -1027,7 +1096,7 @@ fn build_request(
 
 /// Format a u128 message ID as a 32-character lowercase hex string (no dashes).
 fn format_u128_as_hex(id: u128) -> String {
-    format!("{:032x}", id)
+    format!("{id:032x}")
 }
 
 /// Truncate a response body string for log output, respecting UTF-8 char boundaries.
@@ -1050,8 +1119,8 @@ fn sanitize_url_for_log(url: &str) -> String {
             url.to_string()
         }
         Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
+            let _: Option<()> = parsed.set_username("").ok();
+            let _: Option<()> = parsed.set_password(None).ok();
             parsed.to_string()
         }
         Err(_) => {
@@ -1093,62 +1162,7 @@ impl fmt::Display for ErrorChain<'_> {
 #[async_trait]
 impl Sink for HttpSink {
     async fn open(&mut self) -> Result<(), Error> {
-        // Validate success_status_codes — empty would cause every response to be treated as failure
-        if self.success_status_codes.is_empty() {
-            return Err(Error::InitError(
-                "success_status_codes must not be empty — would cause retry storms against healthy endpoints".to_string(),
-            ));
-        }
-        for &code in &self.success_status_codes {
-            if !(200..=599).contains(&code) {
-                return Err(Error::InitError(format!(
-                    "Invalid status code {} in success_status_codes — must be 200-599",
-                    code,
-                )));
-            }
-        }
-
-        // Warn if success codes overlap with transient retry codes — these will be treated
-        // as success, silently disabling retry for those status codes.
-        const TRANSIENT_CODES: &[u16] = &[429, 500, 502, 503, 504];
-        let overlap: Vec<u16> = self
-            .success_status_codes
-            .iter()
-            .filter(|c| TRANSIENT_CODES.contains(c))
-            .copied()
-            .collect();
-        if !overlap.is_empty() {
-            warn!(
-                "HTTP sink ID: {} — success_status_codes {:?} overlap with transient retry codes. \
-                 These will be treated as success, disabling retry.",
-                self.id, overlap
-            );
-        }
-
-        // Validate URL
-        if self.url.is_empty() {
-            return Err(Error::InitError(
-                "HTTP sink URL is empty — 'url' is required in [plugin_config]".to_string(),
-            ));
-        }
-        match reqwest::Url::parse(&self.url) {
-            Ok(parsed) => {
-                let scheme = parsed.scheme();
-                if scheme != "http" && scheme != "https" {
-                    return Err(Error::InitError(format!(
-                        "HTTP sink URL scheme '{}' is not allowed — only 'http' and 'https' are supported (url: '{}')",
-                        scheme, self.log_url,
-                    )));
-                }
-            }
-            Err(e) => {
-                return Err(Error::InitError(format!(
-                    "HTTP sink URL '{}' is not a valid URL: {}",
-                    self.log_url, e,
-                )));
-            }
-        }
-
+        self.validate_endpoint()?;
         // Warn if user supplied a Content-Type header — it will be overridden by batch_mode.
         if self
             .headers
@@ -1165,40 +1179,21 @@ impl Sink for HttpSink {
             );
         }
 
-        // Validate custom headers — fail fast rather than per-request errors
-        for (key, value) in &self.headers {
-            reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                .map_err(|e| Error::InitError(format!("Invalid header name '{}': {}", key, e)))?;
-            reqwest::header::HeaderValue::from_str(value).map_err(|e| {
-                Error::InitError(format!("Invalid header value for '{}': {}", key, e))
-            })?;
-        }
-
-        // Pre-build the HeaderMap once — avoids re-parsing on every request.
-        // Header names and values were validated above, so expect() is safe here.
         let mut header_map = reqwest::header::HeaderMap::new();
         for (key, value) in &self.headers {
-            if key.eq_ignore_ascii_case("content-type") {
-                continue;
-            }
             let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                .expect("header name validated above");
+                .map_err(|e| Error::InitError(format!("Invalid header name '{key}': {e}")))?;
             let val = reqwest::header::HeaderValue::from_str(value)
-                .expect("header value validated above");
-            header_map.insert(name, val);
+                .map_err(|e| Error::InitError(format!("Invalid header value for '{key}': {e}")))?;
+            if name != reqwest::header::CONTENT_TYPE {
+                let _: Option<_> = header_map.insert(name, val);
+            }
         }
         self.request_headers = Some(header_map);
-
-        // Build the HTTP client with config-derived settings
-        self.client = Some(self.build_client()?);
-
-        // Optional health check — uses same pre-built headers and success_status_codes as consume()
+        let client = self.build_client()?;
+        let client = self.client.insert(client);
         if self.health_check_enabled {
-            let client = self.client.as_ref().expect("client just built");
-            let headers = self
-                .request_headers
-                .as_ref()
-                .expect("request_headers just built");
+            let headers = self.request_headers.as_ref().ok_or(Error::InvalidState)?;
             let health_request =
                 build_request(self.health_check_method, client, &self.url).headers(headers.clone());
 
@@ -1445,8 +1440,7 @@ mod tests {
             assert_eq!(
                 parse_duration(Some(input), "1s"),
                 expected,
-                "input: {}",
-                input
+                "input: {input}"
             );
         }
     }
@@ -1546,7 +1540,7 @@ mod tests {
 
     #[test]
     fn given_specific_id_should_produce_correct_hex() {
-        let id: u128 = 0x0123456789abcdef0123456789abcdef;
+        let id: u128 = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
         let result = format_u128_as_hex(id);
         assert_eq!(result.len(), 32);
         assert_eq!(result, "0123456789abcdef0123456789abcdef");
@@ -1573,27 +1567,22 @@ mod tests {
 
     #[test]
     fn given_json_payload_should_convert_to_serde_json() {
-        let sink = given_sink_with_defaults();
         let payload = Payload::Json(simd_json_from_str(r#"{"name":"test","count":42}"#));
 
-        let result = sink.payload_to_json(payload).unwrap();
+        let result = HttpSink::payload_to_json(payload).unwrap();
         assert_eq!(result["name"], "test");
         assert_eq!(result["count"], 42);
     }
 
     #[test]
     fn given_text_payload_should_convert_to_string_value() {
-        let sink = given_sink_with_defaults();
-        let result = sink
-            .payload_to_json(Payload::Text("hello".to_string()))
-            .unwrap();
+        let result = HttpSink::payload_to_json(Payload::Text("hello".to_string())).unwrap();
         assert_eq!(result, serde_json::Value::String("hello".to_string()));
     }
 
     #[test]
     fn given_raw_payload_should_base64_encode() {
-        let sink = given_sink_with_defaults();
-        let result = sink.payload_to_json(Payload::Raw(vec![1, 2, 3])).unwrap();
+        let result = HttpSink::payload_to_json(Payload::Raw(vec![1, 2, 3])).unwrap();
         assert_eq!(result[FIELD_PAYLOAD_ENCODING], "base64");
         assert_eq!(
             result[FIELD_DATA],
@@ -1603,10 +1592,7 @@ mod tests {
 
     #[test]
     fn given_flatbuffer_payload_should_base64_encode() {
-        let sink = given_sink_with_defaults();
-        let result = sink
-            .payload_to_json(Payload::FlatBuffer(vec![4, 5, 6]))
-            .unwrap();
+        let result = HttpSink::payload_to_json(Payload::FlatBuffer(vec![4, 5, 6])).unwrap();
         assert_eq!(result[FIELD_PAYLOAD_ENCODING], "base64");
         assert_eq!(
             result[FIELD_DATA],
@@ -1616,19 +1602,15 @@ mod tests {
 
     #[test]
     fn given_proto_payload_holding_json_should_send_the_document() {
-        let sink = given_sink_with_defaults();
-        let result = sink
-            .payload_to_json(Payload::Proto(r#"{"id":1,"name":"row-1"}"#.to_string()))
-            .unwrap();
+        let result =
+            HttpSink::payload_to_json(Payload::Proto(r#"{"id":1,"name":"row-1"}"#.to_string()))
+                .unwrap();
         assert_eq!(result, serde_json::json!({"id": 1, "name": "row-1"}));
     }
 
     #[test]
     fn given_proto_text_that_is_not_json_should_send_it_as_a_string() {
-        let sink = given_sink_with_defaults();
-        let result = sink
-            .payload_to_json(Payload::Proto("proto_data".to_string()))
-            .unwrap();
+        let result = HttpSink::payload_to_json(Payload::Proto("proto_data".to_string())).unwrap();
         assert_eq!(result, serde_json::Value::String("proto_data".to_string()));
     }
 
@@ -1638,7 +1620,7 @@ mod tests {
         let message = given_json_message(42, 10);
         let topic_meta = given_topic_metadata();
         let msg_meta = given_messages_metadata();
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json)
@@ -1649,7 +1631,7 @@ mod tests {
 
         let metadata = &envelope[FIELD_METADATA];
         assert_eq!(metadata[FIELD_OFFSET], 10);
-        assert_eq!(metadata[FIELD_TIMESTAMP], 1710064800000000u64);
+        assert_eq!(metadata[FIELD_TIMESTAMP], 1_710_064_800_000_000u64);
         assert_eq!(metadata[FIELD_STREAM], "test_stream");
         assert_eq!(metadata[FIELD_TOPIC], "test_topic");
         assert_eq!(metadata[FIELD_PARTITION_ID], 0);
@@ -1668,7 +1650,7 @@ mod tests {
         let message = given_json_message(1, 0);
         let topic_meta = given_topic_metadata();
         let msg_meta = given_messages_metadata();
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json.clone())
@@ -1688,7 +1670,7 @@ mod tests {
         let message = given_json_message(1, 0);
         let topic_meta = given_topic_metadata();
         let msg_meta = given_messages_metadata();
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json)
@@ -1705,14 +1687,14 @@ mod tests {
         let message = given_json_message(1, 0);
         let topic_meta = given_topic_metadata();
         let msg_meta = given_messages_metadata();
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json)
             .unwrap();
         assert_eq!(
             envelope[FIELD_METADATA][FIELD_ORIGIN_TIMESTAMP],
-            1710064799000000u64
+            1_710_064_799_000_000u64
         );
     }
 
@@ -1725,7 +1707,7 @@ mod tests {
         let msg_meta = given_messages_metadata();
 
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             "x-correlation-id".parse().unwrap(),
             "abc-123".parse().unwrap(),
         );
@@ -1734,13 +1716,13 @@ mod tests {
             id: 1,
             offset: 0,
             checksum: 0,
-            timestamp: 1710064800000000,
+            timestamp: 1_710_064_800_000_000,
             origin_timestamp: 0,
             headers: Some(headers),
             payload: Payload::Json(simd_json_from_str(r#"{"key":"value"}"#)),
         };
 
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json)
             .unwrap();
@@ -1763,7 +1745,7 @@ mod tests {
         let cases = header_cases();
         let mut message = given_json_message(1, 0);
         message.headers = Some(header_case_map());
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(
@@ -1794,7 +1776,7 @@ mod tests {
         let message = given_json_message(1, 0);
         let topic_meta = given_topic_metadata();
         let msg_meta = given_messages_metadata();
-        let payload_json = sink.payload_to_json(message.payload.clone()).unwrap();
+        let payload_json = HttpSink::payload_to_json(message.payload.clone()).unwrap();
 
         let envelope = sink
             .build_envelope(&message, &topic_meta, &msg_meta, payload_json)
@@ -1883,8 +1865,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("empty"),
-            "Error should mention empty URL: {}",
-            err
+            "Error should mention empty URL: {err}"
         );
     }
 
@@ -1898,8 +1879,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("not a valid URL"),
-            "Error should mention invalid URL: {}",
-            err
+            "Error should mention invalid URL: {err}"
         );
     }
 
@@ -1913,8 +1893,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("success_status_codes"),
-            "Error should mention success_status_codes: {}",
-            err
+            "Error should mention success_status_codes: {err}"
         );
     }
 
@@ -1951,8 +1930,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("not allowed"),
-            "Expected scheme rejection: {}",
-            err
+            "Expected scheme rejection: {err}"
         );
     }
 
@@ -1966,8 +1944,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("not allowed"),
-            "Expected scheme rejection: {}",
-            err
+            "Expected scheme rejection: {err}"
         );
     }
 
@@ -2002,8 +1979,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("Invalid header name"),
-            "Expected header name error: {}",
-            err
+            "Expected header name error: {err}"
         );
     }
 
@@ -2020,8 +1996,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("Invalid header value"),
-            "Expected header value error: {}",
-            err
+            "Expected header value error: {err}"
         );
     }
 
@@ -2058,13 +2033,11 @@ mod tests {
         assert_eq!(
             surviving.len(),
             1,
-            "Only non-Content-Type headers should survive, got: {:?}",
-            surviving
+            "Only non-Content-Type headers should survive, got: {surviving:?}"
         );
         assert!(
             surviving.iter().any(|k| *k == "X-Custom"),
-            "X-Custom should survive the filter, got: {:?}",
-            surviving
+            "X-Custom should survive the filter, got: {surviving:?}"
         );
     }
 
@@ -2077,11 +2050,7 @@ mod tests {
         let result = sink.open().await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("999"),
-            "Expected invalid code in error: {}",
-            err
-        );
+        assert!(err.contains("999"), "Expected invalid code in error: {err}");
     }
 
     #[tokio::test]
@@ -2117,8 +2086,7 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("not initialized") || err.contains("open()"),
-            "Expected init error: {}",
-            err
+            "Expected init error: {err}"
         );
     }
 
@@ -2281,8 +2249,8 @@ mod tests {
             id,
             offset,
             checksum: 12345,
-            timestamp: 1710064800000000,
-            origin_timestamp: 1710064799000000,
+            timestamp: 1_710_064_800_000_000,
+            origin_timestamp: 1_710_064_799_000_000,
             headers: None,
             payload: Payload::Json(simd_json_from_str(r#"{"key":"value"}"#)),
         }
@@ -2291,7 +2259,7 @@ mod tests {
     #[derive(Debug)]
     struct ChainedError {
         message: &'static str,
-        source: Option<Box<ChainedError>>,
+        source: Option<Box<Self>>,
     }
 
     impl fmt::Display for ChainedError {

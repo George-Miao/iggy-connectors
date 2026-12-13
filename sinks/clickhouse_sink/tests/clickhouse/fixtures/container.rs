@@ -76,13 +76,12 @@ pub const CREATE_TABLE_SQL: &str = "
 #[derive(Debug, Deserialize)]
 pub struct ClickHouseJsonResponse {
     pub data: Vec<serde_json::Value>,
-    #[allow(dead_code)]
-    pub rows: usize,
+    #[serde(rename = "rows")]
+    _rows: usize,
 }
 
 pub struct ClickHouseContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub base_url: String,
 }
 
@@ -121,7 +120,7 @@ impl ClickHouseContainer {
         info!("ClickHouse container available at {base_url}");
 
         Ok(Self {
-            container,
+            _container: container,
             base_url,
         })
     }
@@ -144,42 +143,10 @@ pub fn create_http_client() -> HttpClient {
         .expect("Failed to build HTTP client")
 }
 
-/// Common operations against ClickHouse via its HTTP API.
+/// Common operations against `ClickHouse` via its HTTP API.
 pub trait ClickHouseOps: Sync {
     fn container(&self) -> &ClickHouseContainer;
     fn http_client(&self) -> &HttpClient;
-
-    /// Execute a DDL or DML statement (no result expected).
-    #[allow(dead_code)]
-    fn execute_query(
-        &self,
-        sql: &str,
-    ) -> impl std::future::Future<Output = Result<(), TestBinaryError>> + Send {
-        async move {
-            let url = &self.container().base_url;
-            let response = self
-                .http_client()
-                .post(url)
-                .body(sql.to_string())
-                .send()
-                .await
-                .map_err(|e| TestBinaryError::FixtureSetup {
-                    fixture_type: "ClickHouseOps".to_string(),
-                    message: format!("Failed to execute query: {e}"),
-                })?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(TestBinaryError::FixtureSetup {
-                    fixture_type: "ClickHouseOps".to_string(),
-                    message: format!("Query failed: status={status}, body={body}"),
-                });
-            }
-
-            Ok(())
-        }
-    }
 
     /// Count the rows in a table.
     fn count_rows(
@@ -240,8 +207,7 @@ pub trait ClickHouseOps: Sync {
                         info!("Found {count} rows in {table} (expected {expected})");
                         return Ok(count);
                     }
-                    Ok(_) => {}
-                    Err(_) => {}
+                    Ok(_) | Err(_) => {}
                 }
                 sleep(Duration::from_millis(DEFAULT_POLL_INTERVAL_MS)).await;
             }
@@ -249,8 +215,7 @@ pub trait ClickHouseOps: Sync {
             let final_count = self.count_rows(table).await.unwrap_or(0);
             Err(TestBinaryError::InvalidState {
                 message: format!(
-                    "Expected at least {expected} rows in {table}, found {final_count} after {} attempts",
-                    DEFAULT_POLL_ATTEMPTS
+                    "Expected at least {expected} rows in {table}, found {final_count} after {DEFAULT_POLL_ATTEMPTS} attempts"
                 ),
             })
         }

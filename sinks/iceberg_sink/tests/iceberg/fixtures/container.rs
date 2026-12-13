@@ -159,8 +159,7 @@ impl IcebergRestContainer {
 }
 
 pub struct IcebergFixture {
-    #[allow(dead_code)]
-    floci: FlociContainer,
+    _floci: FlociContainer,
     iceberg_rest: IcebergRestContainer,
     http_client: HttpClient,
     pub catalog_url: String,
@@ -300,7 +299,7 @@ pub trait IcebergOps: Sync {
     ) -> impl std::future::Future<Output = Result<usize, TestBinaryError>> + Send {
         async move {
             let metadata = self.get_table_metadata(namespace, table).await?;
-            Ok(metadata.metadata.snapshots.map(|s| s.len()).unwrap_or(0))
+            Ok(metadata.metadata.snapshots.map_or(0, |s| s.len()))
         }
     }
 
@@ -335,38 +334,36 @@ pub trait IcebergOps: Sync {
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
 pub struct TableMetadata {
     pub metadata: IcebergMetadata,
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
 pub struct IcebergMetadata {
     #[serde(rename = "format-version")]
-    pub format_version: i32,
+    _format_version: i32,
     #[serde(rename = "table-uuid")]
-    pub table_uuid: String,
-    pub location: String,
+    _table_uuid: String,
+    #[serde(rename = "location")]
+    _location: String,
     #[serde(rename = "current-snapshot-id")]
-    pub current_snapshot_id: Option<i64>,
+    _current_snapshot_id: Option<i64>,
     pub snapshots: Option<Vec<IcebergSnapshot>>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
 pub struct IcebergSnapshot {
     #[serde(rename = "snapshot-id")]
-    pub snapshot_id: i64,
+    _snapshot_id: i64,
     #[serde(rename = "timestamp-ms")]
-    pub timestamp_ms: i64,
+    _timestamp_ms: i64,
     pub summary: Option<SnapshotSummary>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
 pub struct SnapshotSummary {
-    pub operation: String,
+    #[serde(rename = "operation")]
+    _operation: String,
     #[serde(rename = "added-data-files")]
     pub added_data_files: Option<String>,
     #[serde(rename = "added-records")]
@@ -416,7 +413,7 @@ impl TestFixture for IcebergFixture {
         Ok(Self {
             catalog_url: iceberg_rest.catalog_url.clone(),
             floci_endpoint: floci.endpoint.clone(),
-            floci,
+            _floci: floci,
             iceberg_rest,
             http_client,
         })

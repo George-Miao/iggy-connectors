@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! PostgreSQL delivery, recovery and replay tests.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod identity_json;
 mod postgres_sink;

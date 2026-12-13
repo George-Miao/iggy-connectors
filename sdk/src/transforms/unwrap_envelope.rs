@@ -19,7 +19,7 @@ use super::{Transform, TransformType};
 use crate::{DecodedMessage, Error, Payload, TopicMetadata};
 use serde::{Deserialize, Serialize};
 
-/// Configuration for the UnwrapEnvelope transform.
+/// Configuration for the `UnwrapEnvelope` transform.
 ///
 /// Extracts a nested JSON field from an envelope object and promotes it
 /// to the top-level payload. For example, given an envelope with shape
@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 /// replaces the entire payload with the contents of `data`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UnwrapEnvelopeConfig {
+    /// Name of the field containing the inner document.
     pub field: String,
 }
 
@@ -34,10 +35,15 @@ pub struct UnwrapEnvelopeConfig {
 /// promotes it as the top-level payload.
 #[derive(Debug)]
 pub struct UnwrapEnvelope {
+    /// Name of the field containing the inner document.
     pub field: String,
 }
 
 impl UnwrapEnvelope {
+    /// Select the field that holds the inner document.
+    ///
+    /// # Errors
+    /// Returns an error if the field name is empty.
     pub fn new(cfg: UnwrapEnvelopeConfig) -> Result<Self, Error> {
         if cfg.field.is_empty() {
             return Err(Error::InvalidConfigValue(
@@ -55,12 +61,16 @@ impl Transform for UnwrapEnvelope {
 
     fn transform(
         &self,
-        metadata: &TopicMetadata,
+        _metadata: &TopicMetadata,
         message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
         match &message.payload {
-            Payload::Json(_) => self.transform_json(metadata, message),
-            _ => Ok(Some(message)),
+            Payload::Json(_) => Ok(Some(self.transform_json(message))),
+            Payload::Raw(_)
+            | Payload::Text(_)
+            | Payload::Proto(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Avro(_) => Ok(Some(message)),
         }
     }
 }

@@ -66,7 +66,7 @@ impl HttpConnectorsConfigProvider {
                     "Invalid header value for '{key}': {err}"
                 ))
             })?;
-            headers.insert(header_name, header_value);
+            let _: Option<_> = headers.insert(header_name, header_value);
         }
 
         let client = reqwest::Client::builder()
@@ -135,7 +135,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         config: CreateSinkConfig,
     ) -> Result<SinkConfig, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key.as_str());
+        let _: Option<_> = vars.insert("key", key.as_str());
         let url = self.url_builder.build(TemplateKeys::CREATE_SINK, &vars);
 
         let response = self
@@ -161,7 +161,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         config: CreateSourceConfig,
     ) -> Result<SourceConfig, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key.as_str());
+        let _: Option<_> = vars.insert("key", key.as_str());
         let url = self.url_builder.build(TemplateKeys::CREATE_SOURCE, &vars);
 
         let response = self
@@ -227,7 +227,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
 
     async fn set_active_sink_version(&self, key: &str, version: u64) -> Result<(), RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
         let url = self.url_builder.build(TemplateKeys::SET_ACTIVE_SINK, &vars);
 
         let request_body = SetActiveVersionRequest { version };
@@ -239,14 +239,14 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
             .await
             .map_err(|err| RuntimeError::HttpRequestFailed(err.to_string()))?;
 
-        Self::check_response_status(response).await?;
+        let _: reqwest::Response = Self::check_response_status(response).await?;
 
         Ok(())
     }
 
     async fn set_active_source_version(&self, key: &str, version: u64) -> Result<(), RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
         let url = self
             .url_builder
             .build(TemplateKeys::SET_ACTIVE_SOURCE, &vars);
@@ -260,14 +260,14 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
             .await
             .map_err(|err| RuntimeError::HttpRequestFailed(err.to_string()))?;
 
-        Self::check_response_status(response).await?;
+        let _: reqwest::Response = Self::check_response_status(response).await?;
 
         Ok(())
     }
 
     async fn get_sink_configs(&self, key: &str) -> Result<Vec<SinkConfig>, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
         let url = self
             .url_builder
             .build(TemplateKeys::GET_SINK_CONFIGS, &vars);
@@ -294,12 +294,12 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         version: Option<u64>,
     ) -> Result<Option<SinkConfig>, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
 
         let url = match version {
             Some(v) => {
                 let version_str = v.to_string();
-                vars.insert("version", &version_str);
+                let _: Option<_> = vars.insert("version", &version_str);
                 self.url_builder.build(TemplateKeys::GET_SINK_CONFIG, &vars)
             }
             None => self
@@ -330,7 +330,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
 
     async fn get_source_configs(&self, key: &str) -> Result<Vec<SourceConfig>, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
         let url = self
             .url_builder
             .build(TemplateKeys::GET_SOURCE_CONFIGS, &vars);
@@ -357,12 +357,12 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         version: Option<u64>,
     ) -> Result<Option<SourceConfig>, RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
 
         let url = match version {
             Some(v) => {
                 let version_str = v.to_string();
-                vars.insert("version", &version_str);
+                let _: Option<_> = vars.insert("version", &version_str);
                 self.url_builder
                     .build(TemplateKeys::GET_SOURCE_CONFIG, &vars)
             }
@@ -398,12 +398,12 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         version: Option<u64>,
     ) -> Result<(), RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
 
         let mut query_params = HashMap::new();
-        let version = version.map(|v| v.to_string()).unwrap_or_default();
+        let version = version.map_or_default(|v| v.to_string());
         if !version.is_empty() {
-            query_params.insert("version", version.as_str());
+            let _: Option<_> = query_params.insert("version", version.as_str());
         }
 
         let url = self.url_builder.build_with_query(
@@ -419,7 +419,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
             .await
             .map_err(|err| RuntimeError::HttpRequestFailed(err.to_string()))?;
 
-        Self::check_response_status(response).await?;
+        let _: reqwest::Response = Self::check_response_status(response).await?;
 
         Ok(())
     }
@@ -430,12 +430,12 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         version: Option<u64>,
     ) -> Result<(), RuntimeError> {
         let mut vars = HashMap::new();
-        vars.insert("key", key);
+        let _: Option<_> = vars.insert("key", key);
 
         let mut query_params = HashMap::new();
-        let version = version.map(|v| v.to_string()).unwrap_or_default();
+        let version = version.map_or_default(|v| v.to_string());
         if !version.is_empty() {
-            query_params.insert("version", version.as_str());
+            let _: Option<_> = query_params.insert("version", version.as_str());
         }
 
         let url = self.url_builder.build_with_query(
@@ -451,7 +451,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
             .await
             .map_err(|err| RuntimeError::HttpRequestFailed(err.to_string()))?;
 
-        Self::check_response_status(response).await?;
+        let _: reqwest::Response = Self::check_response_status(response).await?;
 
         Ok(())
     }

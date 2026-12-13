@@ -18,6 +18,7 @@
 use crate::{Error, Payload, Schema, StreamDecoder};
 use tracing::error;
 
+/// Reads messages encoded as JSON.
 pub struct JsonStreamDecoder;
 
 impl StreamDecoder for JsonStreamDecoder {

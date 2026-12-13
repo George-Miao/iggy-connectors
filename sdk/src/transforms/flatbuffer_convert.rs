@@ -25,24 +25,43 @@ use crate::encoders::flatbuffer::{FlatBufferEncoderConfig, FlatBufferStreamEncod
 use crate::{DecodedMessage, Error, Payload, Schema, TopicMetadata};
 use crate::{StreamDecoder, StreamEncoder};
 
+/// Format conversion settings for `FlatBuffers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlatBufferConvertConfig {
+    /// Expected input schema.
     pub source_format: Schema,
+    /// Requested output schema.
     pub target_format: Schema,
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Name of the root table in the schema.
     pub root_table_name: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
+    /// Directories to search for schema imports.
     pub include_paths: Vec<PathBuf>,
+    /// Requested policy for fields absent from the schema.
     pub preserve_unknown_fields: bool,
+    /// Options for the conversion.
     pub conversion_options: FlatBufferConversionOptions,
 }
 
+/// Output preferences for `FlatBuffers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "These independent switches are part of the public serialized configuration"
+)]
 pub struct FlatBufferConversionOptions {
+    /// Check the buffer before decoding.
     pub verify_buffers: bool,
+    /// Preference for indented JSON output.
     pub pretty_json: bool,
+    /// Request schema metadata in the output.
     pub include_metadata: bool,
+    /// Initial builder capacity in bytes.
     pub buffer_size_hint: usize,
+    /// Preference for strict conversion checks.
     pub strict_mode: bool,
 }
 
@@ -73,11 +92,16 @@ impl Default for FlatBufferConversionOptions {
     }
 }
 
+/// Converts messages to or from `FlatBuffers`.
 pub struct FlatBufferConvert {
     config: FlatBufferConvertConfig,
 }
 
 impl FlatBufferConvert {
+    /// Validate the format pair before creating the transform.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported format pair.
     pub fn new(config: FlatBufferConvertConfig) -> Result<Self, Error> {
         Self::validate_conversion(config.source_format, config.target_format)?;
         Ok(Self { config })
@@ -87,9 +111,10 @@ impl FlatBufferConvert {
         if matches!(
             (source, target),
             (Schema::Json, Schema::FlatBuffer)
-                | (Schema::FlatBuffer, Schema::Json)
-                | (Schema::FlatBuffer, Schema::Text)
-                | (Schema::FlatBuffer, Schema::Raw)
+                | (
+                    Schema::FlatBuffer,
+                    Schema::Json | Schema::Text | Schema::Raw
+                )
         ) || source == target
         {
             return Ok(());
@@ -173,6 +198,10 @@ impl Transform for FlatBufferConvert {
 
 impl Default for FlatBufferConvert {
     fn default() -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "The built-in default format pair is a supported conversion"
+        )]
         Self::new(FlatBufferConvertConfig::default())
             .expect("default FlatBuffer conversion configuration must be valid")
     }

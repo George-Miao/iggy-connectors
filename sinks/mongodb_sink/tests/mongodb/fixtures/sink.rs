@@ -80,8 +80,7 @@ impl MongoDbSinkFixture {
 
         Err(TestBinaryError::InvalidState {
             message: format!(
-                "Expected at least {expected} documents in '{collection_name}' after {} attempts",
-                DEFAULT_POLL_ATTEMPTS
+                "Expected at least {expected} documents in '{collection_name}' after {DEFAULT_POLL_ATTEMPTS} attempts"
             ),
         })
     }
@@ -192,7 +191,7 @@ impl TestFixture for MongoDbSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(ENV_SINK_STREAMS_0_SCHEMA.to_string(), "raw".to_string());
         envs.insert(
@@ -245,7 +244,7 @@ impl TestFixture for MongoDbSinkJsonFixture {
     }
 }
 
-/// MongoDB sink fixture with auto_create_collection enabled.
+/// MongoDB sink fixture with `auto_create_collection` enabled.
 pub struct MongoDbSinkAutoCreateFixture {
     inner: MongoDbSinkFixture,
 }
@@ -276,7 +275,7 @@ impl TestFixture for MongoDbSinkAutoCreateFixture {
     }
 }
 
-/// MongoDB sink fixture with batch_size set to 10 for large-batch tests.
+/// MongoDB sink fixture with `batch_size` set to 10 for large-batch tests.
 pub struct MongoDbSinkBatchFixture {
     inner: MongoDbSinkFixture,
 }

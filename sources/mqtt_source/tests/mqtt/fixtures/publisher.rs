@@ -234,7 +234,7 @@ async fn wait_for_mqtt311_publishes(
                 Mqtt311Event::Outgoing(Mqtt311Outgoing::Publish(_)) if qos == 0 => completed += 1,
                 Mqtt311Event::Incoming(Mqtt311Incoming::PubAck(_)) if qos == 1 => completed += 1,
                 Mqtt311Event::Incoming(Mqtt311Incoming::PubComp(_)) if qos == 2 => completed += 1,
-                _ => {}
+                Mqtt311Event::Incoming(_) | Mqtt311Event::Outgoing(_) => {}
             }
         }
         Ok::<(), String>(())
@@ -268,19 +268,19 @@ async fn wait_for_mqtt311_mixed_publishes(
                 Mqtt311Event::Outgoing(Mqtt311Outgoing::Publish(_))
                     if completed_qos0 < expected_qos0 =>
                 {
-                    completed_qos0 += 1
+                    completed_qos0 += 1;
                 }
                 Mqtt311Event::Incoming(Mqtt311Incoming::PubAck(_))
                     if completed_qos1 < expected_qos1 =>
                 {
-                    completed_qos1 += 1
+                    completed_qos1 += 1;
                 }
                 Mqtt311Event::Incoming(Mqtt311Incoming::PubComp(_))
                     if completed_qos2 < expected_qos2 =>
                 {
-                    completed_qos2 += 1
+                    completed_qos2 += 1;
                 }
-                _ => {}
+                Mqtt311Event::Incoming(_) | Mqtt311Event::Outgoing(_) => {}
             }
         }
         Ok::<(), String>(())
@@ -305,7 +305,7 @@ async fn wait_for_mqtt5_publishes(
                 Mqtt5Event::Outgoing(Mqtt5Outgoing::Publish(_)) if qos == 0 => completed += 1,
                 Mqtt5Event::Incoming(Mqtt5Incoming::PubAck(_)) if qos == 1 => completed += 1,
                 Mqtt5Event::Incoming(Mqtt5Incoming::PubComp(_)) if qos == 2 => completed += 1,
-                _ => {}
+                Mqtt5Event::Incoming(_) | Mqtt5Event::Outgoing(_) | Mqtt5Event::Auth(_) => {}
             }
         }
         Ok::<(), String>(())
@@ -339,19 +339,19 @@ async fn wait_for_mqtt5_mixed_publishes(
                 Mqtt5Event::Outgoing(Mqtt5Outgoing::Publish(_))
                     if completed_qos0 < expected_qos0 =>
                 {
-                    completed_qos0 += 1
+                    completed_qos0 += 1;
                 }
                 Mqtt5Event::Incoming(Mqtt5Incoming::PubAck(_))
                     if completed_qos1 < expected_qos1 =>
                 {
-                    completed_qos1 += 1
+                    completed_qos1 += 1;
                 }
                 Mqtt5Event::Incoming(Mqtt5Incoming::PubComp(_))
                     if completed_qos2 < expected_qos2 =>
                 {
-                    completed_qos2 += 1
+                    completed_qos2 += 1;
                 }
-                _ => {}
+                Mqtt5Event::Incoming(_) | Mqtt5Event::Outgoing(_) | Mqtt5Event::Auth(_) => {}
             }
         }
         Ok::<(), String>(())

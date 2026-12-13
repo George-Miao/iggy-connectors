@@ -52,7 +52,7 @@ const RESENDS: usize = 3;
 
 /// Where an exactly-once source writes.
 #[derive(Debug, Clone)]
-pub(crate) struct ExactlyOnceTarget {
+pub struct ExactlyOnceTarget {
     pub stream: Identifier,
     pub topic: Identifier,
     pub partition_id: u32,
@@ -60,7 +60,7 @@ pub(crate) struct ExactlyOnceTarget {
 
 /// The producer of a source, as its state keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProducerRecord {
+pub struct ProducerRecord {
     pub producer_id: u64,
     pub epoch: u16,
     /// The partition that `next_sequence` counts for.
@@ -71,7 +71,7 @@ pub(crate) struct ProducerRecord {
 
 /// A stored state, split into the plugin's bytes and the producer record.
 #[derive(Debug, Default)]
-pub(crate) struct StoredState {
+pub struct StoredState {
     pub plugin: Option<ConnectorState>,
     pub record: Option<ProducerRecord>,
 }
@@ -116,17 +116,10 @@ impl StoredState {
             record: Some(record),
         })
     }
-
-    /// A copy of the plugin's bytes, without the record, for the plugin's init.
-    pub(crate) fn plugin_state(&self) -> Option<ConnectorState> {
-        self.plugin
-            .as_ref()
-            .map(|state| ConnectorState(state.0.clone()))
-    }
 }
 
 /// The state that an exactly-once source saves: the record, then the plugin's bytes.
-pub(crate) fn encode(record: &ProducerRecord, plugin: Option<&[u8]>) -> ConnectorState {
+pub fn encode(record: &ProducerRecord, plugin: Option<&[u8]>) -> ConnectorState {
     let mut bytes = Vec::with_capacity(HEADER_SIZE + plugin.map_or(0, <[u8]>::len));
     bytes.extend_from_slice(&MAGIC);
     bytes.extend_from_slice(&record.producer_id.to_le_bytes());
@@ -161,7 +154,7 @@ impl ProducerRecord {
     }
 
     /// The record after `producer` wrote a batch of `count` messages.
-    fn settled(self, producer: BatchProducer, count: u32) -> Self {
+    const fn settled(self, producer: BatchProducer, count: u32) -> Self {
         Self {
             next_sequence: producer.next(count).base_sequence(),
             ..self
@@ -171,7 +164,7 @@ impl ProducerRecord {
 
 /// The exactly-once state of one running source.
 #[derive(Debug)]
-pub(crate) struct ExactlyOnce {
+pub struct ExactlyOnce {
     key: String,
     target: ExactlyOnceTarget,
     /// The record that the state held at init. The first batch starts from it.
@@ -446,6 +439,10 @@ impl Reader<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::state::FileStateProvider;
@@ -493,7 +490,7 @@ mod tests {
             StoredState::split(Some(short)),
             Err(SdkError::InvalidState)
         ));
-        let mut bad_flag = state.clone();
+        let mut bad_flag = state;
         bad_flag[HEADER_SIZE - 1] = 2;
         assert!(matches!(
             StoredState::split(Some(ConnectorState(bad_flag))),
@@ -508,7 +505,7 @@ mod tests {
             Err(SdkError::InvalidState)
         ));
         let no_plugin = encode(&record(), None).0;
-        let mut trailing = no_plugin.clone();
+        let mut trailing = no_plugin;
         trailing.push(0);
         assert!(matches!(
             StoredState::split(Some(ConnectorState(trailing))),

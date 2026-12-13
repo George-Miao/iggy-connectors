@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub const STATE_VERSION: u16 = 1;
 
 /// Small and constant size: the runtime rewrites it with every batch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub version: u16,
     pub server_name: String,

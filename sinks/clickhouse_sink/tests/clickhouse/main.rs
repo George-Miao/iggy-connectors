@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Delivery through JSON, binary and text inserts.
+
+#![expect(
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod clickhouse_sink;
 mod fixtures;
 mod proto_text;

@@ -63,7 +63,7 @@ async fn get_sinks(
         .get_all()
         .await
         .into_iter()
-        .map(|sink| sink.into())
+        .map(std::convert::Into::into)
         .collect::<Vec<_>>();
     Ok(Json(sinks))
 }
@@ -72,22 +72,26 @@ async fn get_sink(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<Json<SinkDetailsResponse>, ApiError> {
-    let Some(sink) = context.sinks.get(&key).await else {
+    let Some(sink) = context.sinks.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SinkNotFound(key.into())));
     };
     let sink = sink.lock().await;
     Ok(Json(SinkDetailsResponse {
         info: sink.info.clone().into(),
-        streams: sink.config.streams.to_vec(),
+        streams: sink.config.streams.clone(),
     }))
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the guard through the complete state transition and its reporting"
+)]
 async fn get_sink_plugin_config(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
     Query(query): Query<GetSinkConfig>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Some(sink) = context.sinks.get(&key).await else {
+    let Some(sink) = context.sinks.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SinkNotFound(key.into())));
     };
     let sink = sink.lock().await;
@@ -97,10 +101,10 @@ async fn get_sink_plugin_config(
 
     let format = query
         .format
-        .unwrap_or(sink.info.plugin_config_format.unwrap_or_default());
+        .unwrap_or_else(|| sink.info.plugin_config_format.unwrap_or_default());
     let (content_type, config) = map_connector_config(config, format)?;
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, content_type);
+    let _: Option<_> = headers.insert(header::CONTENT_TYPE, content_type);
     Ok((headers, config).into_response())
 }
 
@@ -109,11 +113,15 @@ struct GetSinkConfig {
     format: Option<ConfigFormat>,
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the guard through the complete state transition and its reporting"
+)]
 async fn get_sink_transforms(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<Json<Vec<TransformResponse>>, ApiError> {
-    let Some(sink) = context.sinks.get(&key).await else {
+    let Some(sink) = context.sinks.get(&key) else {
         return Err(ApiError::Error(RuntimeError::SinkNotFound(key.into())));
     };
     let sink = sink.lock().await;

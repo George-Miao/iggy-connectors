@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! InfluxDB line-protocol escaping helpers.
+//! `InfluxDB` line-protocol escaping helpers.
 //!
-//! Both InfluxDB V2 and V3 use the same line-protocol format for writes, so
+//! Both `InfluxDB` V2 and V3 use the same line-protocol format for writes, so
 //! these functions are shared by both connector versions.
 
 use iggy_connector_sdk::Error;
@@ -26,12 +26,12 @@ use iggy_connector_sdk::Error;
 ///
 /// Escapes: `\` → `\\`, `,` → `\,`, ` ` → `\ `, `\n` → `\\n`, `\r` → `\\r`
 ///
-/// Newline and carriage-return are the InfluxDB line-protocol record
+/// Newline and carriage-return are the `InfluxDB` line-protocol record
 /// delimiters that can corrupt parsing; a literal newline inside
 /// a measurement name would split the line and corrupt the batch.
 /// This connector rejects tab characters in unquoted names.
 #[inline]
-pub(crate) fn write_measurement(buf: &mut String, value: &str) -> Result<(), Error> {
+pub fn write_measurement(buf: &mut String, value: &str) -> Result<(), Error> {
     // Span-copy: all escape targets are ASCII (single byte), so byte positions
     // are always valid UTF-8 char boundaries. Copy each unescaped span in one
     // push_str instead of one push per char.
@@ -63,11 +63,11 @@ pub(crate) fn write_measurement(buf: &mut String, value: &str) -> Result<(), Err
 ///
 /// Escapes: `\` → `\\`, `,` → `\,`, `=` → `\=`, ` ` → `\ `, `\n` → `\\n`, `\r` → `\\r`
 ///
-/// Newline and carriage-return are InfluxDB line-protocol record delimiters that
+/// Newline and carriage-return are `InfluxDB` line-protocol record delimiters that
 /// can corrupt tag-set parsing.
 /// This connector rejects tab characters in unquoted names.
 #[inline]
-pub(crate) fn write_tag_value(buf: &mut String, value: &str) -> Result<(), Error> {
+pub fn write_tag_value(buf: &mut String, value: &str) -> Result<(), Error> {
     // Span-copy: all escape targets are ASCII (single byte), so byte positions
     // are always valid UTF-8 char boundaries. Copy each unescaped span in one
     // push_str instead of one push per char.
@@ -105,7 +105,7 @@ pub(crate) fn write_tag_value(buf: &mut String, value: &str) -> Result<(), Error
 /// those original bytes. Use the base64 payload format when they must round-trip.
 /// Literal tabs are allowed in quoted string fields.
 #[inline]
-pub(crate) fn write_field_string(buf: &mut String, value: &str) {
+pub fn write_field_string(buf: &mut String, value: &str) {
     // Span-copy: all escape targets are ASCII (single byte), so byte positions
     // are always valid UTF-8 char boundaries. Copy each unescaped span in one
     // push_str instead of one push per char.
@@ -197,21 +197,21 @@ mod tests {
     fn measurement_empty_string_produces_empty_output() {
         let mut buf = String::new();
         write_measurement(&mut buf, "").unwrap();
-        assert!(buf.is_empty());
+        assert_eq!(buf, "");
     }
 
     #[test]
     fn tag_value_empty_string_produces_empty_output() {
         let mut buf = String::new();
         write_tag_value(&mut buf, "").unwrap();
-        assert!(buf.is_empty());
+        assert_eq!(buf, "");
     }
 
     #[test]
     fn field_string_empty_string_produces_empty_output() {
         let mut buf = String::new();
         write_field_string(&mut buf, "");
-        assert!(buf.is_empty());
+        assert_eq!(buf, "");
     }
 
     #[test]

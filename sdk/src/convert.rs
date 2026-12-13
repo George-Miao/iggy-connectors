@@ -29,14 +29,14 @@ use crate::Payload;
 pub fn owned_value_to_serde_json(value: &simd_json::OwnedValue) -> serde_json::Value {
     match value {
         simd_json::OwnedValue::Static(s) => static_node_to_serde_json(*s),
-        simd_json::OwnedValue::String(s) => serde_json::Value::String(s.to_string()),
+        simd_json::OwnedValue::String(s) => serde_json::Value::String(s.clone()),
         simd_json::OwnedValue::Array(arr) => {
             serde_json::Value::Array(arr.iter().map(owned_value_to_serde_json).collect())
         }
         simd_json::OwnedValue::Object(obj) => {
             let map: serde_json::Map<String, serde_json::Value> = obj
                 .iter()
-                .map(|(k, v)| (k.to_string(), owned_value_to_serde_json(v)))
+                .map(|(k, v)| (k.clone(), owned_value_to_serde_json(v)))
                 .collect();
             serde_json::Value::Object(map)
         }
@@ -72,8 +72,7 @@ fn static_node_to_serde_json(node: simd_json::StaticNode) -> serde_json::Value {
         simd_json::StaticNode::I64(n) => serde_json::Value::Number(n.into()),
         simd_json::StaticNode::U64(n) => serde_json::Value::Number(n.into()),
         simd_json::StaticNode::F64(n) => serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
     }
 }
 
@@ -90,20 +89,25 @@ pub(crate) fn apply_field_mappings(
                     .map(|(key, value)| (rename(key), value))
                     .collect();
                 for (key, value) in renamed {
-                    map.insert(key, value);
+                    let _: Option<_> = map.insert(key, value);
                 }
                 Payload::Json(simd_json::OwnedValue::Object(map))
             } else {
                 Payload::Json(json_value)
             }
         }
-        other => other,
+        other @ (Payload::Raw(_)
+        | Payload::Text(_)
+        | Payload::Proto(_)
+        | Payload::FlatBuffer(_)
+        | Payload::Avro(_)) => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fmt::Write as _;
 
     use simd_json::{OwnedValue, StaticNode};
 
@@ -196,7 +200,7 @@ mod tests {
     #[test]
     fn test_object() {
         let mut obj = simd_json::owned::Object::new();
-        obj.insert("k".into(), OwnedValue::Static(StaticNode::I64(1)));
+        let _: Option<_> = obj.insert("k".into(), OwnedValue::Static(StaticNode::I64(1)));
         let input = OwnedValue::Object(Box::new(obj));
         assert_eq!(
             owned_value_to_serde_json(&input),
@@ -207,9 +211,9 @@ mod tests {
     #[test]
     fn test_nested_object() {
         let mut inner = simd_json::owned::Object::new();
-        inner.insert("b".into(), OwnedValue::String("v".into()));
+        let _: Option<_> = inner.insert("b".into(), OwnedValue::String("v".into()));
         let mut outer = simd_json::owned::Object::new();
-        outer.insert("a".into(), OwnedValue::Object(Box::new(inner)));
+        let _: Option<_> = outer.insert("a".into(), OwnedValue::Object(Box::new(inner)));
         let input = OwnedValue::Object(Box::new(outer));
         assert_eq!(
             owned_value_to_serde_json(&input),
@@ -220,7 +224,7 @@ mod tests {
     #[test]
     fn test_into_matches_to_for_every_variant() {
         let mut populated_obj = simd_json::owned::Object::new();
-        populated_obj.insert("k".into(), OwnedValue::String("v".into()));
+        let _: Option<_> = populated_obj.insert("k".into(), OwnedValue::String("v".into()));
         let cases = [
             OwnedValue::Static(StaticNode::Null),
             OwnedValue::Static(StaticNode::Bool(true)),
@@ -281,7 +285,7 @@ mod tests {
         let key_ptr = key.as_ptr();
 
         let mut obj = simd_json::owned::Object::new();
-        obj.insert(key, OwnedValue::String(leaf));
+        let _: Option<_> = obj.insert(key, OwnedValue::String(leaf));
         let input = OwnedValue::Object(Box::new(obj));
 
         let serde_json::Value::Object(map) = owned_value_into_serde_json(input) else {
@@ -307,13 +311,13 @@ mod tests {
     #[test]
     fn test_into_nested_object_converts_recursively() {
         let mut inner = simd_json::owned::Object::new();
-        inner.insert("b".into(), OwnedValue::String("v".into()));
-        inner.insert(
+        let _: Option<_> = inner.insert("b".into(), OwnedValue::String("v".into()));
+        let _: Option<_> = inner.insert(
             "arr".into(),
             OwnedValue::Array(Box::new(vec![OwnedValue::Static(StaticNode::I64(-1))])),
         );
         let mut outer = simd_json::owned::Object::new();
-        outer.insert("a".into(), OwnedValue::Object(Box::new(inner)));
+        let _: Option<_> = outer.insert("a".into(), OwnedValue::Object(Box::new(inner)));
         let input = OwnedValue::Object(Box::new(outer));
         assert_eq!(
             owned_value_into_serde_json(input),
@@ -441,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "a plugin that parses with simd-json directly can still hand over a repeated key"
     )]
@@ -478,7 +482,7 @@ mod tests {
         // 40 keys forces simd_json's backing map past the 32-key Vec threshold.
         let mut json = String::from("{");
         for i in 0..39 {
-            json.push_str(&format!(r#""field_{i}":{i},"#));
+            write!(json, r#""field_{i}":{i},"#).unwrap();
         }
         json.push_str(r#""field_39":39}"#);
         let mut bytes = json.into_bytes();
@@ -507,7 +511,7 @@ mod tests {
                 assert_eq!(
                     map.get(key.as_str())
                         .unwrap_or_else(|| panic!("missing {key}")),
-                    &OwnedValue::from(i as i64),
+                    &OwnedValue::from(i64::from(i)),
                     "wrong value for {key}"
                 );
             }

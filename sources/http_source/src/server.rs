@@ -115,6 +115,10 @@ const DRAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Registers an instance with the listener for its configured address,
 /// binding that listener if this is the first instance to ask for it.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the listener registry locked until route publication and reporting finish"
+)]
 pub async fn join(instance: Arc<SharedState>) -> Result<(), Error> {
     let listen_addr = instance.config.listen_addr.clone();
     let mut servers = SERVERS.lock().await;
@@ -128,7 +132,7 @@ pub async fn join(instance: Arc<SharedState>) -> Result<(), Error> {
             // be missed.
             let drained = Arc::clone(&server.drained);
             let mut waiter = Box::pin(drained.notified());
-            waiter.as_mut().enable();
+            let _: bool = waiter.as_mut().enable();
             drop(servers);
             if tokio::time::timeout(DRAIN_WAIT_TIMEOUT, waiter)
                 .await
@@ -170,7 +174,7 @@ pub async fn join(instance: Arc<SharedState>) -> Result<(), Error> {
     let state = Arc::new(ServerState::new(&instance.config));
     state.publish(vec![Arc::clone(&instance)])?;
     let server = SharedServer::start(&instance.config, state).await?;
-    servers.insert(listen_addr.clone(), server);
+    let _: Option<_> = servers.insert(listen_addr.clone(), server);
     info!(
         "Bound the {CONNECTOR_NAME} listener on {listen_addr} for connector ID: {}, admin listener on {}",
         instance.id, instance.config.admin_listen_addr
@@ -298,7 +302,7 @@ struct SharedServer {
 /// the wider of the two: an instance appears there from the moment it joins,
 /// and in `routes` from its first poll.
 #[derive(Debug, Default)]
-pub(crate) struct Published {
+pub struct Published {
     pub(crate) instances: Vec<Arc<SharedState>>,
     pub(crate) routes: RouteTable,
 }
@@ -347,7 +351,7 @@ impl Published {
 
 /// The part of a shared server the request handlers see.
 #[derive(Debug)]
-pub(crate) struct ServerState {
+pub struct ServerState {
     pub(crate) listen_addr: String,
     /// Taken from the first instance to bind, like `management_token`.
     /// `ensure_compatible` refuses a join that disagrees, so it is unambiguous.
@@ -373,7 +377,7 @@ pub(crate) struct ServerState {
 
 impl ServerState {
     pub(crate) fn new(config: &HttpSourceConfig) -> Self {
-        ServerState {
+        Self {
             listen_addr: config.listen_addr.clone(),
             admin_listen_addr: config.admin_listen_addr.clone(),
             max_body_size_bytes: config.max_body_size_bytes,
@@ -440,7 +444,7 @@ impl ServerState {
     /// Neither build is on a request path. Both run on join, on leave, on a
     /// management mutation, and on an instance's first poll.
     fn publish(&self, instances: Vec<Arc<SharedState>>) -> Result<(), Error> {
-        RouteTable::build(&instances)
+        let _: RouteTable = RouteTable::build(&instances)
             .map_err(|conflict| Error::InvalidConfigValue(conflict.to_string()))?;
         let serving: Vec<Arc<SharedState>> = instances
             .iter()
@@ -462,7 +466,11 @@ impl ServerState {
 /// logged rather than returned, because the caller is a poll that has already
 /// started and has no way to refuse. A conflict here cannot be new, since
 /// `join` validated the same instance set against the same siblings.
-pub(crate) async fn serve_routes(instance: &Arc<SharedState>) {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the listener registry locked until route publication and reporting finish"
+)]
+pub async fn serve_routes(instance: &Arc<SharedState>) {
     let listen_addr = &instance.config.listen_addr;
     let servers = SERVERS.lock().await;
     // Claimed here, under the guard, rather than by the caller before it. The
@@ -524,7 +532,11 @@ pub(crate) async fn serve_routes(instance: &Arc<SharedState>) {
 /// Blocking on the registry here is safe because `leave()` releases it before
 /// awaiting graceful shutdown; holding it across that await would deadlock,
 /// since shutdown waits for the very request that is parked here.
-pub(crate) async fn refresh_routes(listen_addr: &str) -> Result<(), Error> {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "Keep the listener registry locked until route publication and reporting finish"
+)]
+pub async fn refresh_routes(listen_addr: &str) -> Result<(), Error> {
     let servers = SERVERS.lock().await;
     let Some(server) = servers.get(listen_addr) else {
         return Err(Error::InitError(format!(
@@ -558,7 +570,7 @@ impl SharedServer {
             )),
         ];
 
-        Ok(SharedServer {
+        Ok(Self {
             state,
             shutdown,
             tasks,
@@ -586,7 +598,10 @@ impl SharedServer {
         }
         // The management API guards one shared listener, so instances cannot
         // hold different opinions about who may call it.
-        if !same_token(&self.state.management_token, &config.management_token) {
+        if !same_token(
+            self.state.management_token.as_ref(),
+            config.management_token.as_ref(),
+        ) {
             return Err(Error::InvalidConfigValue(format!(
                 "management_token does not match the one on the listener already bound to {}",
                 config.listen_addr
@@ -596,7 +611,7 @@ impl SharedServer {
     }
 
     async fn stop(signal: watch::Sender<()>, mut tasks: Vec<JoinHandle<()>>, listen_addr: &str) {
-        let _ = signal.send(());
+        let _: Option<()> = signal.send(()).ok();
 
         // One deadline over both listeners: applied per task in a loop, the
         // real bound would be twice SHUTDOWN_TIMEOUT.
@@ -627,10 +642,12 @@ impl SharedServer {
                 task.abort();
                 match task.await {
                     Err(error) if error.is_cancelled() => {
-                        warn!("Aborted a wedged {CONNECTOR_NAME} listener task on {listen_addr}")
+                        warn!("Aborted a wedged {CONNECTOR_NAME} listener task on {listen_addr}");
                     }
                     Err(error) => {
-                        warn!("A {CONNECTOR_NAME} listener task on {listen_addr} panicked. {error}")
+                        warn!(
+                            "A {CONNECTOR_NAME} listener task on {listen_addr} panicked. {error}"
+                        );
                     }
                     Ok(()) => {}
                 }
@@ -674,7 +691,7 @@ async fn run(
     let service = router.into_make_service_with_connect_info::<SocketAddr>();
     let result = serve(listener, service)
         .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
+            let _: Option<()> = shutdown.changed().await.ok();
         })
         .await;
     if let Err(error) = result {
@@ -725,7 +742,7 @@ fn instance_label(instance: Option<&Arc<SharedState>>) -> &str {
     instance.map_or(UNROUTED, |instance| instance.instance_name.as_str())
 }
 
-fn same_token(left: &Option<SecretString>, right: &Option<SecretString>) -> bool {
+fn same_token(left: Option<&SecretString>, right: Option<&SecretString>) -> bool {
     match (left, right) {
         (None, None) => true,
         (Some(left), Some(right)) => secrets_match(left, right),
@@ -874,7 +891,13 @@ async fn named_path_outcome(
             );
         }
     };
-    let response = enqueue(serving, &request_headers, remote_addr, body, &state.metrics);
+    let response = enqueue(
+        serving,
+        &request_headers,
+        remote_addr,
+        &body,
+        &state.metrics,
+    );
     (Some(instance), response)
 }
 
@@ -948,7 +971,10 @@ async fn secret_path_outcome(
         .lookup_secret_path(endpoint_id, unix_now_seconds())
     {
         RouteLookup::Active(entry) if Arc::ptr_eq(&entry.instance, &instance) => entry,
-        _ => {
+        RouteLookup::Active(_)
+        | RouteLookup::Unknown
+        | RouteLookup::Revoked(_)
+        | RouteLookup::Expired(_) => {
             return (
                 Some(instance),
                 error_response(StatusCode::NOT_FOUND, "not found"),
@@ -970,17 +996,17 @@ async fn secret_path_outcome(
         &entry.instance,
         &request_headers,
         remote_addr,
-        body,
+        &body,
         &state.metrics,
     );
     (Some(instance), response)
 }
 
-/// OpenMetrics text format. Unguarded like `/admin/health`: the admin
+/// `OpenMetrics` text format. Unguarded like `/admin/health`: the admin
 /// listener defaults to loopback and scrapers do not carry bearer tokens.
 ///
 /// The content type is set explicitly because the body carries an `# EOF`
-/// trailer, which is OpenMetrics, not the `text/plain` a bare `String` would
+/// trailer, which is `OpenMetrics`, not the `text/plain` a bare `String` would
 /// have been served as.
 async fn handle_admin_metrics(State(state): State<Arc<ServerState>>) -> Response {
     (
@@ -1072,7 +1098,7 @@ fn enqueue(
     instance: &Arc<SharedState>,
     request_headers: &HeaderMap,
     remote_addr: SocketAddr,
-    body: Bytes,
+    body: &Bytes,
     metrics: &Metrics,
 ) -> Response {
     // Iggy refuses an empty payload, and the runtime NACKs the whole batch
@@ -1165,7 +1191,7 @@ fn authorize(
         // hole the HMAC arm has, and the same reason it is closed here rather
         // than at restore, which must not fail an instance over one entry.
         EndpointAuthType::Bearer => {
-            is_usable_secret(&endpoint.auth_secret)
+            is_usable_secret(endpoint.auth_secret.as_ref())
                 && endpoint
                     .auth_secret
                     .as_ref()
@@ -1205,14 +1231,18 @@ fn message_headers(
     let mut dropped = 0;
     let mut clamped = 0;
     if instance.config.include_http_metadata {
-        insert_header(&mut headers, &INSTANCE_HEADER_KEY, &instance.instance_name);
         insert_header(
             &mut headers,
-            &REMOTE_ADDR_HEADER_KEY,
+            INSTANCE_HEADER_KEY.as_ref(),
+            &instance.instance_name,
+        );
+        insert_header(
+            &mut headers,
+            REMOTE_ADDR_HEADER_KEY.as_ref(),
             &remote_addr.ip().to_string(),
         );
         if let Some(received_at) = received_at_micros() {
-            insert_header(&mut headers, &RECEIVED_AT_HEADER_KEY, &received_at);
+            insert_header(&mut headers, RECEIVED_AT_HEADER_KEY.as_ref(), &received_at);
         }
     }
 
@@ -1236,7 +1266,7 @@ fn message_headers(
         }
         match HeaderValue::from_str(value) {
             Ok(value) => {
-                headers.insert(key.clone(), value);
+                let _: Option<_> = headers.insert(key.clone(), value);
             }
             Err(_) => dropped += 1,
         }
@@ -1256,13 +1286,13 @@ static RECEIVED_AT_HEADER_KEY: LazyLock<Option<HeaderKey>> =
 
 fn insert_header(
     headers: &mut BTreeMap<HeaderKey, HeaderValue>,
-    key: &Option<HeaderKey>,
+    key: Option<&HeaderKey>,
     value: &str,
 ) {
-    let (Some(key), Ok(value)) = (key.as_ref(), HeaderValue::from_str(value)) else {
+    let (Some(key), Ok(value)) = (key, HeaderValue::from_str(value)) else {
         return;
     };
-    headers.insert(key.clone(), value);
+    let _: Option<_> = headers.insert(key.clone(), value);
 }
 
 /// `None` when the clock predates the epoch, which is the only way this fails.
@@ -1278,7 +1308,7 @@ fn received_at_micros() -> Option<String> {
         .map(|elapsed| elapsed.as_micros().to_string())
 }
 
-pub(crate) fn bearer_header(request_headers: &HeaderMap) -> Option<&str> {
+pub fn bearer_header(request_headers: &HeaderMap) -> Option<&str> {
     request_headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -1305,7 +1335,7 @@ fn oversized_body_response(error: &axum::Error) -> Response {
     }
 }
 
-pub(crate) fn error_response(status: StatusCode, error: &'static str) -> Response {
+pub fn error_response(status: StatusCode, error: &'static str) -> Response {
     (status, Json(ErrorResponse { error })).into_response()
 }
 
@@ -1327,6 +1357,10 @@ struct AdminHealth {
 }
 
 #[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Health responses expose independent listener and polling flags"
+)]
 struct InstanceHealth {
     instance: String,
     topic_path: Option<String>,
@@ -1396,6 +1430,12 @@ impl InstanceHealth {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Fixtures exercise state transitions and check the resulting routes and responses"
+)]
 mod tests {
     use super::*;
     use crate::HttpSource;

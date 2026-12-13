@@ -26,7 +26,7 @@
 use iggy_common::{HeaderKey, HeaderKind, HeaderValue};
 use std::collections::BTreeMap;
 
-/// Label of the case that RabbitMQ cannot publish: its name is longer than
+/// Label of the case that `RabbitMQ` cannot publish: its name is longer than
 /// the 255-byte AMQP short-string limit.
 pub const LONG_RAW_KEY_CASE: &str = "raw_key_255_bytes";
 
@@ -35,14 +35,17 @@ pub const LONG_RAW_KEY_CASE: &str = "raw_key_255_bytes";
 pub struct HeaderCase {
     /// Stable label. A sink that cannot write a case skips it by this label.
     pub label: &'static str,
+    /// Original typed key sent in the Iggy message.
     pub key: HeaderKey,
     /// A string value equal to `label`, so that a test can match the value
     /// that a backend returns to its case.
     pub value: HeaderValue,
+    /// Literal name expected after encoding the key for a sink.
     pub expected_name: String,
 }
 
 /// Every header case, in a stable order.
+#[must_use]
 pub fn header_cases() -> Vec<HeaderCase> {
     let long_raw_key = [0u8; 255];
     vec![
@@ -89,6 +92,7 @@ pub fn header_cases() -> Vec<HeaderCase> {
 }
 
 /// All cases as the header map of one message.
+#[must_use]
 pub fn header_case_map() -> BTreeMap<HeaderKey, HeaderValue> {
     header_cases()
         .into_iter()

@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks file rotation, object keys and compressed uploads against S3 storage.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod s3_sink;
 

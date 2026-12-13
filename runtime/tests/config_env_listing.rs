@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Verifies the environment names reported by the runtime CLI.
+
+#![expect(
+    clippy::expect_used,
+    reason = "Test setup fails fast and assertions check the final runtime state"
+)]
+
 use assert_cmd::Command;
 use std::collections::HashSet;
 use std::ffi::OsStr;

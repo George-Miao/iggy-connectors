@@ -27,13 +27,17 @@ use std::ops::RangeInclusive;
 use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug)]
-pub(super) struct OpenDatabase {
+pub struct OpenDatabase {
     writer: Mutex<DatabaseWriter>,
     schema: TableSchema,
 }
 
 impl OpenDatabase {
-    pub(super) fn new(connection: Connection, schema: TableSchema, schema_version: i64) -> Self {
+    pub(super) const fn new(
+        connection: Connection,
+        schema: TableSchema,
+        schema_version: i64,
+    ) -> Self {
         Self {
             writer: Mutex::new(DatabaseWriter {
                 connection,
@@ -119,7 +123,7 @@ impl OpenDatabase {
     }
 }
 
-pub(super) struct WriteReport {
+pub struct WriteReport {
     received: usize,
     failures: Option<FailedWrites>,
 }
@@ -144,7 +148,7 @@ impl WriteReport {
             .map_or(Ok(()), |failures| Err(failures.last_error))
     }
 
-    pub(super) fn new(received: usize) -> Self {
+    pub(super) const fn new(received: usize) -> Self {
         Self {
             received,
             failures: None,
@@ -159,12 +163,12 @@ impl WriteReport {
     }
 }
 
-pub(super) struct WriteFailure {
+pub struct WriteFailure {
     pub(super) scope: FailureScope,
     pub(super) error: Error,
 }
 
-pub(super) enum FailureScope {
+pub enum FailureScope {
     /// A failure attributed to one message.
     Message { offset: u64 },
     /// The chunk could not be written.
@@ -175,7 +179,7 @@ pub(super) enum FailureScope {
 }
 
 impl FailureScope {
-    fn messages(&self) -> usize {
+    const fn messages(&self) -> usize {
         match self {
             Self::Message { .. } => 1,
             Self::Chunk { messages, .. } => *messages,
@@ -321,7 +325,7 @@ impl<'a> Chunk<'a> {
             .zip(self.values.chunks_exact(self.schema.parameter_count()))
     }
 
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.rows.len()
     }
 

@@ -71,8 +71,8 @@ impl Sink for BigQuerySink {
             missing_value: self.settings.missing_value.as_proto(),
         };
         let encoded = encode::encode(&ctx, messages).map_err(|e| {
-            self.counters
-                .rows_failed
+            let _: u64 = self.counters
+                .failed
                 .fetch_add(received as u64, Ordering::Relaxed);
             error!(
                 "BigQuery sink ID: {} cannot encode {received} messages from {}/{} partition {}: {e}",
@@ -92,8 +92,9 @@ impl Sink for BigQuerySink {
                 rejected.reason
             );
         }
-        self.counters
-            .rows_rejected
+        let _: u64 = self
+            .counters
+            .rejected
             .fetch_add(encoded.rejected.len() as u64, Ordering::Relaxed);
         if encoded.chunks.is_empty() {
             return Err(Error::InvalidRecordValue(format!(
@@ -112,9 +113,7 @@ impl Sink for BigQuerySink {
                 Err(e) => last_error = Some(e),
             }
         }
-        self.counters
-            .rows_written
-            .fetch_add(written, Ordering::Relaxed);
+        let _: u64 = self.counters.written.fetch_add(written, Ordering::Relaxed);
 
         if self.settings.verbose {
             info!(
@@ -136,10 +135,7 @@ impl Sink for BigQuerySink {
             );
         }
 
-        match last_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        last_error.map_or(Ok(()), Err)
     }
 
     async fn close(&mut self) -> Result<(), Error> {
@@ -147,10 +143,10 @@ impl Sink for BigQuerySink {
         info!(
             "Closed BigQuery sink connector ID: {}, rows written: {}, rows rejected: {}, rows failed: {}, rows unconfirmed: {}",
             self.id,
-            self.counters.rows_written.load(Ordering::Relaxed),
-            self.counters.rows_rejected.load(Ordering::Relaxed),
-            self.counters.rows_failed.load(Ordering::Relaxed),
-            self.counters.rows_unconfirmed.load(Ordering::Relaxed)
+            self.counters.written.load(Ordering::Relaxed),
+            self.counters.rejected.load(Ordering::Relaxed),
+            self.counters.failed.load(Ordering::Relaxed),
+            self.counters.unconfirmed.load(Ordering::Relaxed)
         );
         Ok(())
     }
@@ -181,11 +177,11 @@ impl BigQuerySink {
         .map_err(|failure| Error::InitError(format!("cannot read the table schema: {failure}")))?;
 
         let columns = parse_table_schema(&body).map_err(|e| Error::InitError(e.to_string()))?;
-        let layout = TableLayout::build(columns, &self.settings)
+        let layout = TableLayout::build(&columns, &self.settings)
             .map_err(|e| Error::InitError(e.to_string()))?;
 
-        let context = format!("BigQuery sink ID: {} write stream setup", self.id);
-        let stream = retry_async(policy, &context, AppendError::is_retryable, || {
+        let stream_context = format!("BigQuery sink ID: {} write stream setup", self.id);
+        let stream = retry_async(policy, &stream_context, AppendError::is_retryable, || {
             client.resolve_write_stream()
         })
         .await
@@ -203,7 +199,7 @@ impl BigQuerySink {
         Ok(())
     }
 
-    fn retry_policy(&self) -> RetryPolicy {
+    const fn retry_policy(&self) -> RetryPolicy {
         RetryPolicy {
             max_attempts: self.settings.max_retries,
             base_delay: self.settings.retry_delay,
@@ -211,7 +207,7 @@ impl BigQuerySink {
         }
     }
 
-    /// Append one chunk. When BigQuery reports row errors, nothing was
+    /// Append one chunk. When `BigQuery` reports row errors, nothing was
     /// appended: drop the reported rows and append the rest once more.
     /// Returns the number of rows written.
     async fn write_chunk(
@@ -231,8 +227,9 @@ impl BigQuerySink {
 
         let row_errors =
             validate_row_errors(row_errors, chunk.offsets.len()).inspect_err(|_| {
-                self.counters
-                    .rows_failed
+                let _: u64 = self
+                    .counters
+                    .failed
                     .fetch_add(chunk.offsets.len() as u64, Ordering::Relaxed);
             })?;
         let mut dropped = Vec::with_capacity(row_errors.len());
@@ -248,8 +245,9 @@ impl BigQuerySink {
             );
             dropped.push(row);
         }
-        self.counters
-            .rows_rejected
+        let _: u64 = self
+            .counters
+            .rejected
             .fetch_add(dropped.len() as u64, Ordering::Relaxed);
 
         let Some(retry) = encode::without_rows(chunk, &dropped)
@@ -266,8 +264,9 @@ impl BigQuerySink {
             AppendOutcome::Appended => Ok(retry.offsets.len() as u64),
             AppendOutcome::RowErrors(again) => {
                 let again = validate_row_errors(again, retry.offsets.len()).inspect_err(|_| {
-                    self.counters
-                        .rows_failed
+                    let _: u64 = self
+                        .counters
+                        .failed
                         .fetch_add(retry.offsets.len() as u64, Ordering::Relaxed);
                 })?;
                 for (row, reason) in &again {
@@ -280,8 +279,9 @@ impl BigQuerySink {
                         retry.offsets[*row]
                     );
                 }
-                self.counters
-                    .rows_failed
+                let _: u64 = self
+                    .counters
+                    .failed
                     .fetch_add(retry.offsets.len() as u64, Ordering::Relaxed);
                 error!(
                     "BigQuery sink ID: {} dropped {} rows (offsets {}..={}) of {}/{} partition {}: BigQuery reported {} more row error(s) after the bad rows were removed",
@@ -323,8 +323,8 @@ impl BigQuerySink {
         .await
         .map_err(|failure| {
             if failure.error.is_retryable() {
-                self.counters
-                    .rows_unconfirmed
+                let _: u64 = self.counters
+                    .unconfirmed
                     .fetch_add(chunk.offsets.len() as u64, Ordering::Relaxed);
                 error!(
                     "BigQuery sink ID: {} append outcome is unknown for {} rows (offsets {}..={}) of {}/{} partition {} after the retry budget was exhausted: {failure}",
@@ -337,8 +337,8 @@ impl BigQuerySink {
                     messages.partition_id
                 );
             } else {
-                self.counters
-                    .rows_failed
+                let _: u64 = self.counters
+                    .failed
                     .fetch_add(chunk.offsets.len() as u64, Ordering::Relaxed);
                 error!(
                     "BigQuery sink ID: {} dropped {} rows (offsets {}..={}) of {}/{} partition {} after a permanent append failure: {failure}",
@@ -367,7 +367,7 @@ fn validate_row_errors(
                 "BigQuery returned row error index {row} for a request with {row_count} rows"
             )));
         }
-        unique.entry(row).or_insert(reason);
+        let _: &mut _ = unique.entry(row).or_insert(reason);
     }
     Ok(unique.into_iter().collect())
 }

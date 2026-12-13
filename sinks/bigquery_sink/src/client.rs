@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! BigQuery access: credentials, the `tables.get` REST call, and
+//! `BigQuery` access: credentials, the `tables.get` REST call, and
 //! `AppendRows` on the table's `_default` write stream.
 //!
 //! The schema is fetched over REST with a plain `reqwest` client. Writes go
@@ -52,7 +52,7 @@ const GRPC_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where credentials come from. Resolved from the config without I/O so the
 /// selection can be unit tested.
 #[derive(Debug, Clone)]
-pub(crate) enum CredentialSource {
+pub enum CredentialSource {
     /// Local fake or emulator: no credentials, plain-text endpoints.
     Emulator {
         rest: String,
@@ -63,16 +63,16 @@ pub(crate) enum CredentialSource {
     ApplicationDefault,
 }
 
-/// Result of one `AppendRows` call that reached BigQuery.
+/// Result of one `AppendRows` call that reached `BigQuery`.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AppendOutcome {
+pub enum AppendOutcome {
     Appended,
     /// Nothing was appended. Each entry is a row index in the request and
-    /// BigQuery's reason.
+    /// `BigQuery`'s reason.
     RowErrors(Vec<(usize, String)>),
 }
 
-pub(crate) struct BigQueryClient {
+pub struct BigQueryClient {
     http: reqwest::Client,
     table_url: String,
     token: Option<Arc<dyn TokenSource>>,
@@ -89,32 +89,32 @@ impl CredentialSource {
         if let (Some(rest), Some(grpc)) =
             (&config.emulator_endpoint, &config.emulator_grpc_endpoint)
         {
-            return CredentialSource::Emulator {
+            return Self::Emulator {
                 rest: rest.trim_end_matches('/').to_owned(),
                 grpc: grpc.clone(),
             };
         }
         if let Some(path) = &config.credentials_path {
-            return CredentialSource::KeyFile(path.clone());
+            return Self::KeyFile(path.clone());
         }
         if let Some(json) = &config.credentials_json {
-            return CredentialSource::InlineKey(json.clone());
+            return Self::InlineKey(json.clone());
         }
-        CredentialSource::ApplicationDefault
+        Self::ApplicationDefault
     }
 
-    pub(crate) fn label(&self) -> &'static str {
+    pub(crate) const fn label(&self) -> &'static str {
         match self {
-            CredentialSource::Emulator { .. } => "none (emulator endpoint override)",
-            CredentialSource::KeyFile(_) => "service account key file",
-            CredentialSource::InlineKey(_) => "inline service account key",
-            CredentialSource::ApplicationDefault => "application default credentials",
+            Self::Emulator { .. } => "none (emulator endpoint override)",
+            Self::KeyFile(_) => "service account key file",
+            Self::InlineKey(_) => "inline service account key",
+            Self::ApplicationDefault => "application default credentials",
         }
     }
 }
 
 impl BigQueryClient {
-    /// Build credentials and the gRPC channel pool. No BigQuery API call is
+    /// Build credentials and the gRPC channel pool. No `BigQuery` API call is
     /// made yet.
     pub(crate) async fn connect(
         id: u32,
@@ -185,7 +185,7 @@ impl BigQueryClient {
             "projects/{}/datasets/{}/tables/{}",
             config.project_id, config.dataset, config.table
         );
-        Ok(BigQueryClient {
+        Ok(Self {
             http,
             table_url: format!(
                 "{rest_base}/bigquery/v2/projects/{}/datasets/{}/tables/{}?fields=schema",
@@ -352,7 +352,9 @@ fn error_message(body: &[u8]) -> String {
 /// first TLS connection panics, so pick one explicitly. The plugin is its
 /// own shared library, so this only affects its own copy of rustls.
 fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
 }
 
 #[cfg(test)]

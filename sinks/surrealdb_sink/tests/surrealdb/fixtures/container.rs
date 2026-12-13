@@ -241,8 +241,7 @@ impl SurrealDbClient {
 }
 
 pub struct SurrealDbContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub(super) endpoint: String,
 }
 
@@ -285,7 +284,7 @@ impl SurrealDbContainer {
 
         let endpoint = format!("127.0.0.1:{mapped_port}");
         let instance = Self {
-            container,
+            _container: container,
             endpoint,
         };
         instance.wait_until_ready().await?;
@@ -309,9 +308,7 @@ impl SurrealDbContainer {
             sleep(Duration::from_millis(SURREALDB_BOOT_INTERVAL_MS)).await;
         }
 
-        let detail = last_error
-            .map(|error| format!(" Last error: {error}"))
-            .unwrap_or_default();
+        let detail = last_error.map_or_default(|error| format!(" Last error: {error}"));
         Err(TestBinaryError::FixtureSetup {
             fixture_type: "SurrealDbContainer".to_string(),
             message: format!("SurrealDB did not become ready.{detail}"),

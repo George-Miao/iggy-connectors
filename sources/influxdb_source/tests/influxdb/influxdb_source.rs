@@ -34,12 +34,12 @@ async fn influxdb_source_polls_and_produces_messages(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     let lines: Vec<String> = (0..TEST_MESSAGE_COUNT)
         .map(|i| {
             format!(
                 "sensor_readings,loc=lab v={v} {base_ts}",
-                v = 20.0 + i as f64,
+                v = 20.0 + f64::from(u32::try_from(i).unwrap()),
                 base_ts = base_ts + i as u64 * 1000,
             )
         })
@@ -95,7 +95,7 @@ async fn influxdb_source_message_payload_structure(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[&format!("sensor_readings,loc=roof humidity=78.5 {base_ts}")])
         .await
@@ -138,12 +138,9 @@ async fn influxdb_source_message_payload_structure(
     info!("Received messages {:?}", msgs);
     assert_eq!(msgs.len(), 1, "Expected 1 message, got {}", msgs.len());
     let m = &msgs[0];
-    assert!(
-        m.get("measurement").is_some(),
-        "missing 'measurement': {{m}}"
-    );
-    assert!(m.get("timestamp").is_some(), "missing 'timestamp': {{m}}");
-    assert!(m.get("value").is_some(), "missing 'value': {{m}}");
+    assert!(m.get("measurement").is_some(), "missing 'measurement': {m}");
+    assert!(m.get("timestamp").is_some(), "missing 'timestamp': {m}");
+    assert!(m.get("value").is_some(), "missing 'value': {m}");
 }
 
 #[iggy_harness(
@@ -155,7 +152,7 @@ async fn influxdb_source_empty_bucket_produces_no_messages(
     fixture: InfluxDbSourceFixture,
 ) {
     // Write nothing — bucket intentionally empty for this measurement.
-    let _ = &fixture;
+    let _fixture = &fixture;
 
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
@@ -195,7 +192,7 @@ async fn influxdb_source_multiple_measurements(
     harness: &TestHarness,
     fixture: InfluxDbSourceFixture,
 ) {
-    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let base_ts: u64 = Utc::now().timestamp_nanos_opt().unwrap_or(0).unsigned_abs();
     fixture
         .write_lines(&[
             &format!("temperature,room=living v=21.5 {base_ts}"),

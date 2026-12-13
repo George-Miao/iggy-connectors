@@ -47,7 +47,7 @@ async fn delta_sink_initializes_and_runs(harness: &TestHarness, _fixture: DeltaF
     let http_client = Client::new();
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -113,7 +113,7 @@ async fn delta_sink_consumes_json_messages(harness: &TestHarness, fixture: Delta
     assert_eq!(row_count, message_count);
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -179,7 +179,7 @@ async fn delta_sink_handles_bulk_messages(harness: &TestHarness, fixture: DeltaF
     assert_eq!(row_count, message_count);
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await

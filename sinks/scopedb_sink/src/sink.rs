@@ -181,6 +181,10 @@ impl ScopeDBSink {
         Ok(())
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Finite append failures always retain their per-request progress report"
+    )]
     async fn settle(
         &self,
         state: &OpenState,
@@ -200,7 +204,7 @@ impl ScopeDBSink {
                     self.record_committed_batch(batch, topic, metadata);
                 }
                 Err(error) => {
-                    let indexes = self.rejected_indexes(batch, error);
+                    let indexes = Self::rejected_indexes(batch, error);
                     if let Some(indexes) = indexes {
                         for index in &indexes {
                             self.reject(topic, metadata, offsets[*index], error);
@@ -229,17 +233,17 @@ impl ScopeDBSink {
                             Ok(recovered) => {
                                 self.record_committed_report(&recovered, topic, metadata);
                             }
-                            Err(failure) => {
+                            Err(recovery_error) => {
                                 self.record_final_report(
-                                    failure
+                                    recovery_error
                                         .append_write_report()
                                         .expect("finite write errors retain their progress report"),
                                     &remaining_offsets,
                                     topic,
                                     metadata,
-                                    &failure,
+                                    &recovery_error,
                                 );
-                                remember_failure(&mut last_error, sink_error(&failure));
+                                remember_failure(&mut last_error, sink_error(&recovery_error));
                             }
                         }
                     } else {
@@ -276,7 +280,8 @@ impl ScopeDBSink {
         metadata: &MessagesMetadata,
     ) {
         let rows = batch.input_range().len();
-        self.counters
+        let _: u64 = self
+            .counters
             .written
             .fetch_add(rows as u64, Ordering::Relaxed);
         if batch.retries() > 0 {
@@ -292,7 +297,6 @@ impl ScopeDBSink {
     }
 
     fn rejected_indexes(
-        &self,
         batch: &AppendRequestResult,
         error: &ScopeDBError,
     ) -> Option<BTreeSet<usize>> {
@@ -339,7 +343,7 @@ impl ScopeDBSink {
         offset: u64,
         reason: &impl std::fmt::Display,
     ) {
-        self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.counters.rejected.fetch_add(1, Ordering::Relaxed);
         warn!(
             "ScopeDB sink connector ID: {} dropped row stream={} topic={} partition={} offset={offset}: {reason}",
             self.id, topic.stream, topic.topic, metadata.partition_id
@@ -361,7 +365,7 @@ impl ScopeDBSink {
         } else {
             &self.counters.failed
         };
-        counter.fetch_add(offsets.len() as u64, Ordering::Relaxed);
+        let _: u64 = counter.fetch_add(offsets.len() as u64, Ordering::Relaxed);
         let retries = reason.retries();
         for offset in offsets {
             error!(
@@ -378,7 +382,8 @@ impl ScopeDBSink {
         offsets: &[u64],
         reason: &ScopeDBError,
     ) {
-        self.counters
+        let _: u64 = self
+            .counters
             .failed
             .fetch_add(offsets.len() as u64, Ordering::Relaxed);
         for offset in offsets {

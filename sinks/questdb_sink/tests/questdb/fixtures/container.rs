@@ -40,7 +40,7 @@ macro_rules! questdb_tag {
 }
 const QUESTDB_TAG: &str = questdb_tag!();
 /// Fixed name plus `ReuseDirective::Always` shares one server across every
-/// QuestDB test process on the Docker daemon, as the Elasticsearch and Doris
+/// `QuestDB` test process on the Docker daemon, as the Elasticsearch and Doris
 /// fixtures do. Tests stay isolated through a table per fixture. The container
 /// outlives the run: `docker rm -f iggy-test-questdb-10.2.0` forces a fresh one.
 /// The name carries the tag, so that a container left from an older tag is
@@ -50,7 +50,7 @@ const QUESTDB_SHARED_CONTAINER_NAME: &str = concat!("iggy-test-questdb-", questd
 /// same values as the Doris and Elasticsearch fixtures.
 const CONTAINER_START_ATTEMPTS: u32 = 30;
 const CONTAINER_START_RETRY_DELAY_MS: u64 = 1_000;
-/// QuestDB serves the REST API and the QWP WebSocket upgrade on the same port.
+/// `QuestDB` serves the REST API and the QWP WebSocket upgrade on the same port.
 const QUESTDB_HTTP_PORT: u16 = 9000;
 
 /// Emitted once the server is accepting connections.
@@ -180,12 +180,12 @@ fn container_request(name: &str) -> ContainerRequest<GenericImage> {
         .with_env_var("QDB_CAIRO_COMMIT_MODE", "adaptive")
 }
 
-/// Creates the shared QuestDB container, or attaches to it if another test won
+/// Creates the shared `QuestDB` container, or attaches to it if another test won
 /// the race.
 ///
 /// `ReuseDirective::Always` inspects the daemon and then creates when nothing
 /// matches, with no lock across the two steps. On a cold daemon with several
-/// QuestDB tests in flight, one creates the container and the rest get
+/// `QuestDB` tests in flight, one creates the container and the rest get
 /// `409 Conflict: name already in use`. Retrying turns those into attaches.
 async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBinaryError> {
     let mut conflict = String::new();
@@ -226,13 +226,13 @@ async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBi
 }
 
 impl QuestDbContainer {
-    /// Attaches to the QuestDB server that every test shares.
+    /// Attaches to the `QuestDB` server that every test shares.
     pub async fn start() -> Result<Self, TestBinaryError> {
         let container = start_shared_container().await?;
         Self::from_container(container, true).await
     }
 
-    /// Starts a server of its own, for a test that pauses QuestDB and would
+    /// Starts a server of its own, for a test that pauses `QuestDB` and would
     /// otherwise freeze every other test on the shared one.
     ///
     /// The name must not contain `iggy-test-questdb`. Docker matches the reuse
@@ -385,7 +385,7 @@ pub trait QuestDbOps: Sync {
                 .and_then(|rows| rows.get(0))
                 .and_then(|row| row.get(0))
                 .and_then(serde_json::Value::as_u64);
-            Ok(count.map(|count| count as usize))
+            Ok(count.map(|count| usize::try_from(count).expect("row count fits usize")))
         }
     }
 }

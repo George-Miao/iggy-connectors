@@ -64,14 +64,13 @@ pub(super) const ENV_SINK_DELIVERY_RETRY_MAX_ATTEMPTS: &str =
 pub(super) const ENV_SINK_VERBOSE_LOGGING: &str =
     "IGGY_CONNECTORS_SINK_HTTP_PLUGIN_CONFIG_VERBOSE_LOGGING";
 
-/// WireMock container for HTTP sink integration tests.
+/// `WireMock` container for HTTP sink integration tests.
 ///
 /// Provides a real HTTP endpoint that accepts requests and exposes an admin API
 /// for verifying received requests at `/__admin/requests`.
 pub struct HttpSinkWireMockContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
-    /// Base URL of the WireMock container (e.g., `http://localhost:32768`).
+    _container: ContainerAsync<GenericImage>,
+    /// Base URL of the `WireMock` container (e.g., `http://localhost:32768`).
     pub(super) base_url: String,
 }
 
@@ -126,7 +125,7 @@ impl HttpSinkWireMockContainer {
         info!("HTTP sink WireMock container available at {base_url}");
 
         Ok(Self {
-            container,
+            _container: container,
             base_url,
         })
     }
@@ -154,7 +153,7 @@ impl HttpSinkWireMockContainer {
         Ok(())
     }
 
-    /// Query WireMock's admin API and return all received requests.
+    /// Query `WireMock`'s admin API and return all received requests.
     pub async fn get_received_requests(&self) -> Result<Vec<WireMockRequest>, TestBinaryError> {
         let url = format!("{}/__admin/requests", self.base_url);
         let response = reqwest::get(&url)
@@ -187,7 +186,7 @@ impl HttpSinkWireMockContainer {
         Ok(requests)
     }
 
-    /// Poll WireMock until the expected number of requests have been received.
+    /// Poll `WireMock` until the expected number of requests have been received.
     pub async fn wait_for_requests(
         &self,
         expected: usize,
@@ -208,29 +207,13 @@ impl HttpSinkWireMockContainer {
         let actual = self.get_received_requests().await?.len();
         Err(TestBinaryError::InvalidState {
             message: format!(
-                "Expected at least {expected} requests in WireMock after {} attempts, got {actual}",
-                DEFAULT_POLL_ATTEMPTS
+                "Expected at least {expected} requests in WireMock after {DEFAULT_POLL_ATTEMPTS} attempts, got {actual}"
             ),
         })
     }
-
-    /// Reset WireMock's request journal (clear received requests).
-    #[allow(dead_code)]
-    pub async fn reset_requests(&self) -> Result<(), TestBinaryError> {
-        let url = format!("{}/__admin/requests", self.base_url);
-        let client = reqwest::Client::new();
-        client
-            .delete(&url)
-            .send()
-            .await
-            .map_err(|e| TestBinaryError::InvalidState {
-                message: format!("Failed to reset WireMock requests: {e}"),
-            })?;
-        Ok(())
-    }
 }
 
-/// A request captured by WireMock's admin API.
+/// A request captured by `WireMock`'s admin API.
 #[derive(Debug, Clone)]
 pub struct WireMockRequest {
     pub method: String,
@@ -248,7 +231,7 @@ impl WireMockRequest {
     }
 
     /// Get a header value by name (case-insensitive per RFC 7230).
-    /// WireMock may return header keys in any case, so we iterate and compare.
+    /// `WireMock` may return header keys in any case, so we iterate and compare.
     pub fn header(&self, name: &str) -> Option<String> {
         // WireMock returns headers as {"Header-Name": {"values": ["value"]}}
         // or just as a direct string value depending on version.

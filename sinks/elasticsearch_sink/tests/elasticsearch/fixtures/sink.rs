@@ -93,9 +93,7 @@ impl ElasticsearchSinkFixture {
         }
 
         let final_count = self.count_documents_probe(&client).await.unwrap_or(0);
-        let detail = last_error
-            .map(|error| format!("; last error: {error}"))
-            .unwrap_or_default();
+        let detail = last_error.map_or_default(|error| format!("; last error: {error}"));
         Err(TestBinaryError::InvalidState {
             message: format!(
                 "Expected at least {expected_count} documents, found {final_count} after {POLL_ATTEMPTS} attempts{detail}"
@@ -142,6 +140,11 @@ impl ElasticsearchSinkFixture {
         &self,
         client: &reqwest::Client,
     ) -> Result<usize, TestBinaryError> {
+        #[derive(serde::Deserialize)]
+        struct CountResponse {
+            count: usize,
+        }
+
         let url = format!("{}/{}/_count", self.container.base_url, self.index);
         let response =
             client
@@ -159,10 +162,6 @@ impl ElasticsearchSinkFixture {
             });
         }
 
-        #[derive(serde::Deserialize)]
-        struct CountResponse {
-            count: usize,
-        }
         let count_response = response.json::<CountResponse>().await.map_err(|error| {
             TestBinaryError::InvalidState {
                 message: format!("Failed to parse count response: {error}"),
@@ -205,7 +204,7 @@ impl TestFixture for ElasticsearchSinkFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(ENV_SINK_STREAMS_0_SCHEMA.to_string(), "json".to_string());
         envs.insert(

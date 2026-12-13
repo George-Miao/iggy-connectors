@@ -27,12 +27,12 @@ use super::{
     util::{backend_err, columns_to_field_info, decode_param, row_to_data_row, user_err},
 };
 
-pub async fn execute_select<'a>(
+pub async fn execute_select(
     client: &Client,
-    ctx: ExecCtx<'a>,
+    ctx: ExecCtx<'_>,
     max_rows: usize,
 ) -> PgWireResult<Response> {
-    let portal = ctx.portal().ok_or(user_err("Missing portal"))?;
+    let portal = ctx.portal().ok_or_else(|| user_err("Missing portal"))?;
 
     let raw_sql = &portal.statement.statement.raw_sql;
 

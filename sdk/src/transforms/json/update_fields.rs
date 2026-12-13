@@ -17,19 +17,15 @@
 
 use super::compute_value;
 use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata,
+    DecodedMessage, Payload,
     transforms::{FieldValue, UpdateFields, update_fields::UpdateCondition},
 };
 use simd_json::OwnedValue;
 
 impl UpdateFields {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
-            return Ok(Some(message));
+            return message;
         };
 
         for field in &self.fields {
@@ -44,11 +40,11 @@ impl UpdateFields {
                     FieldValue::Static(v) => v.clone(),
                     FieldValue::Computed(c) => compute_value(c),
                 };
-                map.insert(field.key.clone(), val);
+                let _: Option<_> = map.insert(field.key.clone(), val);
             }
         }
 
-        Ok(Some(message))
+        message
     }
 }
 
@@ -77,7 +73,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -97,7 +93,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"env": "staging", "msg": "login", "env": "prod"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let bytes = result.payload.try_into_vec().unwrap();
@@ -125,7 +121,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -153,7 +149,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -181,7 +177,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -209,7 +205,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

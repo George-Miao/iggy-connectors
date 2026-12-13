@@ -61,7 +61,7 @@ async fn stdout_sink_consumes_messages(harness: &TestHarness) {
         })
         .collect();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -74,7 +74,7 @@ async fn stdout_sink_consumes_messages(harness: &TestHarness) {
     sleep(Duration::from_millis(500)).await;
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -119,7 +119,7 @@ async fn stdout_sink_reports_metrics(harness: &TestHarness) {
         })
         .collect();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -132,7 +132,7 @@ async fn stdout_sink_reports_metrics(harness: &TestHarness) {
     sleep(Duration::from_millis(500)).await;
 
     let response = http_client
-        .get(format!("{}/stats", api_address))
+        .get(format!("{api_address}/stats"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -179,7 +179,7 @@ async fn stdout_sink_handles_bulk_messages(harness: &TestHarness) {
         })
         .collect();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -192,7 +192,7 @@ async fn stdout_sink_handles_bulk_messages(harness: &TestHarness) {
     sleep(Duration::from_secs(1)).await;
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await

@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! AMQP exchange routing, delivery and reconnection tests.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod rabbitmq_sink;
 

@@ -38,7 +38,7 @@ const MOCK_POLL_INTERVAL_MS: u64 = 50;
 #[derive(Debug, Clone, Copy)]
 pub struct OtlpSinkSetup {
     pub compression: &'static str,
-    pub max_request_bytes: Option<u64>,
+    pub max_request_bytes: Option<usize>,
 }
 
 impl OtlpSinkSetup {
@@ -70,7 +70,7 @@ pub struct OtlpCollectorFixture<V> {
 }
 
 impl<V> OtlpCollectorFixture<V> {
-    pub fn collector(&self) -> &OtelCollectorContainer {
+    pub const fn collector(&self) -> &OtelCollectorContainer {
         &self.collector
     }
 }
@@ -103,7 +103,7 @@ impl OtlpSinkVariant for HttpProtoLogsGzip {
 }
 
 /// Small enough that every request holds a single message of the test payload.
-pub const SMALL_MAX_REQUEST_BYTES: u64 = 256;
+pub const SMALL_MAX_REQUEST_BYTES: usize = 256;
 
 pub struct HttpProtoLogsSmallRequests;
 impl OtlpSinkVariant for HttpProtoLogsSmallRequests {
@@ -124,7 +124,7 @@ pub struct OtlpMockFixture<V> {
     _variant: PhantomData<V>,
 }
 
-impl<V> OtlpMockFixture<V> {
+impl<V: OtlpSinkVariant> OtlpMockFixture<V> {
     /// Answer the first requests with `statuses` in order, then every later one with the last
     /// of them.
     pub async fn respond_with(&self, statuses: &[u16]) {

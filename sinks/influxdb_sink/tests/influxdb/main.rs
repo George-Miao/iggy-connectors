@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Line protocol delivery and recovery against both server versions.
+
+#![expect(
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod influxdb_sink;
 mod influxdb_sink_formats;

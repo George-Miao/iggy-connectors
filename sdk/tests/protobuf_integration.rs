@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises Protocol Buffers encoding, decoding and transforms.
+
+#![expect(
+    clippy::expect_used,
+    reason = "The fixture schemas and field values must be valid"
+)]
+
 use base64::Engine;
 use iggy_connector_sdk::decoders::proto::{ProtoConfig, ProtoStreamDecoder};
 use iggy_connector_sdk::encoders::proto::{ProtoEncoderConfig, ProtoStreamEncoder};
@@ -83,12 +90,12 @@ fn given_float_and_binary_fields_when_converting_should_roundtrip_values() {
     nested_field.r#type = Some(prost_types::field_descriptor_proto::Type::Message as i32);
     nested_field.type_name = Some(".Nested".to_string());
     let descriptor_set = prost_types::FileDescriptorSet { file: vec![schema] }.encode_to_vec();
-    let decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let reader = ProtoStreamDecoder::new(ProtoConfig {
         descriptor_set: Some(descriptor_set.clone()),
         message_type: Some("ValueRecord".to_string()),
         ..ProtoConfig::default()
     });
-    let converter = ProtoConvert::new(ProtoConvertConfig {
+    let transformer = ProtoConvert::new(ProtoConvertConfig {
         source_format: Schema::Json,
         target_format: Schema::Proto,
         descriptor_set: Some(descriptor_set),
@@ -110,7 +117,7 @@ fn given_float_and_binary_fields_when_converting_should_roundtrip_values() {
             bytes: vec![0, 1, 255],
             nested: Some("nested".to_string()),
         };
-        let converted = converter.transform(
+        let converted = transformer.transform(
             &iggy_connector_sdk::TopicMetadata { stream: "values".to_string(), topic: "values".to_string() },
             iggy_connector_sdk::DecodedMessage {
                 id: None, offset: None, checksum: None, timestamp: None,
@@ -125,10 +132,10 @@ fn given_float_and_binary_fields_when_converting_should_roundtrip_values() {
         let Payload::Raw(encoded) = converted.payload else {
             panic!("expected schema-encoded protobuf bytes");
         };
-        let decoded =
+        let record =
             ValueRecord::decode(encoded.as_slice()).expect("decode converted values with prost");
-        assert_eq!(decoded, expected);
-        let Payload::Json(decoded) = decoder.decode(encoded).expect("decode converted values")
+        assert_eq!(record, expected);
+        let Payload::Json(decoded) = reader.decode(encoded).expect("decode converted values")
         else {
             panic!("expected schema-decoded JSON");
         };
@@ -144,6 +151,10 @@ fn given_float_and_binary_fields_when_converting_should_roundtrip_values() {
 }
 
 #[derive(Clone, PartialEq, Message)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Field names match the protobuf schema used for round trips"
+)]
 struct IntegerRecord {
     #[prost(int32, tag = "1")]
     int32_value: i32,
@@ -169,12 +180,12 @@ struct IntegerRecord {
 
 #[test]
 fn given_nested_message_when_encoding_should_resolve_qualified_name() {
-    let encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         descriptor_set: Some(nested_descriptor_set()),
         message_type: Some("example.Outer.Middle.Inner".to_string()),
         ..ProtoEncoderConfig::default()
     });
-    let encoded = encoder
+    let encoded = writer
         .encode(Payload::Json(simd_json::json!({"label": "nested"})))
         .expect("encode nested message type");
     let record =
@@ -184,7 +195,7 @@ fn given_nested_message_when_encoding_should_resolve_qualified_name() {
 
 #[test]
 fn given_nested_message_when_decoding_should_resolve_qualified_name() {
-    let decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let reader = ProtoStreamDecoder::new(ProtoConfig {
         descriptor_set: Some(nested_descriptor_set()),
         message_type: Some("example.Outer.Middle.Inner".to_string()),
         ..ProtoConfig::default()
@@ -193,7 +204,7 @@ fn given_nested_message_when_decoding_should_resolve_qualified_name() {
         label: "nested".to_string(),
         ..Default::default()
     };
-    let Payload::Json(decoded) = decoder
+    let Payload::Json(decoded) = reader
         .decode(record.encode_to_vec())
         .expect("decode nested message type")
     else {
@@ -204,14 +215,14 @@ fn given_nested_message_when_decoding_should_resolve_qualified_name() {
 
 #[test]
 fn given_nested_message_when_converting_should_resolve_qualified_name() {
-    let converter = ProtoConvert::new(ProtoConvertConfig {
+    let transformer = ProtoConvert::new(ProtoConvertConfig {
         source_format: Schema::Json,
         target_format: Schema::Proto,
         descriptor_set: Some(nested_descriptor_set()),
         message_type: Some("example.Outer.Middle.Inner".to_string()),
         ..ProtoConvertConfig::default()
     });
-    let converted = converter
+    let converted = transformer
         .transform(
             &iggy_connector_sdk::TopicMetadata {
                 stream: "nested".to_string(),
@@ -245,12 +256,12 @@ fn given_loaded_encoder_when_config_changes_should_match_reload_setting() {
             Some(std::env::temp_dir().join(format!("{}.proto", uuid::Uuid::new_v4()))),
         ] {
             let missing_schema = schema_path.is_some();
-            let mut encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+            let mut writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
                 descriptor_set: Some(integer_descriptor_set()),
                 message_type: Some("IntegerRecord".to_string()),
                 ..ProtoEncoderConfig::default()
             });
-            let result = encoder.update_config(
+            let result = writer.update_config(
                 ProtoEncoderConfig {
                     schema_path,
                     ..ProtoEncoderConfig::default()
@@ -259,14 +270,12 @@ fn given_loaded_encoder_when_config_changes_should_match_reload_setting() {
             );
             if reload_schema && missing_schema {
                 assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
-                encoder
-                    .load_schema()
-                    .expect("reload restored configuration");
+                writer.load_schema().expect("reload restored configuration");
             } else {
                 result.expect("update encoder configuration");
             }
             let (record, json) = integer_cases()[2].clone();
-            let encoded = encoder
+            let encoded = writer
                 .encode(Payload::Json(json.clone()))
                 .expect("encode record");
             if reload_schema && !missing_schema {
@@ -292,12 +301,12 @@ fn given_loaded_decoder_when_config_changes_should_match_reload_setting() {
             Some(std::env::temp_dir().join(format!("{}.proto", uuid::Uuid::new_v4()))),
         ] {
             let missing_schema = schema_path.is_some();
-            let mut decoder = ProtoStreamDecoder::new(ProtoConfig {
+            let mut reader = ProtoStreamDecoder::new(ProtoConfig {
                 descriptor_set: Some(integer_descriptor_set()),
                 message_type: Some("IntegerRecord".to_string()),
                 ..ProtoConfig::default()
             });
-            let result = decoder.update_config(
+            let result = reader.update_config(
                 ProtoConfig {
                     schema_path,
                     use_any_wrapper: false,
@@ -307,15 +316,13 @@ fn given_loaded_decoder_when_config_changes_should_match_reload_setting() {
             );
             if reload_schema && missing_schema {
                 assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
-                decoder
-                    .load_schema()
-                    .expect("reload restored configuration");
+                reader.load_schema().expect("reload restored configuration");
             } else {
                 result.expect("update decoder configuration");
             }
             let (record, json) = integer_cases()[2].clone();
             let encoded = record.encode_to_vec();
-            let decoded = decoder.decode(encoded.clone()).expect("decode record");
+            let decoded = reader.decode(encoded.clone()).expect("decode record");
             if reload_schema && !missing_schema {
                 let Payload::Raw(bytes) = decoded else {
                     panic!("expected configured raw fallback");
@@ -333,13 +340,13 @@ fn given_loaded_decoder_when_config_changes_should_match_reload_setting() {
 
 #[test]
 fn given_loaded_encoder_when_update_fails_should_preserve_configuration() {
-    let mut encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let mut writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         descriptor_set: Some(integer_descriptor_set()),
         message_type: Some("IntegerRecord".to_string()),
         ..ProtoEncoderConfig::default()
     });
     assert!(
-        encoder
+        writer
             .update_config(
                 ProtoEncoderConfig {
                     descriptor_set: Some(vec![0xff]),
@@ -354,24 +361,22 @@ fn given_loaded_encoder_when_update_fails_should_preserve_configuration() {
             .is_err()
     );
     let (record, json) = integer_cases()[2].clone();
-    let encoded = encoder
+    let encoded = writer
         .encode(Payload::Json(json))
         .expect("encode after failed update");
     assert_eq!(IntegerRecord::decode(encoded.as_slice()).unwrap(), record);
-    encoder
-        .load_schema()
-        .expect("reload restored configuration");
+    writer.load_schema().expect("reload restored configuration");
 }
 
 #[test]
 fn given_loaded_decoder_when_update_fails_should_preserve_configuration() {
-    let mut decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let mut reader = ProtoStreamDecoder::new(ProtoConfig {
         descriptor_set: Some(integer_descriptor_set()),
         message_type: Some("IntegerRecord".to_string()),
         ..ProtoConfig::default()
     });
     assert!(
-        decoder
+        reader
             .update_config(
                 ProtoConfig {
                     descriptor_set: Some(vec![0xff]),
@@ -386,16 +391,14 @@ fn given_loaded_decoder_when_update_fails_should_preserve_configuration() {
             .is_err()
     );
     let (record, json) = integer_cases()[2].clone();
-    let Payload::Json(decoded) = decoder
+    let Payload::Json(decoded) = reader
         .decode(record.encode_to_vec())
         .expect("decode after failed update")
     else {
         panic!("expected retained schema");
     };
     assert_eq!(decoded, json);
-    decoder
-        .load_schema()
-        .expect("reload restored configuration");
+    reader.load_schema().expect("reload restored configuration");
 }
 
 #[test]
@@ -403,20 +406,20 @@ fn given_loaded_schemas_when_reload_fails_should_preserve_last_good_schema() {
     let directory = std::env::temp_dir();
     let path = directory.join(format!("{}.proto", uuid::Uuid::new_v4()));
     std::fs::write(&path, INTEGER_SCHEMA).expect("write owned schema fixture");
-    let mut encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let mut writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         schema_path: Some(path.clone()),
         message_type: Some("IntegerRecord".to_string()),
         include_paths: vec![directory.clone()],
         ..ProtoEncoderConfig::default()
     });
-    let mut decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let mut reader = ProtoStreamDecoder::new(ProtoConfig {
         schema_path: Some(path.clone()),
         message_type: Some("IntegerRecord".to_string()),
         include_paths: vec![directory.clone()],
         use_any_wrapper: false,
         ..ProtoConfig::default()
     });
-    let mut converter = ProtoConvert::new(ProtoConvertConfig {
+    let mut transformer = ProtoConvert::new(ProtoConvertConfig {
         source_format: Schema::Json,
         target_format: Schema::Proto,
         schema_path: Some(path.clone()),
@@ -425,8 +428,8 @@ fn given_loaded_schemas_when_reload_fails_should_preserve_last_good_schema() {
         ..ProtoConvertConfig::default()
     });
     let (record, json) = integer_cases()[2].clone();
-    let convert = |converter: &ProtoConvert| {
-        converter
+    let convert = |transform: &ProtoConvert| {
+        transform
             .transform(
                 &iggy_connector_sdk::TopicMetadata {
                     stream: "integers".to_string(),
@@ -454,9 +457,9 @@ fn given_loaded_schemas_when_reload_fails_should_preserve_last_good_schema() {
         if let Some(content) = schema_content {
             std::fs::write(&path, content).expect("replace owned schema fixture");
         }
-        let encoder_error = encoder.load_schema();
-        let decoder_error = decoder.load_schema();
-        let converter_error = converter.load_schema();
+        let encoder_error = writer.load_schema();
+        let decoder_error = reader.load_schema();
+        let converter_error = transformer.load_schema();
         if schema_content.is_some() {
             std::fs::remove_file(&path).expect("remove owned schema fixture");
         }
@@ -473,18 +476,18 @@ fn given_loaded_schemas_when_reload_fails_should_preserve_last_good_schema() {
             "converter reload for {schema_content:?}: {converter_error:?}"
         );
 
-        let encoded = encoder
+        let encoded = writer
             .encode(Payload::Json(json.clone()))
             .expect("encode retained schema");
         assert_eq!(IntegerRecord::decode(encoded.as_slice()).unwrap(), record);
-        let Payload::Json(decoded) = decoder
+        let Payload::Json(decoded) = reader
             .decode(record.encode_to_vec())
             .expect("decode retained schema")
         else {
             panic!("expected retained decoder schema");
         };
         assert_eq!(decoded, json);
-        let Payload::Raw(converted) = convert(&converter) else {
+        let Payload::Raw(converted) = convert(&transformer) else {
             panic!("expected retained converter schema");
         };
         assert_eq!(IntegerRecord::decode(converted.as_slice()).unwrap(), record);
@@ -493,13 +496,13 @@ fn given_loaded_schemas_when_reload_fails_should_preserve_last_good_schema() {
 
 #[test]
 fn given_integer_schema_when_encoding_should_match_prost_values() {
-    let encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         descriptor_set: Some(integer_descriptor_set()),
         message_type: Some("IntegerRecord".to_string()),
         ..ProtoEncoderConfig::default()
     });
     for (expected, json) in integer_cases() {
-        let encoded = encoder
+        let encoded = writer
             .encode(Payload::Json(json))
             .expect("encode integer record");
         let decoded =
@@ -510,7 +513,7 @@ fn given_integer_schema_when_encoding_should_match_prost_values() {
 
 #[test]
 fn given_integer_schema_when_converting_should_match_prost_values() {
-    let converter = ProtoConvert::new(ProtoConvertConfig {
+    let transformer = ProtoConvert::new(ProtoConvertConfig {
         source_format: Schema::Json,
         target_format: Schema::Proto,
         descriptor_set: Some(integer_descriptor_set()),
@@ -531,7 +534,7 @@ fn given_integer_schema_when_converting_should_match_prost_values() {
             headers: None,
             payload: Payload::Json(json),
         };
-        let converted = converter
+        let converted = transformer
             .transform(&metadata, message)
             .expect("convert integer record")
             .expect("preserve message");
@@ -546,7 +549,7 @@ fn given_integer_schema_when_converting_should_match_prost_values() {
 
 #[test]
 fn given_prost_integers_when_decoding_should_preserve_values() {
-    let decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let reader = ProtoStreamDecoder::new(ProtoConfig {
         descriptor_set: Some(integer_descriptor_set()),
         message_type: Some("IntegerRecord".to_string()),
         ..ProtoConfig::default()
@@ -555,14 +558,12 @@ fn given_prost_integers_when_decoding_should_preserve_values() {
         let encoded = record.encode_to_vec();
         if encoded.is_empty() {
             assert!(matches!(
-                decoder.decode(encoded),
+                reader.decode(encoded),
                 Err(iggy_connector_sdk::Error::InvalidPayloadType)
             ));
             continue;
         }
-        let Payload::Json(decoded) = decoder
-            .decode(encoded)
-            .expect("decode prost integer record")
+        let Payload::Json(decoded) = reader.decode(encoded).expect("decode prost integer record")
         else {
             panic!("expected JSON integer fields");
         };
@@ -588,8 +589,8 @@ fn given_unknown_fixed_fields_when_decoding_should_preserve_following_fields() {
         label: "after fixed fields".to_string(),
     };
     for preserve_unknown_fields in [false, true] {
-        let decoder = fixed_field_decoder(preserve_unknown_fields);
-        let Payload::Json(simd_json::OwnedValue::Object(decoded)) = decoder
+        let reader = fixed_field_decoder(preserve_unknown_fields);
+        let Payload::Json(simd_json::OwnedValue::Object(decoded)) = reader
             .decode(record.encode_to_vec())
             .expect("decode after unknown fixed fields")
         else {
@@ -611,7 +612,7 @@ fn given_unknown_fixed_fields_when_decoding_should_preserve_following_fields() {
 #[test]
 fn given_truncated_fixed_fields_when_decoding_should_reject_payload() {
     for preserve_unknown_fields in [false, true] {
-        let decoder = fixed_field_decoder(preserve_unknown_fields);
+        let reader = fixed_field_decoder(preserve_unknown_fields);
         for (tag, width) in [
             (1 << 3 | 5, size_of::<u32>()),
             (2 << 3 | 1, size_of::<u64>()),
@@ -620,7 +621,7 @@ fn given_truncated_fixed_fields_when_decoding_should_reject_payload() {
                 let mut truncated = vec![tag];
                 truncated.resize(1 + length, 0);
                 assert!(
-                    decoder.decode(truncated).is_err(),
+                    reader.decode(truncated).is_err(),
                     "tag={tag}, length={length}, preserve={preserve_unknown_fields}"
                 );
             }
@@ -631,8 +632,8 @@ fn given_truncated_fixed_fields_when_decoding_should_reject_payload() {
 #[tokio::test]
 async fn should_transform_with_real_schema_and_field_mapping() {
     let mut field_mappings = HashMap::new();
-    field_mappings.insert("user_id".to_string(), "id".to_string());
-    field_mappings.insert("full_name".to_string(), "name".to_string());
+    let _: Option<_> = field_mappings.insert("user_id".to_string(), "id".to_string());
+    let _: Option<_> = field_mappings.insert("full_name".to_string(), "name".to_string());
 
     let config = ProtoConvertConfig {
         source_format: Schema::Json,
@@ -643,7 +644,7 @@ async fn should_transform_with_real_schema_and_field_mapping() {
         ..ProtoConvertConfig::default()
     };
 
-    let converter = ProtoConvert::new(config);
+    let transformer = ProtoConvert::new(config);
     let metadata = iggy_connector_sdk::TopicMetadata {
         stream: "test_stream".to_string(),
         topic: "test_topic".to_string(),
@@ -653,15 +654,15 @@ async fn should_transform_with_real_schema_and_field_mapping() {
         id: Some(1),
         offset: Some(0),
         checksum: Some(0),
-        timestamp: Some(1642771200),
-        origin_timestamp: Some(1642771200),
+        timestamp: Some(1_642_771_200),
+        origin_timestamp: Some(1_642_771_200),
         headers: None,
         payload: Payload::Json(simd_json::json!({
             "user_id": 456,
             "full_name": "Jane Smith",
             "email": "jane@example.com",
             "active": true,
-            "created_at": 1642771200,
+            "created_at": 1_642_771_200,
             "tags": ["admin", "user"],
             "address": {
                 "street": "456 Admin Ave",
@@ -672,7 +673,7 @@ async fn should_transform_with_real_schema_and_field_mapping() {
         })),
     };
 
-    let result = converter.transform(&metadata, input_message);
+    let result = transformer.transform(&metadata, input_message);
     assert!(result.is_ok(), "Schema-based transform should succeed");
 
     if let Ok(Some(transformed)) = result {
@@ -696,7 +697,10 @@ async fn should_transform_with_real_schema_and_field_mapping() {
                 );
                 assert!(!bytes.is_empty(), "Raw bytes should not be empty");
             }
-            other => panic!("Expected Proto or Raw payload, got: {other:?}"),
+            other @ (Payload::Json(_)
+            | Payload::Text(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Avro(_)) => panic!("Expected Proto or Raw payload, got: {other:?}"),
         }
     }
 }
@@ -707,20 +711,20 @@ async fn should_use_any_wrapper_as_fallback_when_no_schema() {
         use_any_wrapper: true,
         ..ProtoEncoderConfig::default()
     };
-    let encoder = ProtoStreamEncoder::new_with_config(encoder_config);
+    let writer = ProtoStreamEncoder::new_with_config(encoder_config);
 
     let decoder_config = ProtoConfig {
         use_any_wrapper: true,
         ..ProtoConfig::default()
     };
-    let decoder = ProtoStreamDecoder::new(decoder_config);
+    let reader = ProtoStreamDecoder::new(decoder_config);
 
     let user_json = simd_json::json!({
         "id": 123,
         "name": "John Doe",
         "email": "john@example.com",
         "active": true,
-        "created_at": 1642771200,
+        "created_at": 1_642_771_200,
         "tags": ["developer", "rust"],
         "address": {
             "street": "123 Main St",
@@ -730,7 +734,7 @@ async fn should_use_any_wrapper_as_fallback_when_no_schema() {
         }
     });
 
-    let encode_result = encoder.encode(Payload::Json(user_json.clone()));
+    let encode_result = writer.encode(Payload::Json(user_json));
     match &encode_result {
         Ok(bytes) => println!("Encoding succeeded: {} bytes", bytes.len()),
         Err(e) => println!("Encoding failed: {e:?}"),
@@ -742,7 +746,7 @@ async fn should_use_any_wrapper_as_fallback_when_no_schema() {
         "Encoded data should not be empty"
     );
 
-    let decode_result = decoder.decode(encoded_bytes);
+    let decode_result = reader.decode(encoded_bytes);
     assert!(decode_result.is_ok(), "Decoding should succeed");
 
     match decode_result.unwrap() {
@@ -757,7 +761,11 @@ async fn should_use_any_wrapper_as_fallback_when_no_schema() {
                 assert!(map.contains_key("value"));
             }
         }
-        other => panic!("Expected JSON payload, got: {other:?}"),
+        other @ (Payload::Raw(_)
+        | Payload::Text(_)
+        | Payload::Proto(_)
+        | Payload::FlatBuffer(_)
+        | Payload::Avro(_)) => panic!("Expected JSON payload, got: {other:?}"),
     }
 }
 
@@ -769,7 +777,7 @@ async fn should_fallback_to_any_wrapper_when_schema_file_missing() {
         use_any_wrapper: true,
         ..ProtoEncoderConfig::default()
     };
-    let encoder = ProtoStreamEncoder::new_with_config(encoder_config);
+    let writer = ProtoStreamEncoder::new_with_config(encoder_config);
 
     let test_data = simd_json::json!({
         "id": 123,
@@ -777,7 +785,7 @@ async fn should_fallback_to_any_wrapper_when_schema_file_missing() {
         "email": "test@example.com"
     });
 
-    let encode_result = encoder.encode(Payload::Json(test_data));
+    let encode_result = writer.encode(Payload::Json(test_data));
     match &encode_result {
         Ok(bytes) => println!("Fallback encoding succeeded: {} bytes", bytes.len()),
         Err(e) => println!("Fallback encoding failed: {e:?}"),
@@ -788,8 +796,8 @@ async fn should_fallback_to_any_wrapper_when_schema_file_missing() {
 #[tokio::test]
 async fn should_transform_json_to_proto_with_field_mappings() {
     let mut field_mappings = HashMap::new();
-    field_mappings.insert("user_id".to_string(), "id".to_string());
-    field_mappings.insert("full_name".to_string(), "name".to_string());
+    let _: Option<_> = field_mappings.insert("user_id".to_string(), "id".to_string());
+    let _: Option<_> = field_mappings.insert("full_name".to_string(), "name".to_string());
 
     let config = ProtoConvertConfig {
         source_format: Schema::Json,
@@ -798,7 +806,7 @@ async fn should_transform_json_to_proto_with_field_mappings() {
         ..ProtoConvertConfig::default()
     };
 
-    let converter = ProtoConvert::new(config);
+    let transformer = ProtoConvert::new(config);
     let metadata = iggy_connector_sdk::TopicMetadata {
         stream: "test_stream".to_string(),
         topic: "test_topic".to_string(),
@@ -808,8 +816,8 @@ async fn should_transform_json_to_proto_with_field_mappings() {
         id: Some(1),
         offset: Some(0),
         checksum: Some(0),
-        timestamp: Some(1642771200),
-        origin_timestamp: Some(1642771200),
+        timestamp: Some(1_642_771_200),
+        origin_timestamp: Some(1_642_771_200),
         headers: None,
         payload: Payload::Json(simd_json::json!({
             "user_id": 456,
@@ -819,7 +827,7 @@ async fn should_transform_json_to_proto_with_field_mappings() {
         })),
     };
 
-    let result = converter.transform(&metadata, input_message);
+    let result = transformer.transform(&metadata, input_message);
     assert!(result.is_ok(), "Transform should succeed");
 
     if let Ok(Some(transformed)) = result {
@@ -839,39 +847,42 @@ async fn should_transform_json_to_proto_with_field_mappings() {
             Payload::Raw(_) => {
                 println!("Transform produced raw protobuf bytes");
             }
-            other => panic!("Expected Proto or Raw payload, got: {other:?}"),
+            other @ (Payload::Json(_)
+            | Payload::Text(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Avro(_)) => panic!("Expected Proto or Raw payload, got: {other:?}"),
         }
     }
 }
 
 #[tokio::test]
 async fn should_encode_decode_any_wrapper_with_type_validation() {
-    let encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         use_any_wrapper: true,
         ..ProtoEncoderConfig::default()
     });
 
-    let decoder = ProtoStreamDecoder::new(ProtoConfig {
+    let reader = ProtoStreamDecoder::new(ProtoConfig {
         use_any_wrapper: true,
         ..ProtoConfig::default()
     });
 
     let test_data = simd_json::json!({
         "message": "Hello, protobuf world!",
-        "timestamp": 1642771200,
+        "timestamp": 1_642_771_200,
         "metadata": {
             "source": "integration_test",
             "version": "1.0"
         }
     });
 
-    let encoded = encoder.encode(Payload::Json(test_data.clone())).unwrap();
-    assert!(!encoded.is_empty());
+    let encoded = writer.encode(Payload::Json(test_data)).unwrap();
+    assert_ne!(encoded, [] as [u8; 0]);
 
     let any_message = Any::decode(encoded.as_slice());
     assert!(any_message.is_ok(), "Should decode as valid Any message");
 
-    let decoded = decoder.decode(encoded).unwrap();
+    let decoded = reader.decode(encoded).unwrap();
     match decoded {
         Payload::Json(json_value) => {
             if let simd_json::OwnedValue::Object(map) = &json_value {
@@ -883,7 +894,11 @@ async fn should_encode_decode_any_wrapper_with_type_validation() {
                 );
             }
         }
-        other => panic!("Expected JSON with Any wrapper, got: {other:?}"),
+        other @ (Payload::Raw(_)
+        | Payload::Text(_)
+        | Payload::Proto(_)
+        | Payload::FlatBuffer(_)
+        | Payload::Avro(_)) => panic!("Expected JSON with Any wrapper, got: {other:?}"),
     }
 }
 
@@ -914,15 +929,15 @@ async fn should_perform_json_to_proto_to_json_roundtrip() {
         "name": "End-to-End Test User",
         "email": "e2e@test.com",
         "active": true,
-        "created_at": 1642771200
+        "created_at": 1_642_771_200
     });
 
     let original_message = iggy_connector_sdk::DecodedMessage {
         id: Some(1),
         offset: Some(0),
         checksum: Some(0),
-        timestamp: Some(1642771200),
-        origin_timestamp: Some(1642771200),
+        timestamp: Some(1_642_771_200),
+        origin_timestamp: Some(1_642_771_200),
         headers: None,
         payload: Payload::Json(original_data.clone()),
     };
@@ -966,13 +981,17 @@ async fn should_perform_json_to_proto_to_json_roundtrip() {
                 }
             }
         }
-        other => panic!("Expected final JSON payload, got: {other:?}"),
+        other @ (Payload::Raw(_)
+        | Payload::Text(_)
+        | Payload::Proto(_)
+        | Payload::FlatBuffer(_)
+        | Payload::Avro(_)) => panic!("Expected final JSON payload, got: {other:?}"),
     }
 }
 
 #[tokio::test]
 async fn should_encode_complex_nested_data_with_any_wrapper() {
-    let encoder = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
+    let writer = ProtoStreamEncoder::new_with_config(ProtoEncoderConfig {
         use_any_wrapper: true,
         ..ProtoEncoderConfig::default()
     });
@@ -984,7 +1003,7 @@ async fn should_encode_complex_nested_data_with_any_wrapper() {
                 "name": "User One",
                 "email": "user1@example.com",
                 "active": true,
-                "created_at": 1642771200,
+                "created_at": 1_642_771_200,
                 "tags": ["admin", "developer"],
                 "address": {
                     "street": "123 Admin St",
@@ -998,7 +1017,7 @@ async fn should_encode_complex_nested_data_with_any_wrapper() {
                 "name": "User Two",
                 "email": "user2@example.com",
                 "active": false,
-                "created_at": 1642857600,
+                "created_at": 1_642_857_600,
                 "tags": ["user"],
                 "address": {
                     "street": "456 User Ave",
@@ -1011,7 +1030,7 @@ async fn should_encode_complex_nested_data_with_any_wrapper() {
         "total_count": 2
     });
 
-    let result = encoder.encode(Payload::Json(complex_data));
+    let result = writer.encode(Payload::Json(complex_data));
     match &result {
         Ok(bytes) => println!("Complex encoding succeeded: {} bytes", bytes.len()),
         Err(e) => println!("Complex encoding failed: {e:?}"),
@@ -1022,7 +1041,7 @@ async fn should_encode_complex_nested_data_with_any_wrapper() {
     );
 
     let encoded_bytes = result.unwrap();
-    assert!(!encoded_bytes.is_empty());
+    assert_ne!(encoded_bytes, [] as [u8; 0]);
 
     println!(
         "Successfully encoded complex nested message: {} bytes",

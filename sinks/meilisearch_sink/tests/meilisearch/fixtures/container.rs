@@ -44,8 +44,7 @@ pub struct MeilisearchDocumentsResponse {
 }
 
 pub struct MeilisearchContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
     pub base_url: String,
 }
 
@@ -90,7 +89,7 @@ impl MeilisearchContainer {
         info!("Meilisearch container available at {base_url}");
 
         Ok(Self {
-            container,
+            _container: container,
             base_url,
         })
     }

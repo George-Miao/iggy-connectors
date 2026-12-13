@@ -19,7 +19,7 @@
 //!
 //! Each test runs the real connectors runtime against an in-process wiremock
 //! state server that enforces the protocol contract: conditional writes
-//! (`If-None-Match: *` / `If-Match`), strong ETags per committed write, and
+//! (`If-None-Match: *` / `If-Match`), strong `ETags` per committed write, and
 //! injectable failure modes (`412` conflicts, `503` bursts). The scenarios:
 //!   * state store unreachable at boot with an enabled source -> the runtime
 //!     process exits instead of minting an idle `FailedPlugin`,
@@ -30,7 +30,7 @@
 //!   * `503` burst mid-stream -> saves Nack, then recover once the store is
 //!     healthy again,
 //!   * API-driven restart -> the source reloads the served state and resumes
-//!     the ETag chain,
+//!     the `ETag` chain,
 //!   * exactly-once source whose save after a send fails -> the batch that the
 //!     plugin produces again lands once,
 //!   * exactly-once source restarted before its first save after a send -> the
@@ -132,6 +132,10 @@ impl Respond for StateStoreResponder {
         else {
             return ResponseTemplate::new(400);
         };
+        #[expect(
+            clippy::significant_drop_in_scrutinee,
+            reason = "Retain the idempotency guard through the replay check"
+        )]
         if let Some((committed_body, etag)) = store
             .committed_requests
             .lock()
@@ -171,21 +175,23 @@ impl Respond for StateStoreResponder {
             request
                 .headers
                 .get(IF_NONE_MATCH)
-                .map(|value| value.as_bytes() == b"*")
-                .unwrap_or(false)
+                .is_some_and(|value| value.as_bytes() == b"*")
         } else {
             request
                 .headers
                 .get(IF_MATCH)
                 .and_then(|value| value.to_str().ok())
-                .map(|value| value == SharedStore::etag(version))
-                .unwrap_or(false)
+                .is_some_and(|value| value == SharedStore::etag(version))
         };
         if !condition_ok {
             return ResponseTemplate::new(412);
         }
         let next = version + 1;
-        *store.body.lock().expect("store lock") = request.body.clone();
+        store
+            .body
+            .lock()
+            .expect("store lock")
+            .clone_from(&request.body);
         store.version.store(next, Ordering::SeqCst);
         let etag = SharedStore::etag(next);
         store
@@ -277,9 +283,10 @@ fn stored_next_sequence(body: &[u8]) -> Option<u32> {
 async fn wait_until<F: Fn() -> bool>(what: &str, condition: F) {
     let deadline = Instant::now() + WAIT_DEADLINE;
     while !condition() {
-        if Instant::now() >= deadline {
-            panic!("timed out after {WAIT_DEADLINE:?} waiting for {what}");
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {WAIT_DEADLINE:?} waiting for {what}"
+        );
         sleep(POLL_INTERVAL).await;
     }
 }
@@ -310,12 +317,12 @@ async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorSt
         if source.status == expected {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out after {WAIT_DEADLINE:?} waiting for source status {expected:?}, last seen {:?} ({:?})",
-                source.status, source.last_error
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {WAIT_DEADLINE:?} waiting for source status {expected:?}, last seen {:?} ({:?})",
+            source.status,
+            source.last_error
+        );
         sleep(POLL_INTERVAL).await;
     }
 }
@@ -331,12 +338,11 @@ async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
         {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out after {WAIT_DEADLINE:?} waiting for source error {expected:?}, last seen {:?}",
-                source.last_error
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {WAIT_DEADLINE:?} waiting for source error {expected:?}, last seen {:?}",
+            source.last_error
+        );
         sleep(POLL_INTERVAL).await;
     }
 }
@@ -392,11 +398,10 @@ async fn wait_for_messages(client: &IggyClient, expected: usize) {
         if stored >= expected {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out after {WAIT_DEADLINE:?} waiting for {expected} messages, the topic holds {stored}"
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {WAIT_DEADLINE:?} waiting for {expected} messages, the topic holds {stored}"
+        );
         sleep(POLL_INTERVAL).await;
     }
 }

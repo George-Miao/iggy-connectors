@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! InfluxDB V3 source — SQL queries, JSONL responses, Bearer auth.
+//! `InfluxDB` V3 source — SQL queries, JSONL responses, Bearer auth.
 //!
 //! V3 uses strict `> cursor` semantics and requires stable timestamp/tiebreaker
 //! ordering. A full tied batch retains the cursor, advances OFFSET and doubles
@@ -34,10 +34,10 @@ use reqwest_middleware::ClientWithMiddleware;
 use serde_json::json;
 use tracing::warn;
 
-pub(crate) const DEFAULT_STUCK_CAP_FACTOR: u32 = 10;
-/// Upper bound for `stuck_batch_cap_factor`. A value of 1000 with batch_size=1000
+pub const DEFAULT_STUCK_CAP_FACTOR: u32 = 10;
+/// Upper bound for `stuck_batch_cap_factor`. A value of 1000 with `batch_size=1000`
 /// would issue 1,000,000-row queries before tripping the circuit breaker.
-pub(crate) const MAX_STUCK_CAP_FACTOR: u32 = 100;
+pub const MAX_STUCK_CAP_FACTOR: u32 = 100;
 
 /// Hard cap on buffered JSONL response body size.
 ///
@@ -46,7 +46,7 @@ pub(crate) const MAX_STUCK_CAP_FACTOR: u32 = 100;
 /// Streaming stops and returns an error once this many bytes have been read.
 const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 
-/// InfluxDB V3 query endpoint expects this exact string for JSONL response format.
+/// `InfluxDB` V3 query endpoint expects this exact string for JSONL response format.
 const QUERY_FORMAT_JSONL: &str = "jsonl";
 
 fn build_query(base: &str, query: &str, db: &str) -> Result<(Url, serde_json::Value), Error> {
@@ -62,7 +62,7 @@ fn build_query(base: &str, query: &str, db: &str) -> Result<(Url, serde_json::Va
 
 // ── Query execution ───────────────────────────────────────────────────────────
 
-pub(crate) async fn run_query(
+pub async fn run_query(
     client: &ClientWithMiddleware,
     config: &V3SourceConfig,
     auth: &str,
@@ -96,7 +96,7 @@ pub(crate) async fn run_query(
         // MAX_STUCK_CAP_FACTOR inflates the effective batch to 100 × batch_size.
         if response
             .content_length()
-            .is_some_and(|n| n as usize > MAX_RESPONSE_BODY_BYTES)
+            .is_some_and(|n| n > MAX_RESPONSE_BODY_BYTES as u64)
         {
             return Err(Error::Storage(format!(
                 "InfluxDB V3 response body exceeds {MAX_RESPONSE_BODY_BYTES} byte cap; \
@@ -158,33 +158,6 @@ fn build_payload(
     include_metadata: bool,
     cursor_field: &str,
 ) -> Result<Vec<u8>, Error> {
-    if let Some(col) = payload_column {
-        let raw = row
-            .get(col)
-            .cloned()
-            .ok_or_else(|| Error::InvalidRecordValue(format!("Missing payload column '{col}'")))?;
-        return match payload_format {
-            // raw is already a serde_json::Value — serialize directly, no re-parse.
-            PayloadFormat::Json => serde_json::to_vec(&raw)
-                .map_err(|e| Error::Serialization(format!("JSON serialization failed: {e}"))),
-            PayloadFormat::Text => match raw {
-                serde_json::Value::String(s) => Ok(s.into_bytes()),
-                other => serde_json::to_vec(&other)
-                    .map_err(|e| Error::Serialization(format!("JSON serialization failed: {e}"))),
-            },
-            PayloadFormat::Raw => {
-                let s = raw.as_str().ok_or_else(|| {
-                    Error::InvalidRecordValue(format!(
-                        "Payload column '{col}' must be a string value for Raw format"
-                    ))
-                })?;
-                general_purpose::STANDARD.decode(s.as_bytes()).map_err(|e| {
-                    Error::InvalidRecordValue(format!("Failed to decode payload as base64: {e}"))
-                })
-            }
-        };
-    }
-
     // Serialize directly from borrowed references — avoids O(fields) String+Value
     // clones that the collect-into-Map approach required at high batch sizes.
     struct RowView<'a> {
@@ -208,6 +181,37 @@ fn build_payload(
             map.end()
         }
     }
+    if let Some(col) = payload_column {
+        let raw = row
+            .get(col)
+            .cloned()
+            .ok_or_else(|| Error::InvalidRecordValue(format!("Missing payload column '{col}'")))?;
+        return match payload_format {
+            // raw is already a serde_json::Value — serialize directly, no re-parse.
+            PayloadFormat::Json => serde_json::to_vec(&raw)
+                .map_err(|e| Error::Serialization(format!("JSON serialization failed: {e}"))),
+            PayloadFormat::Text => {
+                if let serde_json::Value::String(s) = raw {
+                    Ok(s.into_bytes())
+                } else {
+                    serde_json::to_vec(&raw).map_err(|e| {
+                        Error::Serialization(format!("JSON serialization failed: {e}"))
+                    })
+                }
+            }
+            PayloadFormat::Raw => {
+                let s = raw.as_str().ok_or_else(|| {
+                    Error::InvalidRecordValue(format!(
+                        "Payload column '{col}' must be a string value for Raw format"
+                    ))
+                })?;
+                general_purpose::STANDARD.decode(s.as_bytes()).map_err(|e| {
+                    Error::InvalidRecordValue(format!("Failed to decode payload as base64: {e}"))
+                })
+            }
+        };
+    }
+
     serde_json::to_vec(&RowView {
         row,
         cursor_field,
@@ -218,7 +222,7 @@ fn build_payload(
 
 /// Compute the next effective batch size when the batch is stuck.
 /// Doubles until it reaches `cap`. Returns `None` if already at cap.
-pub(crate) fn next_stuck_batch_size(current: u32, base: u32, cap_factor: u32) -> Option<u32> {
+pub fn next_stuck_batch_size(current: u32, base: u32, cap_factor: u32) -> Option<u32> {
     let cap = base.saturating_mul(cap_factor);
     if current >= cap {
         None
@@ -229,7 +233,7 @@ pub(crate) fn next_stuck_batch_size(current: u32, base: u32, cap_factor: u32) ->
 
 // ── Poll ──────────────────────────────────────────────────────────────────────
 
-pub(crate) struct PollResult {
+pub struct PollResult {
     pub messages: Vec<ProducedMessage>,
     pub new_state: V3State,
     pub schema: Schema,
@@ -245,12 +249,12 @@ pub(crate) struct PollResult {
 
 // ── Row processing (pure, testable without HTTP) ──────────────────────────────
 
-/// Normalize a raw timestamp from InfluxDB V3 JSONL into a cursor-safe RFC 3339 string
+/// Normalize a raw timestamp from `InfluxDB` V3 JSONL into a cursor-safe RFC 3339 string
 /// and its parsed `DateTime<Utc>`.
 ///
-/// InfluxDB 3 Core returns timestamps without a timezone suffix and with nanosecond
+/// `InfluxDB` 3 Core returns timestamps without a timezone suffix and with nanosecond
 /// precision (e.g. `"2026-04-26T02:32:20.526360865"`). The only required fix is
-/// appending `"Z"` when no timezone suffix is present (InfluxDB always stores UTC).
+/// appending `"Z"` when no timezone suffix is present (`InfluxDB` always stores UTC).
 ///
 /// Returns `(normalized_string, parsed_utc)` on success so the caller receives the
 /// parsed `DateTime<Utc>` directly, avoiding a second `parse_from_rfc3339` call.
@@ -266,22 +270,22 @@ fn normalize_v3_timestamp(ts: &str) -> Result<(std::borrow::Cow<'_, str>, DateTi
         return Ok((std::borrow::Cow::Borrowed(ts), dt.with_timezone(&Utc)));
     }
     let with_z = format!("{ts}Z");
-    match chrono::DateTime::parse_from_rfc3339(&with_z) {
-        Ok(dt) => Ok((std::borrow::Cow::Owned(with_z), dt.with_timezone(&Utc))),
-        Err(_) => Err(Error::InvalidRecordValue(format!(
+    let dt = chrono::DateTime::parse_from_rfc3339(&with_z).map_err(|_| {
+        Error::InvalidRecordValue(format!(
             "cursor field contains {ts:?} which is not a valid RFC 3339 timestamp \
              (tried appending 'Z' — still invalid)"
-        ))),
-    }
+        ))
+    })?;
+    Ok((std::borrow::Cow::Owned(with_z), dt.with_timezone(&Utc)))
 }
 
 /// Result of processing a batch of V3 rows into Iggy messages.
 #[derive(Debug)]
-pub(crate) struct RowProcessingResult {
+pub struct RowProcessingResult {
     pub messages: Vec<ProducedMessage>,
     pub max_cursor: Option<String>,
-    /// Count of rows whose cursor == max_cursor.
-    /// Used for stuck-batch detection: if this equals effective_batch, the cursor
+    /// Count of rows whose cursor == `max_cursor`.
+    /// Used for stuck-batch detection: if this equals `effective_batch`, the cursor
     /// cannot advance and the batch size must be inflated.
     pub rows_at_max_cursor: u64,
     /// Highest timestamp strictly before `max_cursor`, if the batch contains two
@@ -305,13 +309,13 @@ pub(crate) struct RowProcessingResult {
 ///
 /// ## Cursor semantics
 ///
-/// InfluxDB V3 queries use strict `WHERE time > '$cursor'` semantics, so every row
+/// `InfluxDB` V3 queries use strict `WHERE time > '$cursor'` semantics, so every row
 /// in the slice is strictly after the current cursor. No row-skipping or deduplication
 /// is needed — unlike V2's inclusive `>= $cursor` query.
 ///
 /// ## Timestamp normalization
 ///
-/// InfluxDB 3 Core returns timestamps without a timezone suffix and with nanosecond
+/// `InfluxDB` 3 Core returns timestamps without a timezone suffix and with nanosecond
 /// precision (e.g. `"2026-04-26T02:32:20.526360865"`). Each cursor value is passed
 /// through [`normalize_v3_timestamp`] before parsing, which appends `"Z"` when no
 /// timezone designator is present. Full nanosecond precision is preserved — truncating
@@ -351,7 +355,7 @@ pub(crate) struct RowProcessingResult {
 /// - `messages`: One [`ProducedMessage`] per row.
 /// - `max_cursor`: Highest cursor timestamp seen, if any row had a parsable cursor field.
 /// - `rows_at_max_cursor`: Count of rows sharing `max_cursor`; used for stuck-batch detection.
-pub(crate) fn process_rows(
+pub fn process_rows(
     rows: &[Row],
     ctx: &RowContext<'_>,
     row_offset_base: u64,
@@ -367,11 +371,11 @@ pub(crate) fn process_rows(
     // All messages before this index have timestamps < max_cursor (safe to emit
     // on a full mixed-timestamp batch without risking loss at max_cursor).
     let mut safe_message_count = 0usize;
-    for row in rows.iter() {
+    for row in rows {
         // DB-absolute position: offset into the full result set for this cursor value.
         // Using batch-relative position (messages.len() alone) would assign the same ID
         // to different rows when OFFSET regresses after a serialization failure.
-        let db_pos = row_offset_base as u128 + messages.len() as u128;
+        let db_pos = u128::from(row_offset_base) + messages.len() as u128;
         let raw_cv = row
             .get(ctx.cursor_field)
             .and_then(|v| v.as_str())
@@ -386,9 +390,9 @@ pub(crate) fn process_rows(
         let (cv_owned, cv_dt) = normalize_v3_timestamp(raw_cv)?;
         // i128 avoids the i64 nanosecond range limit; adding the result position
         // still permits collisions across timestamps or query boundaries.
-        let nanos_i128 =
-            cv_dt.timestamp() as i128 * 1_000_000_000 + cv_dt.timestamp_subsec_nanos() as i128;
-        let this_row_id = (nanos_i128 as u128).wrapping_add(db_pos);
+        let nanos_i128 = i128::from(cv_dt.timestamp()) * 1_000_000_000
+            + i128::from(cv_dt.timestamp_subsec_nanos());
+        let this_row_id = nanos_i128.cast_unsigned().wrapping_add(db_pos);
         match max_cursor_parsed {
             Some(cur_dt) if cv_dt > cur_dt => {
                 // New max: current max becomes penultimate. All messages pushed so
@@ -436,7 +440,7 @@ pub(crate) fn process_rows(
     })
 }
 
-pub(crate) async fn poll(
+pub async fn poll(
     client: &ClientWithMiddleware,
     config: &V3SourceConfig,
     auth: &str,
@@ -501,7 +505,7 @@ pub(crate) async fn poll(
         include_metadata,
         payload_col: config.payload_column.as_deref(),
         payload_format,
-        now_micros: iggy_common::Utc::now().timestamp_micros() as u64,
+        now_micros: iggy_common::Utc::now().timestamp_micros().cast_unsigned(),
     };
 
     let result = process_rows(&rows, &ctx, state.last_timestamp_row_offset)?;
@@ -512,8 +516,8 @@ pub(crate) async fn poll(
         Schema::Json
     };
 
-    let full_batch = rows.len() as u32 == effective_batch;
-    let all_same_timestamp = result.rows_at_max_cursor >= effective_batch as u64;
+    let full_batch = rows.len() == effective_batch as usize;
+    let all_same_timestamp = result.rows_at_max_cursor >= u64::from(effective_batch);
 
     // Mixed full-batch: the batch is completely full but rows span more than one
     // timestamp. Advancing the cursor to max_cursor would silently discard any rows
@@ -538,110 +542,123 @@ pub(crate) async fn poll(
             // (e.g. a DESC sort slipped past validation). Trip the circuit breaker so
             // the operator sees a hard failure rather than silent data loss.
             return Err(Error::InvalidState);
-        } else {
-            let max_ts = result.max_cursor.as_deref().unwrap_or("unknown");
-            warn!(
-                "InfluxDB V3 source — full batch of {} rows has mixed timestamps; \
+        }
+        let max_ts = result.max_cursor.as_deref().unwrap_or("unknown");
+        warn!(
+            "InfluxDB V3 source — full batch of {} rows has mixed timestamps; \
                      emitting {} safe rows and advancing cursor to {} \
                      (rows at {} deferred to next poll)",
-                rows.len(),
-                safe_count,
-                penultimate,
-                max_ts,
-            );
-            let mut messages = result.messages;
-            messages.truncate(safe_count);
-            let msg_count = messages.len() as u64;
-            return Ok(PollResult {
-                messages,
-                new_state: V3State {
-                    last_timestamp: Some(penultimate),
-                    processed_rows: state.processed_rows + msg_count,
-                    effective_batch_size: base_batch,
-                    last_timestamp_row_offset: 0,
-                    stuck_cursor: None,
-                },
-                schema,
-                trip_circuit_breaker: false,
-                is_stuck: false,
-            });
+            rows.len(),
+            safe_count,
+            penultimate,
+            max_ts,
+        );
+        let mut messages = result.messages;
+        messages.truncate(safe_count);
+        let msg_count = messages.len() as u64;
+        return Ok(PollResult {
+            messages,
+            new_state: V3State {
+                last_timestamp: Some(penultimate),
+                processed_rows: state.processed_rows + msg_count,
+                effective_batch_size: base_batch,
+                last_timestamp_row_offset: 0,
+                stuck_cursor: None,
+            },
+            schema,
+            trip_circuit_breaker: false,
+            is_stuck: false,
+        });
+    }
+
+    if cap_factor > 0 && all_same_timestamp {
+        return Ok(stuck_poll(
+            state,
+            result,
+            schema,
+            base_batch,
+            effective_batch,
+            cap_factor,
+            rows.len(),
+        ));
+    }
+    Ok(finish_poll(state, result, schema, base_batch))
+}
+fn stuck_poll(
+    state: &V3State,
+    result: RowProcessingResult,
+    schema: Schema,
+    base_batch: u32,
+    effective_batch: u32,
+    cap_factor: u32,
+    row_count: usize,
+) -> PollResult {
+    if let Some(next_batch) = next_stuck_batch_size(effective_batch, base_batch, cap_factor) {
+        warn!(
+            "InfluxDB V3 source — all {} rows share timestamp {}; \
+                 inflating batch size {} → {} (cap={}×{}={})",
+            row_count,
+            result.max_cursor.as_deref().unwrap_or("unknown"),
+            effective_batch,
+            next_batch,
+            cap_factor,
+            base_batch,
+            base_batch.saturating_mul(cap_factor)
+        );
+        let msg_count = result.messages.len() as u64;
+        PollResult {
+            messages: result.messages,
+            new_state: V3State {
+                last_timestamp: state.last_timestamp.clone(),
+                processed_rows: state.processed_rows + msg_count,
+                effective_batch_size: next_batch,
+                // Accumulate across consecutive stuck polls: each poll sees a superset of previous
+                // rows (inflated batch), so the total already-seen count must grow cumulatively.
+                last_timestamp_row_offset: state
+                    .last_timestamp_row_offset
+                    .saturating_add(result.rows_at_max_cursor),
+                // Remember the stuck timestamp so an empty follow-up poll can
+                // advance the cursor to it rather than looping back to T0.
+                stuck_cursor: result.max_cursor,
+            },
+            schema,
+            trip_circuit_breaker: false,
+            is_stuck: true,
+        }
+    } else {
+        warn!(
+            "InfluxDB V3 source — stuck-timestamp cap reached at batch size {effective_batch}; \
+                 recording a circuit-breaker failure"
+        );
+        // Restart the next query at the base size instead of returning
+        // immediately to the cap. The caller applies the failure threshold.
+        // Do NOT update last_timestamp_row_offset on the trip path — no
+        // messages were emitted, so the offset tiebreaker is unchanged.
+        PollResult {
+            messages: vec![],
+            new_state: V3State {
+                last_timestamp: state.last_timestamp.clone(),
+                processed_rows: state.processed_rows,
+                effective_batch_size: base_batch,
+                last_timestamp_row_offset: state.last_timestamp_row_offset,
+                // Preserve the stuck timestamp so an empty follow-up poll
+                // after CB cooldown can advance the cursor past this point
+                // instead of staying at last_timestamp forever.
+                stuck_cursor: result.max_cursor,
+            },
+            schema,
+            trip_circuit_breaker: true,
+            is_stuck: false,
         }
     }
+}
 
-    // Stuck-timestamp detection: when the batch fills up entirely with rows all sharing
-    // the same max timestamp (rows_at_max_cursor >= effective_batch), there may be
-    // more rows at that timestamp beyond the LIMIT. The cursor cannot safely advance
-    // to that timestamp until all tied rows have been seen.
-    // A partial batch (rows.len() < effective_batch) means the server returned all
-    // available rows — the cursor can advance regardless of how many share the max timestamp.
-    // cap_factor == 0 disables detection entirely: cursor advances even on a full same-timestamp
-    // batch (consistent with open() skipping the $offset requirement when cap_factor == 0).
-    let stuck = cap_factor > 0 && all_same_timestamp;
-
-    if stuck {
-        return match next_stuck_batch_size(effective_batch, base_batch, cap_factor) {
-            Some(next_batch) => {
-                warn!(
-                    "InfluxDB V3 source — all {} rows share timestamp {}; \
-                     inflating batch size {} → {} (cap={}×{}={})",
-                    rows.len(),
-                    result.max_cursor.as_deref().unwrap_or("unknown"),
-                    effective_batch,
-                    next_batch,
-                    cap_factor,
-                    base_batch,
-                    base_batch.saturating_mul(cap_factor)
-                );
-                let msg_count = result.messages.len() as u64;
-                Ok(PollResult {
-                    messages: result.messages,
-                    new_state: V3State {
-                        last_timestamp: state.last_timestamp.clone(),
-                        processed_rows: state.processed_rows + msg_count,
-                        effective_batch_size: next_batch,
-                        // Accumulate across consecutive stuck polls: each poll sees a superset of previous
-                        // rows (inflated batch), so the total already-seen count must grow cumulatively.
-                        last_timestamp_row_offset: state
-                            .last_timestamp_row_offset
-                            .saturating_add(result.rows_at_max_cursor),
-                        // Remember the stuck timestamp so an empty follow-up poll can
-                        // advance the cursor to it rather than looping back to T0.
-                        stuck_cursor: result.max_cursor,
-                    },
-                    schema,
-                    trip_circuit_breaker: false,
-                    is_stuck: true,
-                })
-            }
-            None => {
-                warn!(
-                    "InfluxDB V3 source — stuck-timestamp cap reached at batch size {effective_batch}; \
-                     recording a circuit-breaker failure"
-                );
-                // Restart the next query at the base size instead of returning
-                // immediately to the cap. The caller applies the failure threshold.
-                // Do NOT update last_timestamp_row_offset on the trip path — no
-                // messages were emitted, so the offset tiebreaker is unchanged.
-                Ok(PollResult {
-                    messages: vec![],
-                    new_state: V3State {
-                        last_timestamp: state.last_timestamp.clone(),
-                        processed_rows: state.processed_rows,
-                        effective_batch_size: base_batch,
-                        last_timestamp_row_offset: state.last_timestamp_row_offset,
-                        // Preserve the stuck timestamp so an empty follow-up poll
-                        // after CB cooldown can advance the cursor past this point
-                        // instead of staying at last_timestamp forever.
-                        stuck_cursor: result.max_cursor,
-                    },
-                    schema,
-                    trip_circuit_breaker: true,
-                    is_stuck: false,
-                })
-            }
-        };
-    }
-
+fn finish_poll(
+    state: &V3State,
+    result: RowProcessingResult,
+    schema: Schema,
+    base_batch: u32,
+) -> PollResult {
     let old_dt = state.last_timestamp.as_deref().and_then(|s| {
         DateTime::parse_from_rfc3339(s)
             .ok()
@@ -672,7 +689,7 @@ pub(crate) async fn poll(
         // Count only actually emitted messages — on the pure-regression path
         // messages is vec![], so processed_rows must not include the suppressed rows.
         let processed_rows = state.processed_rows + messages.len() as u64;
-        return Ok(PollResult {
+        return PollResult {
             messages,
             new_state: V3State {
                 last_timestamp: state.last_timestamp.clone(),
@@ -684,7 +701,7 @@ pub(crate) async fn poll(
             schema,
             trip_circuit_breaker,
             is_stuck,
-        });
+        };
     }
 
     let processed_rows = state.processed_rows + result.messages.len() as u64;
@@ -727,16 +744,20 @@ pub(crate) async fn poll(
         stuck_cursor: None,
     };
 
-    Ok(PollResult {
+    PollResult {
         messages: result.messages,
         new_state,
         schema,
         trip_circuit_breaker: false,
         is_stuck: false,
-    })
+    }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Fixtures populate fresh rows with unique columns"
+)]
 mod tests {
     use super::*;
     use crate::common::{Row, RowContext};
@@ -1139,7 +1160,7 @@ mod tests {
         assert_eq!(result.messages.len(), 1);
         // V3 stores row values as serde_json::Value::String for string columns.
         // The payload must contain the raw string representation.
-        assert!(!result.messages[0].payload.is_empty());
+        assert_ne!(result.messages[0].payload, [] as [u8; 0]);
     }
 
     #[test]
@@ -1239,6 +1260,13 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::significant_drop_tightening,
+    reason = "Mock server tests examine captured requests under the guard, including failed queries"
+)]
 mod http_tests {
     use super::*;
     use axum::extract::Request;
@@ -1246,6 +1274,7 @@ mod http_tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use secrecy::SecretString;
+    use std::fmt::Write;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Mutex;
@@ -1341,7 +1370,7 @@ mod http_tests {
         )
         .await
         .unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, "");
     }
 
     /// V3-specific: 404 with body containing "database not found" must return
@@ -1363,7 +1392,7 @@ mod http_tests {
         )
         .await
         .unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, "");
     }
 
     /// Any other 404 body must NOT be swallowed — it is a permanent error.
@@ -1650,14 +1679,19 @@ mod http_tests {
         assert_eq!(state.last_timestamp_row_offset, 0);
     }
 
+    fn json_lines(timestamp: &str, count: usize) -> String {
+        (0..count).fold(String::new(), |mut lines, i| {
+            writeln!(lines, "{{\"time\":\"{timestamp}\",\"val\":{i}}}").unwrap();
+            lines
+        })
+    }
+
     #[tokio::test]
     async fn poll_detects_stuck_batch_and_doubles_batch_size() {
         // All batch_size rows share the same timestamp as the cursor → stuck.
         // Expected: no messages produced, effective_batch_size doubled.
         let t = "2024-01-01T00:00:00Z";
-        let jsonl: String = (0..10)
-            .map(|i| format!("{{\"time\":\"{t}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl: String = json_lines(t, 10);
         let app = Router::new().route(
             "/api/v3/query_sql",
             post(move || async move { (StatusCode::OK, jsonl) }),
@@ -1700,9 +1734,7 @@ mod http_tests {
         // cap_factor=1 is rejected by open(); minimum valid cap that causes an immediate trip
         // at the start of inflation is cap=2 with effective_batch already at cap.
         let t = "2024-01-01T00:00:00Z";
-        let jsonl: String = (0..20)
-            .map(|i| format!("{{\"time\":\"{t}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl: String = json_lines(t, 20);
         let app = Router::new().route(
             "/api/v3/query_sql",
             post(move || async move { (StatusCode::OK, jsonl) }),
@@ -2005,12 +2037,8 @@ mod http_tests {
         // resets to 0.
         let t0 = "2024-01-01T00:00:00Z";
         let t1 = "2024-01-01T00:00:01Z"; // strictly after t0
-        let jsonl_stuck: String = (0..10)
-            .map(|i| format!("{{\"time\":\"{t0}\",\"val\":{i}}}\n"))
-            .collect();
-        let jsonl_advance: String = (0..5)
-            .map(|i| format!("{{\"time\":\"{t1}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl_stuck: String = json_lines(t0, 10);
+        let jsonl_advance: String = json_lines(t1, 5);
 
         // First poll server: returns 10 rows at t0 (triggers stuck).
         let app1 = Router::new().route(
@@ -2175,9 +2203,7 @@ mod http_tests {
     async fn poll_stuck_batch_emits_messages() {
         let t0 = "2024-01-01T00:00:00Z";
         let t1 = "2024-01-01T00:00:01Z"; // strictly after cursor
-        let jsonl: String = (0..10)
-            .map(|i| format!("{{\"time\":\"{t1}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl: String = json_lines(t1, 10);
         let app = Router::new().route(
             "/api/v3/query_sql",
             post(move || async move { (StatusCode::OK, jsonl) }),
@@ -2215,16 +2241,14 @@ mod http_tests {
         assert!(!result.trip_circuit_breaker);
     }
 
-    /// Bug 2: when exactly batch_size rows exist at T1, poll 1 is stuck and poll 2
+    /// Bug 2: when exactly `batch_size` rows exist at T1, poll 1 is stuck and poll 2
     /// returns 0 rows at the inflated offset. Without the fix this livelocks because
     /// the cursor never advances past T0. The cursor must reach T1 after poll 2.
     #[tokio::test]
     async fn poll_livelock_resolved_when_empty_batch_follows_stuck() {
         let t0 = "2024-01-01T00:00:00Z";
         let t1 = "2024-01-01T00:00:01Z";
-        let jsonl_t1: String = (0..10)
-            .map(|i| format!("{{\"time\":\"{t1}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl_t1: String = json_lines(t1, 10);
         let cc = Arc::new(Mutex::new(0u32));
         let cc2 = cc.clone();
         let rows2 = jsonl_t1.clone();
@@ -2301,9 +2325,7 @@ mod http_tests {
         // cap_factor=2, batch_size=10 → cap=20. effective_batch=20 (= cap).
         // Return 20 rows all at t1: rows_at_max_cursor(20) >= effective_batch(20) → stuck.
         // next_stuck_batch_size(20, 10, 2) → 20 >= 20 → None → CB trips.
-        let jsonl: String = (0..20)
-            .map(|i| format!("{{\"time\":\"{t1}\",\"val\":{i}}}\n"))
-            .collect();
+        let jsonl: String = json_lines(t1, 20);
         let app = Router::new().route(
             "/api/v3/query_sql",
             post(move || async move { (StatusCode::OK, jsonl) }),

@@ -56,9 +56,9 @@ const ENDPOINT_ID_BYTES: usize = 16;
 /// A revoke reason rides the tombstone, and tombstones are never evicted,
 /// so an uncapped one is an authenticated caller writing to the state file
 /// without limit.
-pub(crate) const MAX_REVOKE_REASON_LEN: usize = 256;
+pub const MAX_REVOKE_REASON_LEN: usize = 256;
 
-pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
+pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
     if state.management_token.is_none() {
         info!(
             "Dynamic endpoint management is disabled for the {CONNECTOR_NAME} listener on {}: no management_token is configured",
@@ -86,7 +86,7 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
         // still read and parsed an unauthenticated request's JSON first, which
         // is not what the route tests below claim to prove.
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            state,
             require_management_token,
         ))
 }
@@ -100,6 +100,54 @@ async fn require_management_token(
         return response;
     }
     next.run(request).await
+}
+
+fn check_registration(
+    instance: &SharedState,
+    applied: MutationOutcome,
+    outcome: InsertOutcome,
+) -> Result<(), Response> {
+    let instance_id = instance.id;
+    if applied == MutationOutcome::Rejected {
+        warn!(
+            "Registration for {CONNECTOR_NAME} connector ID: {instance_id} would not project into a route table, refusing it"
+        );
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "route update failed",
+        ));
+    }
+    match outcome {
+        InsertOutcome::Inserted => {}
+        InsertOutcome::Collision => {
+            // 128 bits of entropy makes this unreachable in practice; refusing
+            // to overwrite is what keeps it from silently retargeting live
+            // traffic.
+            warn!(
+                "Generated a colliding endpoint id for {CONNECTOR_NAME} connector ID: {instance_id}, refusing the registration",
+                instance_id = instance.id
+            );
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "endpoint id collision",
+            ));
+        }
+        InsertOutcome::Full => {
+            // The real length, not the ceiling. A registry restored from TOML
+            // or a state file can sit above the cap, and reporting the cap
+            // told an operator the registry was a size it was not.
+            warn!(
+                "Registry for {CONNECTOR_NAME} connector ID: {instance_id} holds {held} endpoints against a {MAX_ENDPOINTS} ceiling with no reclaimable tombstones, refusing the registration",
+                instance_id = instance.id,
+                held = instance.registry().endpoints().count()
+            );
+            return Err(error_response(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "endpoint registry is full",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn register_endpoint(
@@ -136,7 +184,7 @@ async fn register_endpoint(
     // `auth_type: none` carrying a secret that this path refused.
     if let Err(reason) = admit_endpoint(
         request.auth_type,
-        &request.auth_secret,
+        request.auth_secret.as_ref(),
         &request.hmac_header,
         &request.hmac_prefix,
         request.expires_at,
@@ -183,38 +231,8 @@ async fn register_endpoint(
         // the lock, and stays the authority.
         |_candidate| RouteTable::claims_foreign_id(&instances, instance_id, &endpoint_id).is_ok(),
     );
-    if applied == MutationOutcome::Rejected {
-        warn!(
-            "Registration for {CONNECTOR_NAME} connector ID: {instance_id} would not project into a route table, refusing it"
-        );
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "route update failed");
-    }
-    match outcome {
-        InsertOutcome::Inserted => {}
-        InsertOutcome::Collision => {
-            // 128 bits of entropy makes this unreachable in practice; refusing
-            // to overwrite is what keeps it from silently retargeting live
-            // traffic.
-            warn!(
-                "Generated a colliding endpoint id for {CONNECTOR_NAME} connector ID: {instance_id}, refusing the registration",
-                instance_id = instance.id
-            );
-            return error_response(StatusCode::CONFLICT, "endpoint id collision");
-        }
-        InsertOutcome::Full => {
-            // The real length, not the ceiling. A registry restored from TOML
-            // or a state file can sit above the cap, and reporting the cap
-            // told an operator the registry was a size it was not.
-            warn!(
-                "Registry for {CONNECTOR_NAME} connector ID: {instance_id} holds {held} endpoints against a {MAX_ENDPOINTS} ceiling with no reclaimable tombstones, refusing the registration",
-                instance_id = instance.id,
-                held = instance.registry().endpoints().count()
-            );
-            return error_response(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "endpoint registry is full",
-            );
-        }
+    if let Err(response) = check_registration(&instance, applied, outcome) {
+        return response;
     }
     warn_if_poll_cannot_forward(&instance, "Registered", endpoint_id.as_str());
     if let Some(failure) = republish(&state).await {
@@ -542,12 +560,16 @@ async fn republish_or_close(state: &ServerState) -> Option<Response> {
 
 fn summary_response(instance: &Arc<SharedState>, endpoint_id: &str) -> Response {
     let registry = instance.registry();
-    match registry.endpoint(endpoint_id) {
-        Some(endpoint) => Json(EndpointSummary::new(instance, endpoint)).into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "not found"),
-    }
+    registry.endpoint(endpoint_id).map_or_else(
+        || error_response(StatusCode::NOT_FOUND, "not found"),
+        |endpoint| Json(EndpointSummary::new(instance, endpoint)).into_response(),
+    )
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "Encoding 16 bytes always gives a valid 32-character lowercase hexadecimal endpoint ID"
+)]
 fn generate_endpoint_id() -> EndpointId {
     let bytes: [u8; ENDPOINT_ID_BYTES] = rand::rng().random();
     hex::encode(bytes)
@@ -623,7 +645,7 @@ impl EndpointSummary {
                 (Some(*revoked_at), Some(reason.clone()))
             }
         };
-        EndpointSummary {
+        Self {
             endpoint_id: endpoint.endpoint_id.clone(),
             instance: instance.instance_name.clone(),
             state: endpoint.state.as_str(),
@@ -644,6 +666,10 @@ impl EndpointSummary {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Fixtures exercise state transitions and check the resulting routes and responses"
+)]
 mod tests {
     use super::*;
     use crate::HttpSource;
@@ -674,7 +700,7 @@ mod tests {
             let mut source = HttpSource::new(1, config, None);
             source.open().await.expect("open must succeed");
             crate::server::serve_routes(&source.shared).await;
-            Fixture {
+            Self {
                 source,
                 public,
                 admin,

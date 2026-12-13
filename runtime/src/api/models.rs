@@ -59,7 +59,7 @@ pub struct TransformResponse {
 
 impl From<SinkInfo> for SinkInfoResponse {
     fn from(sink: SinkInfo) -> Self {
-        SinkInfoResponse {
+        Self {
             id: sink.id,
             key: sink.key,
             name: sink.name,
@@ -74,7 +74,7 @@ impl From<SinkInfo> for SinkInfoResponse {
 
 impl From<SourceInfo> for SourceInfoResponse {
     fn from(source: SourceInfo) -> Self {
-        SourceInfoResponse {
+        Self {
             id: source.id,
             key: source.key,
             name: source.name,

@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Elasticsearch polling and recovery tests.
+
+#![expect(
+    unused_results,
+    clippy::unwrap_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod elasticsearch_source;
 mod fixtures;
 

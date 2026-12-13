@@ -354,7 +354,8 @@ api_key = "" # Optional API key for authentication to be passed as `api-key` hea
 # Enabling this with the shipped allowed_origins = ["*"] lets any page the
 # operator visits read these endpoints cross-origin, whatever address is bound.
 # Pin the origins you own, or set api_key, before turning it on.
-# "*" is honored only as the first entry; anywhere else it panics at startup.
+# Put "*" first to allow all origins. A wildcard after a specific origin fails startup.
+# With allow_credentials = true, use explicit origins and headers.
 enabled = false
 allowed_methods = ["GET", "POST", "PUT", "DELETE"]
 allowed_origins = ["*"]
@@ -472,6 +473,9 @@ Currently, it does expose the following endpoints:
 - `GET /sources/{key}/configs/plugin`: source plugin config, including the optional `format` query parameter to specify the config format.
 - `POST /sources/{key}/restart`: stop the source and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
 - `GET /sources/{key}/transforms`: source transforms to be applied to the fields.
+
+If the connector exists but the requested configuration version does not, the API returns
+`404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

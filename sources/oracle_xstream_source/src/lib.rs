@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Streams Oracle changes from an `XStream` outbound server.
+
 mod config;
 mod event;
 mod oci;
@@ -53,6 +55,7 @@ const HEADER_OPERATION: &str = "op";
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
 
+/// Stages committed Oracle changes until the runtime acknowledges the batch.
 pub struct OracleSource {
     id: u32,
     config: Arc<OracleSourceConfig>,
@@ -94,6 +97,8 @@ struct Staged {
 }
 
 impl OracleSource {
+    /// Restores the last acknowledged position, or starts at the outbound server position.
+    #[must_use]
     pub fn new(id: u32, config: OracleSourceConfig, state: Option<ConnectorState>) -> Self {
         let state_given = state.is_some();
         let restored = state
@@ -105,8 +110,7 @@ impl OracleSource {
                     restored
                         .last_acked_position
                         .as_deref()
-                        .map(hex::encode_upper)
-                        .unwrap_or_else(|| "none".to_owned())
+                        .map_or_else(|| "none".to_owned(), hex::encode_upper)
                 );
             });
         let fresh = State::new(&config.outbound_server);
@@ -162,6 +166,10 @@ impl OracleSource {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "The slot stays locked until the session is taken"
+    )]
     async fn take_session(&self) -> Result<BoxedStream, Error> {
         if let Some(session) = self.session.lock().await.take() {
             return Ok(session);
@@ -279,7 +287,7 @@ impl OracleSource {
     }
 
     async fn try_open(&mut self) -> Result<(), Error> {
-        self.settings()?;
+        let _: &Settings = self.settings()?;
         self.validate_state()?;
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
@@ -306,14 +314,14 @@ impl OracleSource {
         })
         .await;
         match outcome {
-            Ok((session, Ok(()))) => *self.session.lock().await = Some(session),
-            Ok((session, Err(error))) => {
+            Ok((updated, Ok(()))) => *self.session.lock().await = Some(updated),
+            Ok((failed, Err(error))) => {
                 warn!(
                     "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
                      Oracle keeps the redo until a later acknowledgement moves it: {error}",
                     self.id
                 );
-                drop_blocking(session).await;
+                drop_blocking(failed).await;
             }
             Err(error) => warn!("{CONNECTOR_NAME} ID: {} {error}", self.id),
         }
@@ -339,6 +347,10 @@ impl Source for OracleSource {
         opened
     }
 
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "The session slot stays locked through disposal of a failed session"
+    )]
     async fn poll(&self) -> Result<ProducedMessages, Error> {
         let settings = self.settings()?;
         if let Some(staged) = self.staged.lock().await.as_ref() {
@@ -366,7 +378,7 @@ impl Source for OracleSource {
         let receiving = Arc::clone(&self.receiving).lock_owned().await;
         let slot = Arc::clone(&self.session);
         let (reply, result) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
+        drop(tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
             let outcome = drain_batch(session.as_mut(), limits, &filter);
@@ -376,8 +388,8 @@ impl Source for OracleSource {
             if outcome.is_ok() {
                 *slot.blocking_lock() = Some(session);
             }
-            let _ = reply.send(outcome);
-        });
+            drop(reply.send(outcome));
+        }));
         let outcome = result.await.unwrap_or_else(|_| {
             Err(StreamError::Protocol(
                 "the receive task ended without a result".to_owned(),
@@ -411,10 +423,10 @@ impl Source for OracleSource {
                             "{CONNECTOR_NAME} ID: {} could not stage a batch and will stop after this empty batch is acknowledged: {error}",
                             self.id
                         );
-                        if let Some(session) = self.session.lock().await.take() {
-                            drop_blocking(session).await;
+                        if let Some(failed) = self.session.lock().await.take() {
+                            drop_blocking(failed).await;
                         }
-                        self.fatal.lock().await.get_or_insert(error);
+                        let _: &mut Error = self.fatal.lock().await.get_or_insert(error);
                         return Ok(produced(Vec::new(), None));
                     }
                 };
@@ -440,6 +452,10 @@ impl Source for OracleSource {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "The fatal status is read while processing the acknowledgement"
+    )]
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
         match result {
             SourceBatchResult::Ack => {
@@ -469,6 +485,11 @@ impl Source for OracleSource {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        clippy::significant_drop_tightening,
+        reason = "Shutdown serializes detach and the final state report"
+    )]
     async fn close(&mut self) -> Result<(), Error> {
         let Ok(_no_receive_in_flight) = timeout(self.close_wait, self.receiving.lock()).await
         else {
@@ -483,7 +504,7 @@ impl Source for OracleSource {
             match blocking("detach", move || session.detach()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    warn!("Detach of {CONNECTOR_NAME} ID: {} failed: {error}", self.id)
+                    warn!("Detach of {CONNECTOR_NAME} ID: {} failed: {error}", self.id);
                 }
                 Err(error) => warn!("{CONNECTOR_NAME} ID: {} {error}", self.id),
             }
@@ -497,7 +518,10 @@ impl Source for OracleSource {
     }
 }
 
-fn produced(messages: Vec<ProducedMessage>, state: Option<ConnectorState>) -> ProducedMessages {
+const fn produced(
+    messages: Vec<ProducedMessage>,
+    state: Option<ConnectorState>,
+) -> ProducedMessages {
     ProducedMessages {
         schema: Schema::Json,
         messages,
@@ -547,6 +571,11 @@ async fn drop_blocking(session: BoxedStream) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "Each case sets up a source and checks its state after polling"
+)]
 mod tests {
     use super::*;
     use crate::stream::testing::{ProcessedPositions, ScriptedStream, commit, ddl, insert};

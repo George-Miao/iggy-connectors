@@ -111,8 +111,7 @@ impl TestFixture for InfluxDbSourceFixture {
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let default_flux = format!(
-            r#"from(bucket:"{b}") |> range(start: -1h) |> filter(fn: (r) => r._time > time(v: "$cursor")) |> sort(columns: ["_time"]) |> limit(n: $limit)"#,
-            b = INFLUXDB_BUCKET,
+            r#"from(bucket:"{INFLUXDB_BUCKET}") |> range(start: -1h) |> filter(fn: (r) => r._time > time(v: "$cursor")) |> sort(columns: ["_time"]) |> limit(n: $limit)"#,
         );
 
         let payload_format = self

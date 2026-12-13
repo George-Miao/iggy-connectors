@@ -41,6 +41,33 @@ use reqwest::Client;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/benchmark.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_known_connectors_when_version_is_missing_should_return_not_found(
+    harness: &TestHarness,
+) {
+    let api = harness
+        .connectors_runtime()
+        .expect("connectors runtime")
+        .http_url();
+    let client = Client::new();
+    for (path, code) in [
+        ("sinks/stdout_bench", "sink_config_not_found"),
+        ("sources/random_bench", "source_config_not_found"),
+    ] {
+        let response = client
+            .get(format!("{api}/{path}/configs/1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], code, "{path}: {body}");
+    }
+}
+
 async fn assert_runtime_healthy(http_client: &Client, api_address: &str) {
     let response = http_client
         .get(format!("{api_address}/health"))

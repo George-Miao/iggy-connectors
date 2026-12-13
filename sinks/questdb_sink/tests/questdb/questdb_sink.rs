@@ -39,11 +39,11 @@ use crate::fixtures::{
     QuestDbSinkTypedNumbersFixture, QuestDbSinkWindowedFixture,
 };
 
-fn message(id: u128, payload: serde_json::Value) -> IggyMessage {
+fn message(id: u128, payload: &serde_json::Value) -> IggyMessage {
     IggyMessage::builder()
         .id(id)
         .payload(Bytes::from(
-            serde_json::to_vec(&payload).expect("Failed to serialize"),
+            serde_json::to_vec(payload).expect("Failed to serialize"),
         ))
         .build()
         .expect("Failed to build message")
@@ -73,8 +73,13 @@ async fn given_json_messages_when_consumed_should_write_rows(
     harness: &TestHarness,
     fixture: QuestDbSinkFixture,
 ) {
-    let messages = (1..=TEST_MESSAGE_COUNT as u32)
-        .map(|i| message(i as u128, json!({"sensor_id": i, "temp": 20.0 + i as f64})))
+    let messages = (1..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
+        .map(|i| {
+            message(
+                u128::from(i),
+                &json!({"sensor_id": i, "temp": 20.0 + f64::from(i)}),
+            )
+        })
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
 
@@ -97,7 +102,7 @@ async fn given_typed_payload_when_consumed_should_map_questdb_column_types(
         &harness.root_client().await.unwrap(),
         vec![message(
             1,
-            json!({
+            &json!({
                 "side": "buy",
                 "price": 2615.54,
                 "amount": 7,
@@ -180,7 +185,7 @@ async fn given_uuid_column_when_consumed_should_round_trip_canonical_form(
     let expected = "123e4567-e89b-12d3-a456-426614174000";
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"side": "buy", "trade_id": expected}))],
+        vec![message(1, &json!({"side": "buy", "trade_id": expected}))],
     )
     .await;
 
@@ -204,7 +209,7 @@ async fn given_nested_numeric_arrays_when_consumed_should_preserve_values(
         &harness.root_client().await.unwrap(),
         vec![message(
             1,
-            json!({"side": "buy", "embedding": [1.5, 2.5, 3.5]}),
+            &json!({"side": "buy", "embedding": [1.5, 2.5, 3.5]}),
         )],
     )
     .await;
@@ -229,7 +234,7 @@ async fn given_integer_array_when_consumed_should_widen_to_double_array(
     let fixture = &fixture.0;
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"side": "buy", "embedding": [1, 2, 3]}))],
+        vec![message(1, &json!({"side": "buy", "embedding": [1, 2, 3]}))],
     )
     .await;
 
@@ -258,9 +263,9 @@ async fn given_invalid_record_in_batch_when_consumed_should_write_the_rest(
     send(
         &harness.root_client().await.unwrap(),
         vec![
-            message(1, json!({"side": "buy", "price": 1.0, "trade_id": "123e4567-e89b-12d3-a456-426614174000"})),
-            message(2, json!({"side": "sell", "price": 2.0, "trade_id": "definitely-not-a-uuid"})),
-            message(3, json!({"side": "buy", "price": 3.0, "trade_id": "00000000-0000-0000-0000-000000000002"})),
+            message(1, &json!({"side": "buy", "price": 1.0, "trade_id": "123e4567-e89b-12d3-a456-426614174000"})),
+            message(2, &json!({"side": "sell", "price": 2.0, "trade_id": "definitely-not-a-uuid"})),
+            message(3, &json!({"side": "buy", "price": 3.0, "trade_id": "00000000-0000-0000-0000-000000000002"})),
         ],
     )
     .await;
@@ -318,8 +323,8 @@ async fn given_the_default_when_consumed_should_write_both_mixed_records(
     send(
         &harness.root_client().await.unwrap(),
         vec![
-            message(1, json!({"sensor_id": 1, "temp": 20})),
-            message(2, json!({"sensor_id": 2, "temp": 20.5})),
+            message(1, &json!({"sensor_id": 1, "temp": 20})),
+            message(2, &json!({"sensor_id": 2, "temp": 20.5})),
         ],
     )
     .await;
@@ -356,7 +361,7 @@ async fn given_a_declared_table_when_consumed_should_coerce_both_number_directio
         &harness.root_client().await.unwrap(),
         vec![message(
             1,
-            json!({"measured": 7, "counted": 42, "big": past_precision}),
+            &json!({"measured": 7, "counted": 42, "big": past_precision}),
         )],
     )
     .await;
@@ -421,7 +426,7 @@ async fn given_integer_columns_when_consumed_should_keep_the_declared_column_exa
     let exact = 9_007_199_254_740_993i64;
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"amount": exact, "price": 1.5}))],
+        vec![message(1, &json!({"amount": exact, "price": 1.5}))],
     )
     .await;
 
@@ -458,8 +463,8 @@ async fn given_many_conflicting_records_when_consumed_should_write_every_other_o
     for i in 0..total {
         let temp = if i % 2 == 0 { json!(20) } else { json!(20.5) };
         messages.push(message(
-            (i + 1) as u128,
-            json!({"sensor_id": i, "temp": temp}),
+            u128::from(i + 1),
+            &json!({"sensor_id": i, "temp": temp}),
         ));
     }
     send(&harness.root_client().await.unwrap(), messages).await;
@@ -478,7 +483,9 @@ async fn given_many_conflicting_records_when_consumed_should_write_every_other_o
     ids.sort_unstable();
     assert_eq!(
         ids,
-        (0..total as i64).filter(|i| i % 2 == 0).collect::<Vec<_>>(),
+        (0..i64::from(total))
+            .filter(|i| i % 2 == 0)
+            .collect::<Vec<_>>(),
         "the surviving records must be exactly the ones that agree on the type"
     );
 }
@@ -500,11 +507,11 @@ async fn given_rejected_record_before_a_conflicting_one_when_consumed_should_wri
     send(
         &harness.root_client().await.unwrap(),
         vec![
-            message(1, json!({"sensor_id": 1, "temp": 20.5})),
-            message(2, json!({"bad.name": 1})),
-            message(3, json!({"sensor_id": 3, "temp": 21})),
-            message(4, json!({"sensor_id": 4, "temp": 22.5})),
-            message(5, json!({"sensor_id": 5, "temp": 23.5})),
+            message(1, &json!({"sensor_id": 1, "temp": 20.5})),
+            message(2, &json!({"bad.name": 1})),
+            message(3, &json!({"sensor_id": 3, "temp": 21})),
+            message(4, &json!({"sensor_id": 4, "temp": 22.5})),
+            message(5, &json!({"sensor_id": 5, "temp": 23.5})),
         ],
     )
     .await;
@@ -543,10 +550,10 @@ async fn given_record_whose_column_type_conflicts_when_consumed_should_write_the
     send(
         &harness.root_client().await.unwrap(),
         vec![
-            message(1, json!({"sensor_id": 1, "temp": 20.5})),
-            message(2, json!({"sensor_id": 2, "temp": 21})),
-            message(3, json!({"sensor_id": 3, "temp": 22.5})),
-            message(4, json!({"sensor_id": 4, "temp": 23.5})),
+            message(1, &json!({"sensor_id": 1, "temp": 20.5})),
+            message(2, &json!({"sensor_id": 2, "temp": 21})),
+            message(3, &json!({"sensor_id": 3, "temp": 22.5})),
+            message(4, &json!({"sensor_id": 4, "temp": 23.5})),
         ],
     )
     .await;
@@ -579,7 +586,7 @@ async fn given_payload_timestamp_source_when_consumed_should_use_the_field(
     let event_time = 1_788_523_200_000_000i64;
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"event_time": event_time, "price": 1.5}))],
+        vec![message(1, &json!({"event_time": event_time, "price": 1.5}))],
     )
     .await;
 
@@ -618,7 +625,12 @@ async fn given_bulk_messages_when_consumed_should_write_every_row(
 ) {
     let bulk_count = 500usize;
     let messages = (0..bulk_count)
-        .map(|i| message((i + 1) as u128, json!({"seq": i, "value": i as f64 * 1.5})))
+        .map(|i| {
+            message(
+                (i + 1) as u128,
+                &json!({"seq": i, "value": f64::from(u32::try_from(i).unwrap()) * 1.5}),
+            )
+        })
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
 
@@ -640,7 +652,7 @@ async fn given_store_and_forward_when_consumed_should_persist_a_slot_and_write_r
     send(
         &harness.root_client().await.unwrap(),
         (1..=5u32)
-            .map(|i| message(i as u128, json!({"seq": i})))
+            .map(|i| message(u128::from(i), &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -670,7 +682,7 @@ async fn given_questdb_outage_when_consumed_should_buffer_and_replay_on_recovery
     send(
         &client,
         (1..=5u32)
-            .map(|i| message(i as u128, json!({"seq": i})))
+            .map(|i| message(u128::from(i), &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -686,7 +698,7 @@ async fn given_questdb_outage_when_consumed_should_buffer_and_replay_on_recovery
     send(
         &client,
         (6..=15u32)
-            .map(|i| message(i as u128, json!({"seq": i})))
+            .map(|i| message(u128::from(i), &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -731,7 +743,7 @@ async fn given_batch_size_below_message_count_when_consumed_should_write_every_c
     send(
         &harness.root_client().await.unwrap(),
         (0..total)
-            .map(|i| message((i + 1) as u128, json!({"seq": i})))
+            .map(|i| message((i + 1) as u128, &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -780,7 +792,7 @@ async fn given_many_rejections_across_chunks_when_consumed_should_write_every_va
                 } else {
                     json!({"seq": i, "SEQ": i})
                 };
-                message((i + 1) as u128, payload)
+                message((i + 1) as u128, &payload)
             })
             .collect(),
     )
@@ -802,7 +814,7 @@ async fn given_many_rejections_across_chunks_when_consumed_should_write_every_va
         seqs,
         (0..total)
             .filter(|i| i % 2 == 0)
-            .map(|i| i as f64)
+            .map(|i| f64::from(u32::try_from(i).unwrap()))
             .collect::<Vec<_>>()
     );
 
@@ -843,7 +855,7 @@ async fn given_origin_timestamp_source_when_consumed_should_stamp_from_the_produ
     let fixture = &fixture.0;
     // 2026-09-04T12:00:00Z in microseconds, the instant the payload test uses.
     let origin = 1_788_523_200_000_000u64;
-    let mut sent = message(1, json!({"price": 1.5}));
+    let mut sent = message(1, &json!({"price": 1.5}));
     sent.header.origin_timestamp = origin;
     send(&harness.root_client().await.unwrap(), vec![sent]).await;
 
@@ -880,7 +892,7 @@ async fn given_server_timestamp_source_when_consumed_should_let_questdb_stamp_ro
     let before = IggyTimestamp::now().to_utc_string("%Y-%m-%dT%H:%M:%S");
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"seq": 1}))],
+        vec![message(1, &json!({"seq": 1}))],
     )
     .await;
 
@@ -1099,8 +1111,8 @@ async fn given_local_durable_acks_on_an_adaptive_commit_server_when_consumed_sho
     // is in the log: the sink confirms each acknowledged flush, and warns
     // about a flush still unacknowledged after `flush_timeout`.
     let fixture = &fixture.0;
-    let messages = (1..=TEST_MESSAGE_COUNT as u32)
-        .map(|i| message(i as u128, json!({"seq": i})))
+    let messages = (1..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
+        .map(|i| message(u128::from(i), &json!({"seq": i})))
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
 
@@ -1139,7 +1151,10 @@ async fn given_a_timestamp_payload_field_and_delete_fields_when_consumed_should_
     // tells users to remove the field with `delete_fields`, which this proves.
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"timestamp": "2026-09-04", "price": 1.5}))],
+        vec![message(
+            1,
+            &json!({"timestamp": "2026-09-04", "price": 1.5}),
+        )],
     )
     .await;
 
@@ -1171,7 +1186,7 @@ async fn given_a_reserved_payload_field_and_delete_fields_when_consumed_should_w
     // remove the field with `delete_fields`, which this proves.
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"iggy_stream": "spoofed", "price": 1.5}))],
+        vec![message(1, &json!({"iggy_stream": "spoofed", "price": 1.5}))],
     )
     .await;
 
@@ -1205,7 +1220,10 @@ async fn given_a_table_with_another_designated_timestamp_when_consumed_should_ke
     let fixture = &fixture.0;
     send(
         &harness.root_client().await.unwrap(),
-        vec![message(1, json!({"timestamp": "2026-09-04", "price": 1.5}))],
+        vec![message(
+            1,
+            &json!({"timestamp": "2026-09-04", "price": 1.5}),
+        )],
     )
     .await;
 
@@ -1274,7 +1292,7 @@ async fn given_dedup_table_when_duplicates_delivered_should_collapse_to_one_row(
         (0..10u32)
             .map(|i| {
                 json!({
-                    "event_time": 1_788_523_200_000_000i64 + i as i64,
+                    "event_time": 1_788_523_200_000_000i64 + i64::from(i),
                     "seq": i,
                     "revision": revision,
                 })
@@ -1287,7 +1305,7 @@ async fn given_dedup_table_when_duplicates_delivered_should_collapse_to_one_row(
         rows(1)
             .iter()
             .enumerate()
-            .map(|(i, row)| message((i + 1) as u128, row.clone()))
+            .map(|(i, row)| message((i + 1) as u128, row))
             .collect(),
     )
     .await;
@@ -1300,7 +1318,7 @@ async fn given_dedup_table_when_duplicates_delivered_should_collapse_to_one_row(
         rows(2)
             .iter()
             .enumerate()
-            .map(|(i, row)| message((i + 100) as u128, row.clone()))
+            .map(|(i, row)| message((i + 100) as u128, row))
             .collect(),
     )
     .await;
@@ -1343,7 +1361,7 @@ async fn given_large_payloads_when_consumed_should_write_every_row(
     send(
         &harness.root_client().await.unwrap(),
         (0..count)
-            .map(|i| message((i + 1) as u128, json!({"seq": i, "blob": blob})))
+            .map(|i| message((i + 1) as u128, &json!({"seq": i, "blob": blob})))
             .collect(),
     )
     .await;
@@ -1367,7 +1385,7 @@ async fn given_a_terminal_server_rejection_when_consumed_should_fail_the_batch_a
 
     send(
         &client,
-        vec![message(2, json!({"reading": 2.5, "label": 7}))],
+        vec![message(2, &json!({"reading": 2.5, "label": 7}))],
     )
     .await;
     fixture
@@ -1397,11 +1415,12 @@ async fn given_a_failed_chunk_when_consumed_at_most_once_should_end_the_batch_an
     let fixture = &fixture.0;
     let client = harness.root_client().await.unwrap();
     let mut messages = vec![
-        message(1, json!({"reading": 1.5, "label": "not a number"})),
-        message(2, json!({"reading": 2.5})),
+        message(1, &json!({"reading": 1.5, "label": "not a number"})),
+        message(2, &json!({"reading": 2.5})),
     ];
-    messages
-        .extend((3..=6u32).map(|id| message(u128::from(id), json!({"reading": 0.5, "label": id}))));
+    messages.extend(
+        (3..=6u32).map(|id| message(u128::from(id), &json!({"reading": 0.5, "label": id}))),
+    );
     send(&client, messages).await;
 
     let needle = "not attempted, because an earlier chunk of this batch failed";
@@ -1426,7 +1445,7 @@ async fn given_a_failed_chunk_when_consumed_at_most_once_should_end_the_batch_an
     // The next batch lands, and no row of the failed batch does.
     send(
         &client,
-        vec![message(7, json!({"reading": 7.5, "label": 7}))],
+        vec![message(7, &json!({"reading": 7.5, "label": 7}))],
     )
     .await;
     fixture
@@ -1456,7 +1475,7 @@ async fn given_store_and_forward_and_a_terminal_server_rejection_when_consumed_s
 
     send(
         &client,
-        vec![message(2, json!({"reading": 2.5, "label": 7}))],
+        vec![message(2, &json!({"reading": 2.5, "label": 7}))],
     )
     .await;
     // The next batch fails behind the replayed frame. Its log line is what an
@@ -1492,7 +1511,10 @@ async fn send_record_the_server_refuses(harness: &TestHarness) -> IggyClient {
     let client = harness.root_client().await.unwrap();
     send(
         &client,
-        vec![message(1, json!({"reading": 1.5, "label": "not a number"}))],
+        vec![message(
+            1,
+            &json!({"reading": 1.5, "label": "not a number"}),
+        )],
     )
     .await;
     let logs = wait_for_runtime_log(harness, "connection ended on a terminal error").await;
@@ -1532,8 +1554,8 @@ async fn given_a_chunk_split_into_windows_when_consumed_should_acknowledge_every
     // for an acknowledgement. Every row has to land, and the chunk has to be
     // confirmed with no window left unacknowledged.
     let fixture = &fixture.0;
-    let messages = (1..=TEST_MESSAGE_COUNT as u32)
-        .map(|i| message(i as u128, json!({"seq": i})))
+    let messages = (1..=u32::try_from(TEST_MESSAGE_COUNT).unwrap())
+        .map(|i| message(u128::from(i), &json!({"seq": i})))
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
 
@@ -1547,7 +1569,7 @@ async fn given_a_chunk_split_into_windows_when_consumed_should_acknowledge_every
     assert_eq!(
         seqs,
         (1..=TEST_MESSAGE_COUNT)
-            .map(|i| i as f64)
+            .map(|i| f64::from(u32::try_from(i).unwrap()))
             .collect::<Vec<_>>()
     );
     wait_for_runtime_log(harness, "QuestDB acknowledged at ack_level ok").await;
@@ -1584,7 +1606,7 @@ async fn given_at_least_once_when_questdb_stalls_should_deliver_every_message_on
     send(
         &client,
         (1..=5u32)
-            .map(|i| message(i as u128, json!({"seq": i})))
+            .map(|i| message(u128::from(i), &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -1594,7 +1616,7 @@ async fn given_at_least_once_when_questdb_stalls_should_deliver_every_message_on
     send(
         &client,
         (6..=15u32)
-            .map(|i| message(i as u128, json!({"seq": i})))
+            .map(|i| message(u128::from(i), &json!({"seq": i})))
             .collect(),
     )
     .await;
@@ -1628,10 +1650,10 @@ async fn given_at_least_once_when_questdb_stalls_should_deliver_every_message_on
 fn messages_with_an_oversized_third() -> Vec<IggyMessage> {
     let wide = "x".repeat(OVERSIZED_FRAME_CAP as usize * 2);
     vec![
-        message(1, json!({"seq": 1})),
-        message(2, json!({"seq": 2})),
-        message(3, json!({"seq": 3, "blob": wide})),
-        message(4, json!({"seq": 4})),
+        message(1, &json!({"seq": 1})),
+        message(2, &json!({"seq": 2})),
+        message(3, &json!({"seq": 3, "blob": wide})),
+        message(4, &json!({"seq": 4})),
     ]
 }
 
@@ -1737,7 +1759,7 @@ async fn given_a_frame_cap_below_max_flush_bytes_when_written_at_least_once_shou
     let fixture = &fixture.0;
     let blob = "x".repeat(OVERSIZED_FRAME_CAP as usize / 4);
     let messages = (1..=12u32)
-        .map(|seq| message(u128::from(seq), json!({"seq": seq, "blob": blob})))
+        .map(|seq| message(u128::from(seq), &json!({"seq": seq, "blob": blob})))
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
 
@@ -1790,7 +1812,7 @@ async fn given_a_frame_cap_below_max_flush_bytes_and_a_rejected_record_when_writ
             } else {
                 json!({"seq": seq, "blob": blob})
             };
-            message(u128::from(seq), payload)
+            message(u128::from(seq), &payload)
         })
         .collect();
     send(&harness.root_client().await.unwrap(), messages).await;
@@ -1838,16 +1860,16 @@ async fn given_at_least_once_when_a_record_is_rejected_should_write_the_rows_bef
         vec![
             message(
                 1,
-                json!({"seq": 1, "trade_id": "123e4567-e89b-12d3-a456-426614174000"}),
+                &json!({"seq": 1, "trade_id": "123e4567-e89b-12d3-a456-426614174000"}),
             ),
             message(
                 2,
-                json!({"seq": 2, "trade_id": "00000000-0000-0000-0000-000000000002"}),
+                &json!({"seq": 2, "trade_id": "00000000-0000-0000-0000-000000000002"}),
             ),
-            message(3, json!({"seq": 3, "trade_id": "definitely-not-a-uuid"})),
+            message(3, &json!({"seq": 3, "trade_id": "definitely-not-a-uuid"})),
             message(
                 4,
-                json!({"seq": 4, "trade_id": "00000000-0000-0000-0000-000000000004"}),
+                &json!({"seq": 4, "trade_id": "00000000-0000-0000-0000-000000000004"}),
             ),
         ],
     )

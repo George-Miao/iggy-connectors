@@ -17,6 +17,7 @@
 
 use crate::{Error, Payload, Schema, StreamEncoder};
 
+/// Encodes messages as raw bytes.
 pub struct RawStreamEncoder;
 
 impl StreamEncoder for RawStreamEncoder {
@@ -27,7 +28,11 @@ impl StreamEncoder for RawStreamEncoder {
     fn encode(&self, payload: Payload) -> Result<Vec<u8>, Error> {
         match payload {
             Payload::Raw(value) => Ok(value),
-            _ => Err(Error::InvalidPayloadType),
+            Payload::Json(_)
+            | Payload::Text(_)
+            | Payload::Proto(_)
+            | Payload::FlatBuffer(_)
+            | Payload::Avro(_) => Err(Error::InvalidPayloadType),
         }
     }
 }

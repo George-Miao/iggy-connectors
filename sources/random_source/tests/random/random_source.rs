@@ -235,5 +235,5 @@ async fn wait_for_source_error_after(http: &Client, api_url: &str, previous_erro
         }
     })
     .await
-    .expect("random source did not report a state-save failure")
+    .expect("random source did not report a state-save failure");
 }

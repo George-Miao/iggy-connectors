@@ -112,7 +112,7 @@ async fn given_a_proto_convert_transform_when_the_sink_consumes_should_index_the
         assert!(
             hit.source
                 .get("amount")
-                .and_then(|value| value.as_f64())
+                .and_then(serde_json::Value::as_f64)
                 .is_some(),
             "amount must be indexed as a number, got {}",
             hit.source

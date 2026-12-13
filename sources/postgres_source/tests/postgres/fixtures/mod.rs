@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use iggy_connector_testing::TestMessage;
+use sqlx::{Pool, Postgres};
+
 mod cdc;
 mod source;
 
@@ -26,3 +29,22 @@ pub use source::{
     PostgresSourceNonUniqueCleanupFixture, PostgresSourceNonUniqueTrackingFixture,
     PostgresSourceNumericTrackingFixture, PostgresSourceTextKeyFixture,
 };
+
+async fn insert_message(pool: &Pool<Postgres>, table: &str, row: &TestMessage) {
+    let id = i32::try_from(row.id).unwrap();
+    let tag = format!("{:<10}", format!("tag_{id}"));
+    let query = format!(
+        "INSERT INTO {table} (id, name, count, amount, active, timestamp, tag) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(id)
+        .bind(&row.name)
+        .bind(i32::try_from(row.count).unwrap())
+        .bind(row.amount)
+        .bind(row.active)
+        .bind(row.timestamp)
+        .bind(tag)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+}

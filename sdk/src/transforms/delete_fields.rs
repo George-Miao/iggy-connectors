@@ -16,30 +16,36 @@
 // under the License.
 
 use super::{Transform, TransformType};
-use crate::{DecodedMessage, Error, Payload, TopicMetadata};
+use crate::{DecodedMessage, Error, TopicMetadata};
 use serde::{Deserialize, Serialize};
 use simd_json::OwnedValue;
 use std::collections::HashSet;
 
-/// Configuration for the DeleteFields transform
+/// Configuration for the `DeleteFields` transform
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteFieldsConfig {
+    /// Names of fields to remove.
     #[serde(default)]
     pub fields: Vec<String>,
 }
 
 /// Transform that removes specified fields from JSON messages
 pub struct DeleteFields {
+    /// Names of fields to remove.
     pub fields: HashSet<String>,
 }
 
 impl DeleteFields {
+    /// Build the transform from its field rules.
+    #[must_use]
     pub fn new(cfg: DeleteFieldsConfig) -> Self {
         Self {
             fields: cfg.fields.into_iter().collect(),
         }
     }
 
+    /// Check whether the field is selected for deletion.
+    #[must_use]
     pub fn should_remove(&self, k: &str, _v: &OwnedValue) -> bool {
         self.fields.contains(k)
     }
@@ -52,16 +58,12 @@ impl Transform for DeleteFields {
 
     fn transform(
         &self,
-        metadata: &TopicMetadata,
+        _metadata: &TopicMetadata,
         message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
         if self.fields.is_empty() {
             return Ok(Some(message));
         }
-
-        match &message.payload {
-            Payload::Json(_) => self.transform_json(metadata, message),
-            _ => Ok(Some(message)),
-        }
+        Ok(Some(self.transform_json(message)))
     }
 }

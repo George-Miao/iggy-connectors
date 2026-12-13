@@ -22,6 +22,7 @@ use iggy_connector_sdk::{ConnectorState, Source, source::SourceBatchResult};
 use iggy_connector_testing::postgres::PostgresContainer;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sqlx::{Pool, Postgres};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -73,40 +74,9 @@ async fn given_pgoutput_transaction_when_replayed_should_keep_ids_and_advance_on
     );
     assert_eq!(slot_lsn().await.unwrap(), initial_lsn);
 
-    sqlx::raw_sql(
-        r#"BEGIN;
-           INSERT INTO products VALUES (7, repeat('x', 50000), 12345678901234567890.1234, '{"count":42, "exact":0.12345678901234567890123456789}');
-           INSERT INTO ignored VALUES (8);
-           UPDATE products SET id=9 WHERE id=7;
-           UPDATE products SET label=NULL WHERE id=9;
-           DELETE FROM products WHERE id=9;
-           COMMIT;"#,
-    ).execute(&pool).await.unwrap();
+    write_product_transaction(&pool).await;
     let first = source.poll().await.unwrap();
-    let records = first
-        .messages
-        .iter()
-        .map(|message| serde_json::from_slice::<Value>(&message.payload).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), 4);
-    assert_eq!(records[0]["data"]["price"], "12345678901234567890.1234");
-    assert_eq!(records[0]["data"]["details"]["count"], 42);
-    assert!(
-        std::str::from_utf8(&first.messages[0].payload)
-            .unwrap()
-            .contains("0.12345678901234567890123456789")
-    );
-    assert_eq!(records[1]["old_data"], json!({"id":7}));
-    assert_eq!(records[1]["data"]["id"], 9);
-    assert!(records[1]["data"].get("label").is_none());
-    assert_eq!(records[2]["data"].get("label"), Some(&Value::Null));
-    assert_eq!(records[3]["data"], json!({"id":9}));
-    for (index, record) in records.iter().enumerate() {
-        assert_eq!(record["commit_lsn"], records[0]["commit_lsn"]);
-        assert_eq!(record["transaction_event_index"], index);
-        assert_eq!(record["schema_name"], "public");
-        assert_eq!(record["table_name"], "products");
-    }
+    let records = assert_product_records(&first);
     source
         .on_batch_result(SourceBatchResult::Nack)
         .await
@@ -121,46 +91,7 @@ async fn given_pgoutput_transaction_when_replayed_should_keep_ids_and_advance_on
     }
     assert_ne!(replay.messages[0].id, replay.messages[1].id);
     source.close().await.unwrap();
-    let options = pool.connect_options();
-    let endpoint = serde_json::to_vec(&(
-        options.get_host(),
-        options.get_port(),
-        options.get_socket(),
-        "postgres",
-        "products_slot",
-        "pgoutput",
-        "Product Events",
-    ))
-    .unwrap();
-    let old_namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, &endpoint);
-    let old_state = ConnectorState::serialize(
-        &(
-            chrono::Utc::now(),
-            json!({}),
-            0u64,
-            Vec::<String>::new(),
-            old_namespace,
-        ),
-        "PostgreSQL",
-        1,
-    );
-    let mut upgraded = PostgresSource::new(1, config.clone(), old_state);
-    upgraded.open().await.unwrap();
-    let legacy_replay = upgraded.poll().await.unwrap();
-    let (high, low) = records[0]["commit_lsn"]
-        .as_str()
-        .unwrap()
-        .split_once('/')
-        .unwrap();
-    let lsn =
-        (u64::from_str_radix(high, 16).unwrap() << 32) | u64::from_str_radix(low, 16).unwrap();
-    let old_transaction = Uuid::new_v5(&old_namespace, &lsn.to_be_bytes());
-    assert_eq!(
-        legacy_replay.messages[0].id,
-        Some(Uuid::new_v5(&old_transaction, &0u64.to_be_bytes()).as_u128())
-    );
-    assert_ne!(legacy_replay.messages[0].id, first.messages[0].id);
-    upgraded.close().await.unwrap();
+    assert_legacy_replay(&pool, &config, &records[0], first.messages[0].id).await;
     let mut wrong_config = config.clone();
     wrong_config.replication_slot = Some("other_slot".into());
     let mut wrong = PostgresSource::new(
@@ -200,6 +131,94 @@ async fn given_pgoutput_transaction_when_replayed_should_keep_ids_and_advance_on
         missing.open().await.is_err(),
         "a saved source cannot start from a fresh slot"
     );
+}
+
+async fn write_product_transaction(pool: &Pool<Postgres>) {
+    sqlx::raw_sql(
+        r#"BEGIN;
+           INSERT INTO products VALUES (7, repeat('x', 50000), 12345678901234567890.1234, '{"count":42, "exact":0.12345678901234567890123456789}');
+           INSERT INTO ignored VALUES (8);
+           UPDATE products SET id=9 WHERE id=7;
+           UPDATE products SET label=NULL WHERE id=9;
+           DELETE FROM products WHERE id=9;
+           COMMIT;"#,
+    ).execute(pool).await.unwrap();
+}
+
+fn assert_product_records(first: &iggy_connector_sdk::ProducedMessages) -> Vec<Value> {
+    let records = first
+        .messages
+        .iter()
+        .map(|message| serde_json::from_slice::<Value>(&message.payload).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0]["data"]["price"], "12345678901234567890.1234");
+    assert_eq!(records[0]["data"]["details"]["count"], 42);
+    assert!(
+        std::str::from_utf8(&first.messages[0].payload)
+            .unwrap()
+            .contains("0.12345678901234567890123456789")
+    );
+    assert_eq!(records[1]["old_data"], json!({"id":7}));
+    assert_eq!(records[1]["data"]["id"], 9);
+    assert!(records[1]["data"].get("label").is_none());
+    assert_eq!(records[2]["data"].get("label"), Some(&Value::Null));
+    assert_eq!(records[3]["data"], json!({"id":9}));
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record["commit_lsn"], records[0]["commit_lsn"]);
+        assert_eq!(record["transaction_event_index"], index);
+        assert_eq!(record["schema_name"], "public");
+        assert_eq!(record["table_name"], "products");
+    }
+    records
+}
+
+async fn assert_legacy_replay(
+    pool: &Pool<Postgres>,
+    config: &PostgresSourceConfig,
+    first_record: &Value,
+    first_id: Option<u128>,
+) {
+    let options = pool.connect_options();
+    let endpoint = serde_json::to_vec(&(
+        options.get_host(),
+        options.get_port(),
+        options.get_socket(),
+        "postgres",
+        "products_slot",
+        "pgoutput",
+        "Product Events",
+    ))
+    .unwrap();
+    let old_namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, &endpoint);
+    let old_state = ConnectorState::serialize(
+        &(
+            chrono::Utc::now(),
+            json!({}),
+            0u64,
+            Vec::<String>::new(),
+            old_namespace,
+        ),
+        "PostgreSQL",
+        1,
+    );
+    let mut upgraded = PostgresSource::new(1, config.clone(), old_state);
+    upgraded.open().await.unwrap();
+    let legacy_replay = upgraded.poll().await.unwrap();
+    let (high, low) = first_record["commit_lsn"]
+        .as_str()
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let lsn =
+        (u64::from_str_radix(high, 16).unwrap() << 32) | u64::from_str_radix(low, 16).unwrap();
+    let old_transaction = Uuid::new_v5(&old_namespace, &lsn.to_be_bytes());
+    assert_eq!(
+        legacy_replay.messages[0].id,
+        Some(Uuid::new_v5(&old_transaction, &0u64.to_be_bytes()).as_u128())
+    );
+    assert_ne!(legacy_replay.messages[0].id, first_id);
+    upgraded.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -328,40 +347,7 @@ async fn given_live_endpoint_switch_when_cdc_peeks_or_advances_should_preserve_t
         .unwrap();
     let source_pool = source_db.create_pool().await.unwrap();
     let replacement_pool = replacement_db.create_pool().await.unwrap();
-    for pool in [&source_pool, &replacement_pool] {
-        sqlx::raw_sql(
-            "CREATE TABLE history_items(id integer PRIMARY KEY);
-             CREATE PUBLICATION history_items_pub FOR TABLE history_items",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("SELECT pg_create_logical_replication_slot('history_slot','pgoutput')")
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("SELECT pg_logical_emit_message(false,'padding',repeat('x', 1048576))")
-        .execute(&source_pool)
-        .await
-        .unwrap();
-    for pool in [&source_pool, &replacement_pool] {
-        sqlx::query("INSERT INTO history_items VALUES (1)")
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("SELECT pg_logical_emit_message(false,'padding',repeat('x', 3145728))")
-        .execute(&replacement_pool)
-        .await
-        .unwrap();
-    let target: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
-        .fetch_one(&source_pool)
-        .await
-        .unwrap();
-    let overlaps: bool = sqlx::query_scalar("SELECT confirmed_flush_lsn < $1::text::pg_lsn AND pg_current_wal_flush_lsn() >= $1::text::pg_lsn FROM pg_replication_slots WHERE slot_name='history_slot'")
-        .bind(target).fetch_one(&replacement_pool).await.unwrap();
-    assert!(overlaps);
+    prepare_overlapping_slots(&source_pool, &replacement_pool).await;
     let slot_lsn = || {
         sqlx::query_scalar::<_, String>(
         "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name='history_slot'",
@@ -388,7 +374,7 @@ async fn given_live_endpoint_switch_when_cdc_peeks_or_advances_should_preserve_t
         let (ready, switched) = oneshot::channel();
         let proxy = tokio::spawn(async move {
             tokio::select! {
-                _ = relay_connections(&listener, &original) => {}
+                () = relay_connections(&listener, &original) => {}
                 _ = switch_requested => {}
             }
             ready.send(()).unwrap();
@@ -446,6 +432,46 @@ async fn given_live_endpoint_switch_when_cdc_peeks_or_advances_should_preserve_t
         assert_eq!(slot_lsn().await.unwrap(), initial_lsn);
         proxy.abort();
     }
+}
+
+async fn prepare_overlapping_slots(
+    source_pool: &Pool<Postgres>,
+    replacement_pool: &Pool<Postgres>,
+) {
+    for pool in [source_pool, replacement_pool] {
+        sqlx::raw_sql(
+            "CREATE TABLE history_items(id integer PRIMARY KEY);
+             CREATE PUBLICATION history_items_pub FOR TABLE history_items",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_create_logical_replication_slot('history_slot','pgoutput')")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT pg_logical_emit_message(false,'padding',repeat('x', 1048576))")
+        .execute(source_pool)
+        .await
+        .unwrap();
+    for pool in [source_pool, replacement_pool] {
+        sqlx::query("INSERT INTO history_items VALUES (1)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT pg_logical_emit_message(false,'padding',repeat('x', 3145728))")
+        .execute(replacement_pool)
+        .await
+        .unwrap();
+    let target: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
+        .fetch_one(source_pool)
+        .await
+        .unwrap();
+    let overlaps: bool = sqlx::query_scalar("SELECT confirmed_flush_lsn < $1::text::pg_lsn AND pg_current_wal_flush_lsn() >= $1::text::pg_lsn FROM pg_replication_slots WHERE slot_name='history_slot'")
+        .bind(target).fetch_one(replacement_pool).await.unwrap();
+    assert!(overlaps);
 }
 
 async fn relay_connections(listener: &TcpListener, address: &str) {

@@ -27,7 +27,7 @@ pub struct ResponseExtractor {
 }
 
 impl ResponseExtractor {
-    /// Creates a new ResponseExtractor with optional configuration
+    /// Creates a new `ResponseExtractor` with optional configuration
     pub fn new(config: &ResponseConfig) -> Self {
         Self {
             data_path: config.data_path.clone(),
@@ -37,7 +37,7 @@ impl ResponseExtractor {
 
     /// Extracts data from a JSON response body
     ///
-    /// If data_path is configured, navigates to that path and deserializes.
+    /// If `data_path` is configured, navigates to that path and deserializes.
     /// Otherwise, deserializes the entire response body directly.
     pub fn extract<T: DeserializeOwned>(&self, response_body: &str) -> Result<T, RuntimeError> {
         let json_value: Value = serde_json::from_str(response_body).map_err(|err| {
@@ -45,12 +45,16 @@ impl ResponseExtractor {
         })?;
 
         if let Some(error_path) = &self.error_path
-            && let Some(error_value) = self.navigate_path(&json_value, error_path)
+            && let Some(error_value) = Self::navigate_path(&json_value, error_path)
             && !error_value.is_null()
         {
             let error_msg = match error_value {
                 Value::String(s) => s.clone(),
-                _ => error_value.to_string(),
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_) => error_value.to_string(),
             };
             return Err(RuntimeError::HttpRequestFailed(format!(
                 "API returned error: {error_msg}"
@@ -58,7 +62,7 @@ impl ResponseExtractor {
         }
 
         let target_value = if let Some(data_path) = &self.data_path {
-            self.navigate_path(&json_value, data_path).ok_or_else(|| {
+            Self::navigate_path(&json_value, data_path).ok_or_else(|| {
                 let structure = Self::summarize_structure(&json_value);
                 RuntimeError::HttpRequestFailed(format!(
                     "Data path '{data_path}' not found in response. Response structure: {structure}"
@@ -78,7 +82,7 @@ impl ResponseExtractor {
     /// Navigates through a JSON structure using dot-notation path
     ///
     /// Example: `"data.config"` navigates to `json["data"]["config"]`
-    fn navigate_path<'a>(&self, json: &'a Value, path: &str) -> Option<&'a Value> {
+    fn navigate_path<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
         let parts: Vec<&str> = path.split('.').collect();
         let mut current = json;
 
@@ -92,7 +96,7 @@ impl ResponseExtractor {
                         return None;
                     }
                 }
-                _ => return None,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return None,
             };
         }
 

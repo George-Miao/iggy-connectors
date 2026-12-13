@@ -56,7 +56,7 @@ async fn iceberg_sink_initializes_and_runs(
     let http_client = Client::new();
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -129,7 +129,7 @@ async fn iceberg_sink_consumes_json_messages(
     assert!(snapshot_count >= 1);
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -200,7 +200,7 @@ async fn iceberg_sink_handles_bulk_messages(
     assert!(snapshot_count >= 1);
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await

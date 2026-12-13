@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Flux and SQL polling with real time series data.
+
+#![expect(
+    unused_results,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod influxdb_source;
 mod influxdb_source_formats;

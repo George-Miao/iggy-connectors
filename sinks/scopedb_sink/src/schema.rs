@@ -32,7 +32,7 @@ const METADATA: [(&str, DataType); 6] = [
 ];
 
 #[derive(Debug)]
-pub(crate) struct Layout {
+pub struct Layout {
     pub writable: BTreeMap<String, DataType>,
     pub raw_type: Option<DataType>,
 }

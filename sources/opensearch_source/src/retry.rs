@@ -20,28 +20,30 @@ use iggy_connector_sdk::retry::is_transient_status;
 use opensearch::http::{StatusCode, response::Response};
 use std::fmt;
 
-pub(crate) const DEFAULT_MAX_RETRIES: u32 = 3;
-pub(crate) const DEFAULT_RETRY_DELAY: &str = "1s";
-pub(crate) const DEFAULT_RETRY_MAX_DELAY: &str = "30s";
-pub(crate) const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
-pub(crate) const DEFAULT_OPEN_RETRY_MAX_DELAY: &str = "30s";
-pub(crate) const DEFAULT_CB_THRESHOLD: u32 = 5;
-pub(crate) const DEFAULT_CB_COOL_DOWN: &str = "60s";
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+pub const DEFAULT_RETRY_DELAY: &str = "1s";
+pub const DEFAULT_RETRY_MAX_DELAY: &str = "30s";
+pub const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
+pub const DEFAULT_OPEN_RETRY_MAX_DELAY: &str = "30s";
+pub const DEFAULT_CB_THRESHOLD: u32 = 5;
+pub const DEFAULT_CB_COOL_DOWN: &str = "60s";
 const UNREADABLE_BODY: &str = "unknown error";
 
-/// Failure of one OpenSearch HTTP request, kept structured so the retry predicate and the
+/// Failure of one `OpenSearch` HTTP request, kept structured so the retry predicate and the
 /// caller's error mapping both work from the same facts.
 #[derive(Debug)]
-pub(crate) enum RequestFailure {
+pub enum RequestFailure {
     Transport(String),
     Status { status: StatusCode, body: String },
 }
 
-impl RequestFailure {
-    pub(crate) fn transport(error: opensearch::Error) -> Self {
+impl From<opensearch::Error> for RequestFailure {
+    fn from(error: opensearch::Error) -> Self {
         Self::Transport(error.to_string())
     }
+}
 
+impl RequestFailure {
     pub(crate) async fn check(response: Response) -> Result<Response, Self> {
         let status = response.status_code();
         if status.is_success() {
@@ -61,7 +63,7 @@ impl RequestFailure {
             .await?
             .text()
             .await
-            .map_err(Self::transport)
+            .map_err(Self::from)
     }
 
     /// Network errors, 429 and 5xx are worth another attempt; other statuses are permanent.
@@ -81,10 +83,12 @@ impl RequestFailure {
             Self::Transport(message) => {
                 Error::Connection(format!("Failed to execute search: {message}"))
             }
-            failure if failure.is_transient() => {
+            failure @ Self::Status { .. } if failure.is_transient() => {
                 Error::HttpRequestFailed(format!("Search request failed: {failure}"))
             }
-            failure => Error::PermanentHttpError(format!("Search request failed: {failure}")),
+            failure @ Self::Status { .. } => {
+                Error::PermanentHttpError(format!("Search request failed: {failure}"))
+            }
         }
     }
 }

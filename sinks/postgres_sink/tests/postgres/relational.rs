@@ -143,78 +143,8 @@ async fn given_cdc_batch_when_replayed_should_keep_key_changes_and_checkpoint_at
             (2, None, "large".to_owned())
         ]
     );
-    let mut invalid = [
-        event("DELETE", json!({"id":1}), Value::Null),
-        event(
-            "UPDATE",
-            json!({"id":20,"label":"no such row"}),
-            Value::Null,
-        ),
-    ];
-    for (index, change) in invalid.iter_mut().enumerate() {
-        change["commit_lsn"] = json!("10/1");
-        change["transaction_event_index"] = json!(index);
-    }
-    assert!(send(&sink, 6, &invalid).await.unwrap_err().is_permanent());
-    let saved: (i64, i64) =
-        sqlx::query_as("SELECT (SELECT count(*) FROM items),last_offset FROM offsets")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(saved, (2, 5));
-    send(&sink, 6, &invalid[..1]).await.unwrap();
-    send(&sink, 6, &invalid[..1]).await.unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
-    sqlx::raw_sql(
-        "CREATE TABLE audit(seq bigint GENERATED ALWAYS AS IDENTITY, label text);
-         CREATE TABLE insert_statements(id int);
-         CREATE FUNCTION audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             INSERT INTO insert_statements VALUES (1);
-             RETURN NULL;
-         END $$;
-         CREATE TRIGGER record_insert AFTER INSERT ON items FOR EACH STATEMENT EXECUTE FUNCTION audit_insert();
-         CREATE FUNCTION audit_label() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             INSERT INTO audit(label) VALUES (NEW.label);
-             RETURN NEW;
-         END $$;
-         CREATE TRIGGER record_label AFTER INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION audit_label()",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let mut run = (0..100)
-        .map(|index| {
-            let mut change = event(
-                "INSERT",
-                json!({"id":index%50+10,"label":index.to_string(),"detail":"present"}),
-                Value::Null,
-            );
-            change["commit_lsn"] = json!("10/2");
-            change["transaction_event_index"] = json!(index);
-            change
-        })
-        .collect::<Vec<_>>();
-    run[50]["data"]["id"] = json!("010");
-    send(&sink, 7, &run).await.unwrap();
-    let statements: i64 = sqlx::query_scalar("SELECT count(*) FROM insert_statements")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(statements, 2);
-    let labels: Vec<String> = sqlx::query_scalar("SELECT label FROM audit ORDER BY seq")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        labels,
-        (0..100).map(|index| index.to_string()).collect::<Vec<_>>()
-    );
+    check_failed_update(&pool, &sink).await;
+    check_repeated_inserts(&pool, &sink).await;
     let mut patch = event("UPDATE", json!({"label":"recreated"}), json!({"id":2}));
     patch["commit_lsn"] = json!("10/3");
     patch["transaction_event_index"] = json!(0);
@@ -548,6 +478,84 @@ async fn given_concurrent_first_checkpoint_when_writer_commits_should_use_the_wi
     sink.close().await.unwrap();
 }
 
+async fn check_failed_update(pool: &sqlx::PgPool, sink: &PostgresSink) {
+    let mut invalid = [
+        event("DELETE", json!({"id":1}), Value::Null),
+        event(
+            "UPDATE",
+            json!({"id":20,"label":"no such row"}),
+            Value::Null,
+        ),
+    ];
+    for (index, change) in invalid.iter_mut().enumerate() {
+        change["commit_lsn"] = json!("10/1");
+        change["transaction_event_index"] = json!(index);
+    }
+    assert!(send(sink, 6, &invalid).await.unwrap_err().is_permanent());
+    let saved: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM items),last_offset FROM offsets")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, (2, 5));
+    send(sink, 6, &invalid[..1]).await.unwrap();
+    send(sink, 6, &invalid[..1]).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+async fn check_repeated_inserts(pool: &sqlx::PgPool, sink: &PostgresSink) {
+    sqlx::raw_sql(
+        "CREATE TABLE audit(seq bigint GENERATED ALWAYS AS IDENTITY, label text);
+         CREATE TABLE insert_statements(id int);
+         CREATE FUNCTION audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO insert_statements VALUES (1);
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER record_insert AFTER INSERT ON items FOR EACH STATEMENT EXECUTE FUNCTION audit_insert();
+         CREATE FUNCTION audit_label() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO audit(label) VALUES (NEW.label);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER record_label AFTER INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION audit_label()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut run = (0..100)
+        .map(|index| {
+            let mut change = event(
+                "INSERT",
+                json!({"id":index%50+10,"label":index.to_string(),"detail":"present"}),
+                Value::Null,
+            );
+            change["commit_lsn"] = json!("10/2");
+            change["transaction_event_index"] = json!(index);
+            change
+        })
+        .collect::<Vec<_>>();
+    run[50]["data"]["id"] = json!("010");
+    send(sink, 7, &run).await.unwrap();
+    let statements: i64 = sqlx::query_scalar("SELECT count(*) FROM insert_statements")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(statements, 2);
+    let labels: Vec<String> = sqlx::query_scalar("SELECT label FROM audit ORDER BY seq")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        labels,
+        (0..100).map(|index| index.to_string()).collect::<Vec<_>>()
+    );
+}
+
 async fn open_checkpointed_items(
     postgres: &PostgresContainer,
     pool: &sqlx::PgPool,
@@ -573,11 +581,15 @@ async fn open_checkpointed_items(
     sink
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Test events are built from temporary JSON values"
+)]
 fn event(operation: &str, data: Value, old: Value) -> Value {
     json!({"table_name":"items","schema_name":"public","operation_type":operation,"data":data,"old_data":old})
 }
 
-pub(super) async fn open(postgres: &PostgresContainer, mut options: Value) -> PostgresSink {
+pub async fn open(postgres: &PostgresContainer, mut options: Value) -> PostgresSink {
     options["connection_string"] = Value::String(postgres.connection_string.clone());
     let config: PostgresSinkConfig = serde_json::from_value(options).unwrap();
     let mut sink = PostgresSink::new(1, config);
@@ -585,10 +597,10 @@ pub(super) async fn open(postgres: &PostgresContainer, mut options: Value) -> Po
     sink
 }
 
-pub(super) async fn send(
+pub async fn send(
     sink: &PostgresSink,
     offset: u64,
-    rows: &[impl Serialize],
+    rows: &[impl Serialize + Sync],
 ) -> Result<(), iggy_connector_sdk::Error> {
     let messages = rows
         .iter()
@@ -596,7 +608,7 @@ pub(super) async fn send(
         .map(|(index, row)| {
             let offset = offset + index as u64;
             ConsumedMessage {
-                id: offset as u128 + 1,
+                id: u128::from(offset) + 1,
                 offset,
                 checksum: 0,
                 timestamp: 0,

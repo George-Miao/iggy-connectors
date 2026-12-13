@@ -22,26 +22,28 @@ use std::collections::HashMap;
 pub fn init_props(config: &IcebergSinkConfig) -> Result<HashMap<String, String>, Error> {
     match config.store_class {
         IcebergSinkStoreClass::S3 => Ok(get_props_s3(config)?),
-        _ => Err(Error::InvalidConfig),
+        IcebergSinkStoreClass::FS
+        | IcebergSinkStoreClass::GCS
+        | IcebergSinkStoreClass::AZDLS
+        | IcebergSinkStoreClass::OSS => Err(Error::InvalidConfig),
     }
 }
 
-#[inline(always)]
 fn get_props_s3(config: &IcebergSinkConfig) -> Result<HashMap<String, String>, Error> {
     let mut props: HashMap<String, String> = HashMap::new();
-    props.insert("s3.region".to_string(), config.store_region.clone());
-    props.insert("s3.endpoint".to_string(), config.store_url.clone());
-    props.insert(
+    let _: Option<_> = props.insert("s3.region".to_string(), config.store_region.clone());
+    let _: Option<_> = props.insert("s3.endpoint".to_string(), config.store_url.clone());
+    let _: Option<_> = props.insert(
         "s3.path-style-access".to_string(),
         config.store_path_style_access.to_string(),
     );
     match (&config.store_access_key_id, &config.store_secret_access_key) {
         (Some(access_key_id), Some(secret_access_key)) => {
-            props.insert(
+            let _: Option<_> = props.insert(
                 "s3.access-key-id".to_string(),
                 access_key_id.expose_secret().to_owned(),
             );
-            props.insert(
+            let _: Option<_> = props.insert(
                 "s3.secret-access-key".to_string(),
                 secret_access_key.expose_secret().to_owned(),
             );
@@ -67,7 +69,7 @@ mod tests {
             warehouse: "warehouse".to_string(),
             uri: "http://localhost:8181".to_string(),
             dynamic_routing: false,
-            dynamic_route_field: "".to_string(),
+            dynamic_route_field: String::new(),
             store_url: "http://localhost:9000".to_string(),
             store_access_key_id: None,
             store_secret_access_key: None,

@@ -36,7 +36,7 @@ pub enum Value {
     Binary(Vec<u8>),
     /// ISO 8601 text, with an offset when the column carries a time zone.
     Timestamp(String),
-    /// A column type the connector does not decode (LOB, LONG, XMLType, INTERVAL and others).
+    /// A column type the connector does not decode (LOB, LONG, `XMLType`, INTERVAL and others).
     Unsupported,
 }
 
@@ -54,11 +54,11 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Operation::Insert => "insert",
-            Operation::Update => "update",
-            Operation::Delete => "delete",
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
         }
     }
 }
@@ -77,7 +77,7 @@ pub struct RowChange {
     pub new: Vec<Column>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlChange {
     /// `OWNER.OBJECT`
     pub table: String,
@@ -135,10 +135,10 @@ pub enum StreamError {
 }
 
 impl StreamError {
-    pub fn ora_code(&self) -> Option<i32> {
+    pub const fn ora_code(&self) -> Option<i32> {
         match self {
-            StreamError::Oci { code, .. } => Some(*code),
-            _ => None,
+            Self::Oci { code, .. } => Some(*code),
+            Self::Protocol(_) | Self::Library(_) => None,
         }
     }
 
@@ -180,7 +180,7 @@ pub struct Drained {
     pub blocked: Option<Unsupported>,
 }
 
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Unsupported {
     #[error("unsupported column type in {table}.{column}")]
     Column { table: String, column: String },
@@ -214,7 +214,7 @@ impl TableFilter {
     pub fn new(entries: &[String]) -> Self {
         let mut filter = Self::default();
         for entry in entries.iter().map(|entry| entry.to_uppercase()) {
-            match entry.strip_suffix(SCHEMA_WILDCARD_SUFFIX) {
+            let _: bool = match entry.strip_suffix(SCHEMA_WILDCARD_SUFFIX) {
                 Some(owner) => filter.schemas.insert(owner.to_owned()),
                 None => filter.tables.insert(entry),
             };
@@ -311,7 +311,7 @@ fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
 }
 
 #[cfg(test)]
-pub(crate) mod testing {
+pub mod testing {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -391,7 +391,7 @@ pub(crate) mod testing {
             source_database: TEST_DATABASE.to_owned(),
             operation: Operation::Insert,
             transaction_id: transaction_id.to_owned(),
-            position: vec![9, id as u8],
+            position: vec![9, id.to_le_bytes()[0]],
             source_time: Some("2026-11-25T10:11:12".to_owned()),
             old: Vec::new(),
             new: vec![column("ID", Value::Number(id.to_string()))],
@@ -418,6 +418,10 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "Separate drains exercise different table filters"
+)]
 mod tests {
     use super::testing::{ScriptedStream, column, commit, ddl, insert};
     use super::*;
@@ -540,7 +544,7 @@ mod tests {
             &TableFilter::default(),
         )
         .expect("drain");
-        assert!(drained.changes.is_empty());
+        assert_eq!(drained.changes.len(), 0);
         assert_eq!(drained.last_commit, Some(vec![3]));
     }
 
@@ -553,7 +557,7 @@ mod tests {
             &filter,
         )
         .expect("drain");
-        assert!(drained.changes.is_empty());
+        assert_eq!(drained.changes.len(), 0);
         assert_eq!(drained.last_commit, Some(vec![1]));
     }
 

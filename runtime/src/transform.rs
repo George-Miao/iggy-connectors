@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 pub fn load(config: &TransformsConfig) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
     let mut transforms: Vec<Arc<dyn Transform>> = vec![];
-    for (r#type, transform_config) in config.transforms.iter() {
+    for (r#type, transform_config) in &config.transforms {
         let shared_config = if transform_config.is_null() {
             SharedTransformConfig::default()
         } else {

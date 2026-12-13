@@ -29,6 +29,10 @@ const POLL_BATCH: u32 = 100;
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Wait for the random source to populate the harness topic.
+///
+/// # Panics
+/// Panics if client setup fails or no message arrives before the timeout.
 pub async fn assert_produces_messages(harness: &TestHarness) {
     let client = harness.root_client().await.expect("root client");
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
@@ -61,9 +65,6 @@ pub async fn assert_produces_messages(harness: &TestHarness) {
     };
 
     timeout(POLL_TIMEOUT, poll).await.unwrap_or_else(|_| {
-        panic!(
-            "random source liveness timed out after {:?} waiting for messages",
-            POLL_TIMEOUT
-        )
-    })
+        panic!("random source liveness timed out after {POLL_TIMEOUT:?} waiting for messages")
+    });
 }

@@ -15,6 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises connector lifecycle, delivery, metrics and recovery.
+
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    clippy::unwrap_used,
+    reason = "Test setup fails fast and assertions check the final runtime state"
+)]
+
 mod benchmark;
 mod error_isolation;
 mod http_state;

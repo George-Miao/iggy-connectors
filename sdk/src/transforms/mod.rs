@@ -16,11 +16,15 @@
 // under the License.
 
 mod add_fields;
+/// Conversions between Avro and other payload formats.
 pub mod avro_convert;
 mod delete_fields;
 mod filter_fields;
+/// Conversions to and from `FlatBuffers`.
 pub mod flatbuffer_convert;
+/// Operations on JSON documents.
 pub mod json;
+/// Conversions to and from protobuf.
 pub mod proto_convert;
 mod unwrap_envelope;
 mod update_fields;
@@ -45,7 +49,9 @@ pub use update_fields::{Field as UpdateField, UpdateCondition, UpdateFields, Upd
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldValue {
+    /// Use the same value for each message.
     Static(OwnedValue),
+    /// Generate a fresh value for each message.
     Computed(ComputedValue),
 }
 
@@ -53,24 +59,37 @@ pub enum FieldValue {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, Display, IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputedValue {
+    /// Current time formatted as RFC 3339.
     #[strum(to_string = "date_time")]
     DateTime,
+    /// Time since the Unix epoch in nanoseconds.
     #[strum(to_string = "timestamp_nanos")]
     TimestampNanos,
+    /// Time since the Unix epoch in microseconds.
     #[strum(to_string = "timestamp_micros")]
     TimestampMicros,
+    /// Time since the Unix epoch in milliseconds.
     #[strum(to_string = "timestamp_millis")]
     TimestampMillis,
+    /// Time since the Unix epoch in seconds.
     #[strum(to_string = "timestamp_seconds")]
     TimestampSeconds,
+    /// Random version 4 UUID.
     #[strum(to_string = "uuid_v4")]
     UuidV4,
+    /// Time-ordered version 7 UUID.
     #[strum(to_string = "uuid_v7")]
     UuidV7,
 }
 
+/// One stage of a connector's message pipeline.
 pub trait Transform: Send + Sync {
+    /// Identify this transform's operation.
     fn r#type(&self) -> TransformType;
+    /// Return the transformed message, or `None` to filter it out.
+    ///
+    /// # Errors
+    /// Returns an error when the message cannot be transformed.
     fn transform(
         &self,
         metadata: &TopicMetadata,
@@ -81,18 +100,31 @@ pub trait Transform: Send + Sync {
 #[derive(
     Debug, Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize, Display, IntoStaticStr,
 )]
+/// Operation selected by a transform configuration.
 #[serde(rename_all = "snake_case")]
 pub enum TransformType {
+    /// Insert fields into a document.
     AddFields,
+    /// Remove selected fields.
     DeleteFields,
+    /// Keep or remove fields by name and value.
     FilterFields,
+    /// Apply conditional field updates.
     UpdateFields,
+    /// Convert a protobuf payload.
     ProtoConvert,
+    /// Convert a `FlatBuffers` payload.
     FlatBufferConvert,
+    /// Convert an Avro payload.
     AvroConvert,
+    /// Extract a nested document.
     UnwrapEnvelope,
 }
 
+/// Build the configured transform for the pipeline.
+///
+/// # Errors
+/// Returns an error if the settings cannot be deserialized or validated.
 pub fn from_config(
     transform: TransformType,
     raw: &serde_json::Value,

@@ -30,8 +30,11 @@ use testcontainers_modules::testcontainers::{
     runners::AsyncRunner,
 };
 
+/// Access key accepted by the local S3 emulator.
 pub const ACCESS_KEY: &str = "test";
+/// Signing secret paired with the local access key.
 pub const SECRET_KEY: &str = "test";
+/// S3 region used to sign local bucket requests.
 pub const REGION: &str = "us-east-1";
 
 const IMAGE: &str = "floci/floci";
@@ -40,14 +43,20 @@ const PORT: u16 = 4566;
 const BUCKET_CREATE_ATTEMPTS: usize = 30;
 const BUCKET_CREATE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// Keeps the local S3 service alive for the lifetime of a test.
 pub struct FlociContainer {
-    #[allow(dead_code)]
-    container: ContainerAsync<GenericImage>,
+    _container: ContainerAsync<GenericImage>,
+    /// S3 URL reachable from the host.
     pub endpoint: String,
+    /// S3 URL reachable by peer containers on the same network.
     pub internal_endpoint: String,
 }
 
 impl FlociContainer {
+    /// Starts an S3 emulator, optionally on an existing Docker network.
+    ///
+    /// # Errors
+    /// Returns an error if startup or host port discovery fails.
     pub async fn start(
         network: Option<&str>,
         container_name: &str,
@@ -87,13 +96,17 @@ impl FlociContainer {
         tracing::info!("Floci available at {endpoint}");
 
         Ok(Self {
-            container,
+            _container: container,
             endpoint,
             internal_endpoint,
         })
     }
 }
 
+/// Creates a bucket and returns a client using path-style addressing.
+///
+/// # Errors
+/// Returns an error if client setup or bucket creation fails.
 pub async fn create_bucket(
     endpoint: &str,
     bucket_name: &str,

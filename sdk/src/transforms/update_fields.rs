@@ -16,21 +16,25 @@
 // under the License.
 
 use super::{FieldValue, Transform, TransformType};
-use crate::{DecodedMessage, Error, Payload, TopicMetadata};
+use crate::{DecodedMessage, Error, TopicMetadata};
 use serde::{Deserialize, Serialize};
 
 /// A field to be updated in messages
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Field {
+    /// JSON field name.
     pub key: String,
+    /// Literal or computed field value.
     pub value: FieldValue,
+    /// When to apply this update.
     #[serde(default)]
     pub condition: Option<UpdateCondition>,
 }
 
-/// Configuration for the UpdateFields transform
+/// Configuration for the `UpdateFields` transform
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateFieldsConfig {
+    /// Field rules applied to the message.
     #[serde(default)]
     pub fields: Vec<Field>,
 }
@@ -39,17 +43,23 @@ pub struct UpdateFieldsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateCondition {
+    /// Write the field unconditionally.
     Always,
+    /// Only update an existing field.
     KeyExists,
+    /// Only add a missing field.
     KeyNotExists,
 }
 
 /// Transform that updates fields in JSON messages based on conditions
 pub struct UpdateFields {
+    /// Field rules applied to the message.
     pub fields: Vec<Field>,
 }
 
 impl UpdateFields {
+    /// Build the transform from its field rules.
+    #[must_use]
     pub fn new(cfg: UpdateFieldsConfig) -> Self {
         Self { fields: cfg.fields }
     }
@@ -62,16 +72,9 @@ impl Transform for UpdateFields {
 
     fn transform(
         &self,
-        metadata: &TopicMetadata,
+        _metadata: &TopicMetadata,
         message: DecodedMessage,
     ) -> Result<Option<DecodedMessage>, Error> {
-        if self.fields.is_empty() {
-            return Ok(Some(message));
-        }
-
-        match &message.payload {
-            Payload::Json(_) => self.transform_json(metadata, message),
-            _ => Ok(Some(message)),
-        }
+        Ok(Some(self.transform_json(message)))
     }
 }

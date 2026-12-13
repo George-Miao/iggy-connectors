@@ -44,14 +44,14 @@ use tracing::{error, info, warn};
 
 /// The at-least-once settings of a sink whose plugin accepted the delivery contract.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Delivery {
+pub struct Delivery {
     flush: FlushCallback,
     options: DeliveryOptions,
 }
 
 /// Enables at-least-once delivery on the plugin instance `plugin_id` when `config` asks for
 /// it. A plugin that lacks the delivery symbols or refuses the contract fails the sink.
-pub(crate) fn enable(
+pub fn enable(
     container: &Container<SinkApi>,
     plugin_id: u32,
     key: &str,
@@ -125,7 +125,7 @@ fn non_zero_duration(name: &str, value: &str) -> Result<Duration, RuntimeError> 
 /// Delivers the messages of one consume task at least once, until shutdown or the end of the
 /// reads. It returns an error when a message cannot be delivered, leaving the stored offset of
 /// its partition below the message.
-pub(crate) async fn deliver_messages<M: SinkMessages>(
+pub async fn deliver_messages<M: SinkMessages>(
     task: &SinkTask,
     delivery: Delivery,
     messages: &mut M,
@@ -314,13 +314,13 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             current_offset,
             first,
             last,
-            messages,
+            mut messages,
         } = batch;
         let messages_count = messages.len();
         let policy = BatchPolicy::AtLeastOnce(self.delivery.options.invalid_messages);
         let timing = match self
             .task
-            .send_batch(partition_id, current_offset, messages, policy)
+            .send_batch(partition_id, current_offset, &mut messages, policy)
             .await
         {
             Ok(timing) => timing,
@@ -355,10 +355,10 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             .get(&partition_id)
             .is_some_and(|retry| last.offset() >= retry.offset)
         {
-            self.retries.remove(&partition_id);
+            let _: Option<_> = self.retries.remove(&partition_id);
         }
         let progress = self.partitions.entry(partition_id).or_default();
-        progress.first_unflushed.get_or_insert(first);
+        let _: &mut _ = progress.first_unflushed.get_or_insert(first);
         progress.last_unflushed = Some(last);
         progress.unflushed_messages += messages_count;
         let full = progress.unflushed_messages >= self.delivery.options.flush_max_messages;
@@ -604,7 +604,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         partition_id: u32,
         start: PollingStrategy,
     ) -> Result<(), RuntimeError> {
-        self.partitions.remove(&partition_id);
+        let _: Option<_> = self.partitions.remove(&partition_id);
         if self
             .batch
             .as_ref()
@@ -623,7 +623,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             Ok(()) => Ok(()),
             // A rebalance moved the partition, and its new owner resumes at the stored offset.
             Err(IggyError::InvalidCommand) => {
-                self.retries.remove(&partition_id);
+                let _: Option<_> = self.retries.remove(&partition_id);
                 info!(
                     "Partition: {partition_id} is no longer read by sink connector with ID: {}, its new owner resumes at the stored offset.",
                     self.task.plugin_id
@@ -654,8 +654,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             Some(StoppedRead::Undecodable { partition_id, skip }) => {
                 let at = error
                     .offset
-                    .map(|offset| format!(" at offset: {offset}"))
-                    .unwrap_or_default();
+                    .map_or_default(|offset| format!(" at offset: {offset}"));
                 if self.delivery.options.invalid_messages == InvalidMessages::Stop {
                     let reason = format!("A message{at} does not decode. {}", error.error);
                     return Err(self.stop(vec![partition_id], reason).await);
@@ -772,6 +771,10 @@ async fn store_finished(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use crate::configs::connectors::SinkDeliveryConfig;
@@ -807,6 +810,10 @@ mod tests {
             .unwrap_or(0)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "The test callback borrows the runtime buffer only during this call"
+    )]
     extern "C" fn scripted_consume(
         plugin_id: u32,
         _topic_meta_ptr: *const u8,
@@ -826,6 +833,10 @@ mod tests {
         status
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "The test callback borrows the runtime buffer only during this call"
+    )]
     extern "C" fn scripted_flush(
         plugin_id: u32,
         _topic_meta_ptr: *const u8,
@@ -876,16 +887,16 @@ mod tests {
                 .lock()
                 .expect("the failures were poisoned")
                 .pop_front();
-            let result = match failure {
-                Some(error) => Err(error),
-                None => {
+            let result = failure.map_or_else(
+                || {
                     self.commits
                         .lock()
                         .expect("the commits were poisoned")
                         .push((checkpoint.partition_id(), checkpoint.offset()));
                     Ok(())
-                }
-            };
+                },
+                Err,
+            );
             std::future::ready(result)
         }
     }
@@ -982,10 +993,18 @@ mod tests {
     impl SinkMessages for FakeLog {
         type Offsets = FakeOffsets;
 
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "The in-memory reader completes the asynchronous consumer operation immediately"
+        )]
         async fn abandon_operation(&mut self, _operation: u64) -> Result<(), IggyError> {
             Ok(())
         }
 
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "The in-memory reader completes the asynchronous consumer operation immediately"
+        )]
         async fn seek(
             &mut self,
             partition_id: u32,
@@ -1001,9 +1020,13 @@ mod tests {
             }
             let position = match start.kind {
                 PollingKind::Offset => start.value,
-                _ => self.stored(partition_id).map_or(0, |stored| stored + 1),
+                PollingKind::Timestamp
+                | PollingKind::First
+                | PollingKind::Last
+                | PollingKind::Next => self.stored(partition_id).map_or(0, |stored| stored + 1),
             };
-            self.positions.insert(partition_id, position as usize);
+            self.positions
+                .insert(partition_id, usize::try_from(position).unwrap());
             Ok(())
         }
 
@@ -1021,7 +1044,7 @@ mod tests {
                 timestamp: 0,
                 origin_timestamp: 0,
                 user_headers_length: 0,
-                payload_length: payload.len() as u32,
+                payload_length: u32::try_from(payload.len()).unwrap(),
                 reserved: 0,
             },
             payload: payload.to_vec().into(),
@@ -1190,15 +1213,13 @@ mod tests {
     fn consumed(plugin_id: u32) -> Vec<ConsumeCall> {
         CONSUMED
             .remove(&plugin_id)
-            .map(|(_, calls)| calls)
-            .unwrap_or_default()
+            .map_or_default(|(_, calls)| calls)
     }
 
     fn flushed(plugin_id: u32) -> Vec<Vec<FlushPartition>> {
         FLUSHED
             .remove(&plugin_id)
-            .map(|(_, calls)| calls)
-            .unwrap_or_default()
+            .map_or_default(|(_, calls)| calls)
     }
 
     fn stopped_partitions(result: Result<(), RuntimeError>) -> Vec<u32> {
@@ -1237,7 +1258,7 @@ mod tests {
             consumed(plugin_id),
             vec![(vec![0, 1, 2], 0), (vec![0, 1, 2, 3], 0)]
         );
-        assert!(log.seeks.is_empty());
+        assert_eq!(log.seeks, [] as [(u32, iggy_common::PollingStrategy); 0]);
     }
 
     #[tokio::test]
@@ -1268,7 +1289,7 @@ mod tests {
         let result = deliver_all(plugin_id, &mut log, test_delivery()).await;
 
         assert_eq!(stopped_partitions(result), [0]);
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
         assert!(log.seeks.is_empty(), "a permanent failure is not retried");
     }
 
@@ -1285,7 +1306,7 @@ mod tests {
 
         assert_eq!(stopped_partitions(result), [0]);
         assert_eq!(consumed(plugin_id).len(), 2, "two attempts in total");
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1374,7 +1395,7 @@ mod tests {
             consumed(plugin_id).is_empty(),
             "nothing of the batch reaches the sink"
         );
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1463,7 +1484,7 @@ mod tests {
             .expect("a failed final flush still stops cleanly");
 
         assert_eq!(flushed(plugin_id).len(), 1);
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1519,7 +1540,7 @@ mod tests {
             consumed(plugin_id).is_empty(),
             "nothing of the batch reaches the sink"
         );
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1565,7 +1586,7 @@ mod tests {
             consumed(plugin_id).is_empty(),
             "nothing of the batch reaches the sink"
         );
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1709,7 +1730,7 @@ mod tests {
             4,
             "two attempts of offsets 2 and 3"
         );
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1733,7 +1754,7 @@ mod tests {
             1,
             "the failed flush may have dropped partition 1 too"
         );
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[tokio::test]
@@ -1776,7 +1797,7 @@ mod tests {
         let (partitions, reason) = stopped(result);
         assert_eq!(partitions, [0, 1]);
         assert!(reason.contains("[(0, 0), (1, 0)]"), "{reason}");
-        assert!(log.commits().is_empty());
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
     }
 
     #[test]
@@ -1794,7 +1815,7 @@ mod tests {
             },
             SinkDeliveryConfig {
                 flush_interval: Some("0s".to_owned()),
-                ..valid.clone()
+                ..valid
             },
         ] {
             assert!(

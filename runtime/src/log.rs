@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::RuntimeError;
 use crate::configs::runtime::{LogFormat, LoggingConfig, TelemetryConfig, TelemetryTransport};
 use iggy_connector_sdk::LogCallback;
 use opentelemetry::trace::TracerProvider;
@@ -36,7 +37,7 @@ pub fn init_logging(
     telemetry_config: &TelemetryConfig,
     logging_config: &LoggingConfig,
     version: &'static str,
-) {
+) -> Result<(), RuntimeError> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO"));
 
     // Box so text and JSON share one type, leaving only telemetry to branch on.
@@ -46,7 +47,7 @@ pub fn init_logging(
     };
 
     if telemetry_config.enabled {
-        let (logger_provider, tracer_provider) = init_telemetry(telemetry_config, version);
+        let (logger_provider, tracer_provider) = init_telemetry(telemetry_config, version)?;
         let tracer = tracer_provider.tracer(telemetry_config.service_name.clone());
         global::set_tracer_provider(tracer_provider);
         global::set_text_map_propagator(TraceContextPropagator::new());
@@ -71,15 +72,19 @@ pub fn init_logging(
     } else {
         info!("Logging initialized (format: {})", logging_config.format);
     }
+    Ok(())
 }
 
 fn init_telemetry(
     telemetry_config: &TelemetryConfig,
     version: &'static str,
-) -> (
-    opentelemetry_sdk::logs::SdkLoggerProvider,
-    opentelemetry_sdk::trace::SdkTracerProvider,
-) {
+) -> Result<
+    (
+        opentelemetry_sdk::logs::SdkLoggerProvider,
+        opentelemetry_sdk::trace::SdkTracerProvider,
+    ),
+    RuntimeError,
+> {
     let service_name = telemetry_config.service_name.clone();
     let resource = Resource::builder()
         .with_service_name(service_name)
@@ -89,17 +94,17 @@ fn init_telemetry(
         ))
         .build();
 
-    let logger_provider = init_logs_exporter(telemetry_config, resource.clone());
-    let tracer_provider = init_traces_exporter(telemetry_config, resource);
+    let logger_provider = init_logs_exporter(telemetry_config, resource.clone())?;
+    let tracer_provider = init_traces_exporter(telemetry_config, resource)?;
 
-    (logger_provider, tracer_provider)
+    Ok((logger_provider, tracer_provider))
 }
 
 fn init_logs_exporter(
     telemetry_config: &TelemetryConfig,
     resource: Resource,
-) -> opentelemetry_sdk::logs::SdkLoggerProvider {
-    match telemetry_config.logs.transport {
+) -> Result<opentelemetry_sdk::logs::SdkLoggerProvider, RuntimeError> {
+    Ok(match telemetry_config.logs.transport {
         TelemetryTransport::Grpc => opentelemetry_sdk::logs::SdkLoggerProvider::builder()
             .with_resource(resource)
             .with_batch_exporter(
@@ -107,7 +112,11 @@ fn init_logs_exporter(
                     .with_tonic()
                     .with_endpoint(telemetry_config.logs.endpoint.clone())
                     .build()
-                    .expect("Failed to initialize gRPC logger."),
+                    .map_err(|error| {
+                        RuntimeError::InvalidConfiguration(format!(
+                            "Failed to initialize gRPC logger: {error}"
+                        ))
+                    })?,
             )
             .build(),
         TelemetryTransport::Http => {
@@ -116,7 +125,11 @@ fn init_logs_exporter(
                 .with_endpoint(telemetry_config.logs.endpoint.clone())
                 .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
                 .build()
-                .expect("Failed to initialize HTTP logger.");
+                .map_err(|error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to initialize HTTP logger: {error}"
+                    ))
+                })?;
             opentelemetry_sdk::logs::SdkLoggerProvider::builder()
                 .with_resource(resource)
                 .with_log_processor(
@@ -128,14 +141,14 @@ fn init_logs_exporter(
                 )
                 .build()
         }
-    }
+    })
 }
 
 fn init_traces_exporter(
     telemetry_config: &TelemetryConfig,
     resource: Resource,
-) -> opentelemetry_sdk::trace::SdkTracerProvider {
-    match telemetry_config.traces.transport {
+) -> Result<opentelemetry_sdk::trace::SdkTracerProvider, RuntimeError> {
+    Ok(match telemetry_config.traces.transport {
         TelemetryTransport::Grpc => opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_resource(resource)
             .with_batch_exporter(
@@ -143,7 +156,11 @@ fn init_traces_exporter(
                     .with_tonic()
                     .with_endpoint(telemetry_config.traces.endpoint.clone())
                     .build()
-                    .expect("Failed to initialize gRPC tracer."),
+                    .map_err(|error| {
+                        RuntimeError::InvalidConfiguration(format!(
+                            "Failed to initialize gRPC tracer: {error}"
+                        ))
+                    })?,
             )
             .build(),
         TelemetryTransport::Http => {
@@ -152,7 +169,11 @@ fn init_traces_exporter(
                 .with_endpoint(telemetry_config.traces.endpoint.clone())
                 .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
                 .build()
-                .expect("Failed to initialize HTTP tracer.");
+                .map_err(|error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to initialize HTTP tracer: {error}"
+                    ))
+                })?;
             opentelemetry_sdk::trace::SdkTracerProvider::builder()
                 .with_resource(resource)
                 .with_span_processor(
@@ -164,12 +185,16 @@ fn init_traces_exporter(
                 )
                 .build()
         }
-    }
+    })
 }
 
 /// Log callback that routes plugin logs through the runtime's tracing subscriber.
 /// This function is passed to plugins via FFI so their logs appear in the runtime's
 /// output and OTEL telemetry.
+#[expect(
+    unsafe_code,
+    reason = "The plugin keeps both log buffers valid for the duration of this callback"
+)]
 pub extern "C" fn runtime_log_callback(
     level: u8,
     target_ptr: *const u8,
@@ -238,7 +263,7 @@ mod tests {
                 ..TelemetryConfig::default()
             };
             let (logger_provider, tracer_provider) =
-                init_telemetry(&config, env!("CARGO_PKG_VERSION"));
+                init_telemetry(&config, env!("CARGO_PKG_VERSION")).expect("test exporters");
             let logger = logger_provider.logger(TEST_SCOPE);
             let mut record = logger.create_log_record();
             record.set_body(LOG_BODY.into());

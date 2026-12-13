@@ -52,7 +52,7 @@ async fn s3_sink_initializes_and_runs(harness: &TestHarness, fixture: S3SinkFixt
     let http_client = Client::new();
 
     let response = http_client
-        .get(format!("{}/sinks", api_address))
+        .get(format!("{api_address}/sinks"))
         .header("api-key", API_KEY)
         .send()
         .await
@@ -154,7 +154,11 @@ async fn s3_sink_writes_jsonl_with_correct_layout(harness: &TestHarness, fixture
         key.contains(seeds::names::TOPIC),
         "Key must contain topic name: {key}"
     );
-    assert!(key.ends_with(".jsonl"), "Key must end with .jsonl: {key}");
+    assert!(
+        key.rsplit_once('.')
+            .is_some_and(|(_, extension)| extension == "jsonl"),
+        "Key must end with .jsonl: {key}"
+    );
     assert!(
         key.contains("/00000-"),
         "Key must contain partition_id (00000): {key}"
@@ -229,7 +233,11 @@ async fn s3_sink_rotates_on_message_count(harness: &TestHarness, fixture: S3Sink
     );
 
     for key in &keys {
-        assert!(key.ends_with(".jsonl"), "All keys must end with .jsonl");
+        assert!(
+            key.rsplit_once('.')
+                .is_some_and(|(_, extension)| extension == "jsonl"),
+            "All keys must end with .jsonl"
+        );
         assert!(
             key.contains("/00000-"),
             "All keys must contain partition_id"

@@ -72,19 +72,19 @@ impl Sink for ClickHouseSink {
         // For RowBinary mode, fetch and validate the table schema at startup.
         // This fails fast if the table doesn't exist or contains unsupported types.
         if self.insert_format == InsertFormat::RowBinary {
-            let mut attempts = 0u32;
+            let mut schema_attempts = 0u32;
             let schema = loop {
                 match client.fetch_schema().await {
                     Ok(schema) => break schema,
                     Err(e) => {
-                        attempts += 1;
-                        if attempts >= max_retries {
-                            error!("fetch_schema failed after {attempts} attempt(s): {e}");
+                        schema_attempts += 1;
+                        if schema_attempts >= max_retries {
+                            error!("fetch_schema failed after {schema_attempts} attempt(s): {e}");
                             return Err(e);
                         }
-                        let backoff = jittered_backoff(retry_delay, attempts);
+                        let backoff = jittered_backoff(retry_delay, schema_attempts);
                         warn!(
-                            "fetch_schema failed (attempt {attempts}/{max_retries}): {e}. Retrying in {backoff:?}…"
+                            "fetch_schema failed (attempt {schema_attempts}/{max_retries}): {e}. Retrying in {backoff:?}…"
                         );
                         tokio::time::sleep(backoff).await;
                     }
@@ -172,6 +172,7 @@ impl Sink for ClickHouseSink {
             );
         }
 
+        drop(state);
         Ok(())
     }
 
@@ -185,6 +186,7 @@ impl Sink for ClickHouseSink {
         );
         self.client = None;
         self.table_schema = None;
+        drop(state);
         Ok(())
     }
 }

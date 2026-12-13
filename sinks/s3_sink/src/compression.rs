@@ -24,10 +24,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Encoding applied once to a complete file before upload.
 pub enum Compression {
     #[default]
+    /// Upload the original file bytes.
     None,
+    /// Append the gzip suffix and store a gzip stream.
     Gzip,
+    /// Append the Zstandard suffix and store a Zstandard frame.
     Zstd,
 }
 
@@ -45,7 +49,7 @@ impl Compression {
         })
     }
 
-    pub(crate) fn file_suffix(self) -> &'static str {
+    pub(crate) const fn file_suffix(self) -> &'static str {
         match self {
             Self::None => "",
             Self::Gzip => ".gz",
@@ -59,7 +63,8 @@ impl Compression {
             Self::None => data.to_vec(),
             Self::Gzip => {
                 let mut decoded = Vec::new();
-                io::copy(&mut flate2::read::GzDecoder::new(data), &mut decoded).unwrap();
+                let _: u64 =
+                    io::copy(&mut flate2::read::GzDecoder::new(data), &mut decoded).unwrap();
                 decoded
             }
             Self::Zstd => zstd::stream::decode_all(data).unwrap(),

@@ -69,6 +69,10 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 ///
 /// Only system-level errors that prevent any connector from running are
 /// propagated as `Err`.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "The entry owns the loaded library throughout plugin initialization"
+)]
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
@@ -108,136 +112,136 @@ pub async fn init(
             &config.version
         );
 
-        if !sink_connectors.contains_key(&path) {
-            let container = match unsafe { Container::<SinkApi>::load(&path) } {
-                Ok(container) => container,
-                Err(error) => {
-                    let message = format!("Failed to load sink container from {path}: {error}");
-                    error!("Sink: {name} ({key}) - {message}");
-                    failed_plugins.push(FailedPlugin::new(
-                        plugin_id,
-                        &key,
-                        &name,
-                        &config.path,
-                        config.plugin_config_format,
-                        config.enabled,
-                        message,
-                    ));
-                    continue;
-                }
-            };
-            info!("Sink container for plugin: {path} loaded successfully.");
-            sink_connectors.insert(
-                path.clone(),
-                SinkConnector {
+        let connector = match sink_connectors.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                info!("Sink container for plugin: {path} is already loaded.");
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                #[expect(
+                    unsafe_code,
+                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+                )]
+                let container = match unsafe { Container::<SinkApi>::load(&path) } {
+                    Ok(container) => container,
+                    Err(error) => {
+                        let message = format!("Failed to load sink container from {path}: {error}");
+                        error!("Sink: {name} ({key}) - {message}");
+                        failed_plugins.push(FailedPlugin::new(
+                            plugin_id,
+                            &key,
+                            &name,
+                            &config.path,
+                            config.plugin_config_format,
+                            config.enabled,
+                            message,
+                        ));
+                        continue;
+                    }
+                };
+                info!("Sink container for plugin: {path} loaded successfully.");
+
+                entry.insert(SinkConnector {
                     container,
                     plugins: Vec::new(),
-                },
-            );
-        } else {
-            info!("Sink container for plugin: {path} is already loaded.");
-        }
-
-        let connector = sink_connectors
-            .get_mut(&path)
-            .expect("sink container was just ensured for this path");
-        let version = get_plugin_version(&connector.container);
-        let init_error = init_sink(
-            &connector.container,
-            &config.plugin_config.clone().unwrap_or_default(),
-            config.delivery.guarantee,
-            plugin_id,
-        )
-        .err()
-        .map(|error| error.to_string());
-
-        connector.plugins.push(SinkConnectorPlugin {
-            id: plugin_id,
-            key: key.clone(),
-            name: name.clone(),
-            path: path.clone(),
-            version,
-            config_format: config.plugin_config_format,
-            consumers: vec![],
-            client: None,
-            error: init_error.clone(),
-            verbose: config.verbose,
-            benchmark: config.benchmark,
-            delivery: None,
-        });
-
-        if let Some(error) = init_error {
-            error!("Failed to initialize sink container with name: {name} ({key}). {error}");
-            continue;
-        }
-
-        let delivery =
-            sink_delivery::enable(&connector.container, plugin_id, &key, &config.delivery);
-        let setup = async {
-            // A delivery refusal names its own cause, so it is not reported as a consumer failure.
-            let delivery = delivery.map_err(|error| error.to_string())?;
-            let consumers_failed =
-                |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
-            let client = iggy_clients
-                .connect_sink_client()
-                .await
-                .map_err(consumers_failed)?;
-            match setup_sink_consumers(&key, &config, &client).await {
-                Ok(consumers) => Ok((client, consumers, delivery)),
-                Err(error) => {
-                    release_sink_client(client, plugin_id).await;
-                    Err(consumers_failed(error))
-                }
+                })
             }
         };
-        match setup.await {
-            Ok((client, consumers, delivery)) => {
-                let connector = sink_connectors
-                    .get_mut(&path)
-                    .expect("sink connector was inserted above");
-                let plugin = connector
-                    .plugins
-                    .iter_mut()
-                    .find(|plugin| plugin.id == plugin_id)
-                    .expect("sink plugin was pushed above");
-                plugin.client = Some(client);
-                plugin.delivery = delivery;
-                for (consumer, decoder, batch_size, transforms) in consumers {
-                    plugin.consumers.push(SinkConnectorConsumer {
-                        consumer,
-                        decoder,
-                        batch_size,
-                        transforms,
-                    });
-                }
-                info!(
-                    "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
-                );
-            }
-            Err(message) => {
-                error!("Sink: {name} ({key}) - {message}");
-                let connector = sink_connectors
-                    .get_mut(&path)
-                    .expect("sink connector was inserted above");
-                let close = connector.container.iggy_sink_close;
-                close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, &key);
-                if let Some(plugin) = connector
-                    .plugins
-                    .iter_mut()
-                    .find(|plugin| plugin.id == plugin_id)
-                {
-                    plugin.error = Some(message);
-                }
-            }
-        }
+        let plugin =
+            initialize_plugin(connector, plugin_id, &key, &path, &config, iggy_clients).await;
+        connector.plugins.push(plugin);
     }
 
     Ok((sink_connectors, failed_plugins))
 }
 
+async fn initialize_plugin(
+    connector: &SinkConnector,
+    plugin_id: u32,
+    key: &str,
+    path: &str,
+    config: &SinkConfig,
+    iggy_clients: &IggyClients,
+) -> SinkConnectorPlugin {
+    let name = &config.name;
+    let version = get_plugin_version(&connector.container);
+    let init_error = init_sink(
+        &connector.container,
+        &config.plugin_config.clone().unwrap_or_default(),
+        config.delivery.guarantee,
+        plugin_id,
+    )
+    .err()
+    .map(|error| error.to_string());
+
+    let mut plugin = SinkConnectorPlugin {
+        id: plugin_id,
+        key: key.to_owned(),
+        name: config.name.clone(),
+        path: path.to_owned(),
+        version,
+        config_format: config.plugin_config_format,
+        consumers: vec![],
+        client: None,
+        error: init_error.clone(),
+        verbose: config.verbose,
+        benchmark: config.benchmark,
+        delivery: None,
+    };
+
+    if let Some(error) = init_error {
+        error!("Failed to initialize sink container with name: {name} ({key}). {error}");
+        return plugin;
+    }
+
+    let enabled = sink_delivery::enable(&connector.container, plugin_id, key, &config.delivery);
+    let setup = async {
+        // A delivery refusal names its own cause, so it is not reported as a consumer failure.
+        let delivery = enabled.map_err(|error| error.to_string())?;
+        let consumers_failed =
+            |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
+        let client = iggy_clients
+            .connect_sink_client()
+            .await
+            .map_err(consumers_failed)?;
+        match setup_sink_consumers(key, config, &client).await {
+            Ok(consumers) => Ok((client, consumers, delivery)),
+            Err(error) => {
+                release_sink_client(client, plugin_id).await;
+                Err(consumers_failed(error))
+            }
+        }
+    };
+    match setup.await {
+        Ok((client, consumers, delivery)) => {
+            plugin.client = Some(client);
+            plugin.delivery = delivery;
+            for (consumer, decoder, batch_size, transforms) in consumers {
+                plugin.consumers.push(SinkConnectorConsumer {
+                    batch_size,
+                    consumer,
+                    decoder,
+                    transforms,
+                });
+            }
+            info!(
+                "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
+            );
+        }
+        Err(message) => {
+            error!("Sink: {name} ({key}) - {message}");
+
+            let close = connector.container.iggy_sink_close;
+            close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, key);
+            plugin.error = Some(message);
+        }
+    }
+    plugin
+}
+
 pub fn consume(
     sinks: Vec<SinkConnectorWrapper>,
-    context: Arc<RuntimeContext>,
+    context: &Arc<RuntimeContext>,
 ) -> Vec<(String, watch::Sender<()>, Vec<JoinHandle<()>>)> {
     let mut handles = Vec::new();
     for sink in sinks {
@@ -267,7 +271,7 @@ pub fn consume(
                 plugin.verbose,
                 plugin.benchmark,
                 &context.metrics,
-                context.clone(),
+                context,
             );
             handles.push((plugin.key, shutdown_tx, task_handles));
         }
@@ -279,8 +283,12 @@ pub fn consume(
 /// that ends last logs it out and shuts it down. A consumer shutdown can still
 /// store offsets after a stop stops waiting for its task, so the client must
 /// outlive it.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(crate) fn spawn_consume_tasks(
+#[expect(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "Startup and restart supply one client and the consumer settings for each stream"
+)]
+pub fn spawn_consume_tasks(
     plugin_id: u32,
     plugin_key: &str,
     consumers: Vec<(
@@ -295,7 +303,7 @@ pub(crate) fn spawn_consume_tasks(
     verbose: bool,
     benchmark: bool,
     metrics: &Arc<Metrics>,
-    context: Arc<RuntimeContext>,
+    context: &Arc<RuntimeContext>,
 ) -> (watch::Sender<()>, Vec<JoinHandle<()>>) {
     if benchmark {
         info!(
@@ -306,7 +314,7 @@ pub(crate) fn spawn_consume_tasks(
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     if consumers.is_empty() {
         // Without a task, nothing else shuts the client down.
-        tokio::spawn(release_sink_client(client, plugin_id));
+        drop(tokio::spawn(release_sink_client(client, plugin_id)));
         return (shutdown_tx, Vec::new());
     }
     // Each task gets its own reference and none stays here, so the task that
@@ -314,7 +322,7 @@ pub(crate) fn spawn_consume_tasks(
     let clients = vec![client; consumers.len()];
     let mut task_handles = Vec::new();
     let labels = Arc::new(SinkLabels::new(plugin_key));
-    for ((mut consumer, decoder, batch_size, transforms), client) in
+    for ((mut consumer, decoder, batch_size, transforms), task_client) in
         consumers.into_iter().zip(clients)
     {
         let plugin_key = plugin_key.to_string();
@@ -329,7 +337,7 @@ pub(crate) fn spawn_consume_tasks(
         let handle = tokio::spawn(async move {
             let mut messages = ConsumerMessages {
                 consumer: &mut consumer,
-                client: &client,
+                client: &task_client,
             };
             let result = async {
                 let task = SinkTask {
@@ -373,7 +381,7 @@ pub(crate) fn spawn_consume_tasks(
                     "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
                 );
             }
-            release_sink_client(client, plugin_id).await;
+            release_sink_client(task_client, plugin_id).await;
         });
         task_handles.push(handle);
     }
@@ -384,7 +392,7 @@ pub(crate) fn spawn_consume_tasks(
 /// its last reference. Each holder calls it once it is done with the client. A
 /// closed connection alone keeps its session, and with it the group members,
 /// until the session times out.
-pub(crate) async fn release_sink_client(client: Arc<IggyClient>, plugin_id: u32) {
+pub async fn release_sink_client(client: Arc<IggyClient>, plugin_id: u32) {
     let Some(client) = Arc::into_inner(client) else {
         return;
     };
@@ -399,14 +407,21 @@ pub(crate) async fn release_sink_client(client: Arc<IggyClient>, plugin_id: u32)
 }
 
 /// The reads of a sink task, and the calls that resume a partition that its reader stopped.
-pub(crate) trait SinkMessages:
-    Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin
+pub trait SinkMessages:
+    Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin + Send + Sync
 {
     type Offsets: SinkOffsets;
 
-    async fn abandon_operation(&mut self, operation: u64) -> Result<(), IggyError>;
+    fn abandon_operation(
+        &mut self,
+        operation: u64,
+    ) -> impl Future<Output = Result<(), IggyError>> + Send;
 
-    async fn seek(&mut self, partition_id: u32, start: PollingStrategy) -> Result<(), IggyError>;
+    fn seek(
+        &mut self,
+        partition_id: u32,
+        start: PollingStrategy,
+    ) -> impl Future<Output = Result<(), IggyError>> + Send;
 
     /// A handle that stores the offsets of checkpoints that the reads yielded, from a task of
     /// its own while the reads go on.
@@ -414,7 +429,7 @@ pub(crate) trait SinkMessages:
 }
 
 /// Stores the offsets of checkpoints that the reads of a sink task yielded.
-pub(crate) trait SinkOffsets: Clone + Send + 'static {
+pub trait SinkOffsets: Clone + Sync + Send + 'static {
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send;
 }
 
@@ -424,7 +439,7 @@ impl SinkOffsets for IggyConsumerState {
     }
 }
 
-pub(crate) async fn consume_messages(
+pub async fn consume_messages(
     task: &SinkTask,
     messages: &mut impl SinkMessages,
     mut shutdown_rx: watch::Receiver<()>,
@@ -445,25 +460,24 @@ pub(crate) async fn consume_messages(
     let mut next = None;
 
     loop {
-        let message = match next.take() {
-            Some(message) => Some(message),
-            None => {
-                let message = tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        info!("Sink connector with ID: {plugin_id} received shutdown signal");
-                        None
-                    }
-                    msg = messages.next() => msg,
-                };
-                match message {
-                    Some(Ok(message)) => Some(message),
-                    Some(Err(error)) => {
-                        metrics.inc_errors_with_labels(&labels.counter);
-                        handle_read_error(messages, error, plugin_id, topic_metadata).await;
-                        continue;
-                    }
-                    None => None,
+        let message = if let Some(message) = next.take() {
+            Some(message)
+        } else {
+            let message = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    info!("Sink connector with ID: {plugin_id} received shutdown signal");
+                    None
                 }
+                msg = messages.next() => msg,
+            };
+            match message {
+                Some(Ok(message)) => Some(message),
+                Some(Err(error)) => {
+                    metrics.inc_errors_with_labels(&labels.counter);
+                    handle_read_error(messages, error, plugin_id, topic_metadata).await;
+                    continue;
+                }
+                None => None,
             }
         };
 
@@ -489,14 +503,14 @@ pub(crate) async fn consume_messages(
             continue;
         };
 
-        let messages = std::mem::take(&mut batch);
-        task.send_batch(
-            partition_id,
-            current_offset,
-            messages,
-            BatchPolicy::AtMostOnce,
-        )
-        .await?;
+        let _: SinkBatchTiming = task
+            .send_batch(
+                partition_id,
+                current_offset,
+                &mut batch,
+                BatchPolicy::AtMostOnce,
+            )
+            .await?;
         if stopping {
             break;
         }
@@ -506,7 +520,7 @@ pub(crate) async fn consume_messages(
 }
 
 /// What every batch of one consume task shares.
-pub(crate) struct SinkTask {
+pub struct SinkTask {
     pub(crate) plugin_id: u32,
     pub(crate) plugin_key: String,
     pub(crate) consume: ConsumeCallback,
@@ -522,7 +536,7 @@ pub(crate) struct SinkTask {
     pub(crate) labels: Arc<SinkLabels>,
 }
 
-pub(crate) fn serialize_topic_metadata(
+pub fn serialize_topic_metadata(
     plugin_id: u32,
     topic_metadata: &TopicMetadata,
 ) -> Result<Bytes, RuntimeError> {
@@ -543,7 +557,7 @@ impl SinkTask {
         &self,
         partition_id: u32,
         current_offset: u64,
-        messages: Vec<IggyMessage>,
+        messages: &mut Vec<IggyMessage>,
         policy: BatchPolicy,
     ) -> Result<SinkBatchTiming, RuntimeError> {
         let plugin_id = self.plugin_id;
@@ -556,28 +570,16 @@ impl SinkTask {
             debug!("Processing {messages_count} messages for sink connector with ID: {plugin_id}");
         }
         let start = Instant::now();
-        let result = process_messages(
-            plugin_id,
-            partition_id,
-            current_offset,
-            &self.topic_metadata,
-            &self.topic_meta,
-            messages,
-            &self.consume,
-            &self.transforms,
-            &self.decoder,
-            policy,
-            &self.metrics,
-            &self.labels,
-        )
-        .await;
+        let result = self
+            .process_messages(partition_id, current_offset, messages, policy)
+            .await;
         let elapsed = start.elapsed();
         // Total always records; sub-stages only on success (no 0-sample skew).
         self.metrics
             .observe_stage_with_labels(&self.labels.stage_total, elapsed);
 
-        let (processed_count, runs, decode_us, prepare_us, ffi_us) = match &result {
-            Ok(timing) => {
+        let (processed_count, runs, decode_us, prepare_us, ffi_us) =
+            result.as_ref().map_or((0, 0, 0, 0, 0), |timing| {
                 let prepare_elapsed = elapsed
                     .saturating_sub(timing.ffi_elapsed)
                     .saturating_sub(timing.decode_elapsed);
@@ -594,9 +596,7 @@ impl SinkTask {
                     benchmark::as_micros(prepare_elapsed),
                     benchmark::as_micros(timing.ffi_elapsed),
                 )
-            }
-            Err(_) => (0, 0, 0, 0, 0),
-        };
+            });
 
         if self.benchmark {
             benchmark::emit_sink_event(
@@ -699,7 +699,7 @@ async fn handle_read_error(
 }
 
 /// A partition that the reader stopped, as [`stopped_read`] found it.
-pub(crate) enum StoppedRead {
+pub enum StoppedRead {
     /// A read with an unknown outcome blocked the partition, and its operation was abandoned.
     Abandoned(u32),
     /// The reader could not read again the messages that a lost read committed, and `skip`
@@ -722,7 +722,7 @@ pub(crate) enum StoppedRead {
 /// Finds the partition that a read error stopped, for either delivery guarantee. It abandons
 /// the operation that blocks a partition and logs what needs no decision of the caller. `None`
 /// is an error that the reader retries by itself.
-pub(crate) async fn stopped_read(
+pub async fn stopped_read(
     messages: &mut impl SinkMessages,
     error: &ReadError,
     plugin_id: u32,
@@ -817,6 +817,10 @@ impl SinkMessages for ConsumerMessages<'_> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "The SDK exports a static NUL-terminated version string from the loaded library"
+)]
 fn get_plugin_version(container: &Container<SinkApi>) -> String {
     unsafe {
         let version_ptr = (container.iggy_sink_version)();
@@ -826,13 +830,14 @@ fn get_plugin_version(container: &Container<SinkApi>) -> String {
     }
 }
 
-pub(crate) fn init_sink(
+pub fn init_sink(
     container: &Container<SinkApi>,
     plugin_config: &serde_json::Value,
     guarantee: DeliveryGuarantee,
     id: u32,
 ) -> Result<(), RuntimeError> {
-    let plugin_config = serde_json::to_string(plugin_config).expect("Invalid sink plugin config.");
+    let plugin_config = serde_json::to_string(plugin_config)
+        .map_err(|_| RuntimeError::CannotConvertConfiguration)?;
     let open = match guarantee {
         DeliveryGuarantee::AtLeastOnce => container
             .iggy_sink_open_at_least_once
@@ -854,7 +859,7 @@ pub(crate) fn init_sink(
     }
 }
 
-pub(crate) async fn setup_sink_consumers(
+pub async fn setup_sink_consumers(
     key: &str,
     config: &SinkConfig,
     iggy_client: &IggyClient,
@@ -880,14 +885,14 @@ pub(crate) async fn setup_sink_consumers(
     };
 
     let mut consumers = Vec::new();
-    for stream in config.streams.iter() {
+    for stream in &config.streams {
         let poll_options = poll_options(stream, config.delivery.guarantee)?;
         let default_consumer_group = format!("iggy-connect-sink-{key}");
         let consumer_group = stream
             .consumer_group
             .as_deref()
             .unwrap_or(&default_consumer_group);
-        for topic in stream.topics.iter() {
+        for topic in &stream.topics {
             let mut consumer = iggy_client
                 .consumer_group(consumer_group, &stream.stream, topic)?
                 .create_consumer_group_if_not_exists()
@@ -897,19 +902,23 @@ pub(crate) async fn setup_sink_consumers(
             consumer.init().await?;
             let decoder: Arc<dyn StreamDecoder> = match stream.schema {
                 Schema::Avro => {
-                    let config = AvroConfig {
+                    let avro_config = AvroConfig {
                         schema_json: stream.avro_schema_json.clone(),
                         schema_path: stream.avro_schema_path.clone(),
                         ..AvroConfig::default()
                     };
-                    Arc::new(AvroStreamDecoder::try_new(config).map_err(|error| {
+                    Arc::new(AvroStreamDecoder::try_new(avro_config).map_err(|error| {
                         RuntimeError::InvalidConfiguration(format!(
                             "Failed to create Avro decoder for stream '{}': {error}",
                             stream.stream
                         ))
                     })?)
                 }
-                other => other.decoder(),
+                other @ (Schema::Json
+                | Schema::Raw
+                | Schema::Text
+                | Schema::Proto
+                | Schema::FlatBuffer) => other.decoder(),
             };
             consumers.push((consumer, decoder, poll_options.count, transforms.clone()));
         }
@@ -950,9 +959,9 @@ fn poll_options(
     Ok(options)
 }
 
-/// How [`process_messages`] treats a message it cannot hand over and a failed plugin call.
+/// How [`SinkTask::process_messages`] treats a message it cannot hand over and a failed plugin call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BatchPolicy {
+pub enum BatchPolicy {
     /// Count and skip what fails, and send every run.
     AtMostOnce,
     /// End the batch at the first failed call, and at an invalid message unless the policy
@@ -962,7 +971,7 @@ pub(crate) enum BatchPolicy {
 
 /// Why an at-least-once batch ended before the plugin accepted all of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchFailure {
+pub struct BatchFailure {
     pub status: SinkCallStatus,
     /// The first message that the failure leaves incomplete.
     pub offset: u64,
@@ -975,235 +984,291 @@ struct InvalidMessage {
     reason: String,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_messages(
-    plugin_id: u32,
-    partition_id: u32,
-    current_offset: u64,
-    topic_metadata: &TopicMetadata,
-    topic_meta: &Bytes,
-    messages: Vec<IggyMessage>,
-    consume: &ConsumeCallback,
-    transforms: &Vec<Arc<dyn Transform>>,
-    decoder: &Arc<dyn StreamDecoder>,
-    policy: BatchPolicy,
-    metrics: &Arc<Metrics>,
-    labels: &SinkLabels,
-) -> Result<SinkBatchTiming, RuntimeError> {
-    let batch_offset = messages.first().map_or(0, |message| message.header.offset);
-    let stop_on_invalid = policy == BatchPolicy::AtLeastOnce(InvalidMessages::Stop);
-    let count = messages.len();
-    // Per-message drops are accumulated and flushed once after the loops to
-    // avoid a Family lookup per message under decode/transform/error storms.
-    let mut error_count = 0u64;
-    let mut filtered_count = 0u64;
-    let mut failure = None;
+impl SinkTask {
+    async fn process_messages(
+        &self,
+        partition_id: u32,
+        current_offset: u64,
+        messages: &mut Vec<IggyMessage>,
+        policy: BatchPolicy,
+    ) -> Result<SinkBatchTiming, RuntimeError> {
+        let metrics = &self.metrics;
+        let labels = &self.labels;
+        let batch_offset = messages.first().map_or(0, |message| message.header.offset);
+        let stop_on_invalid = policy == BatchPolicy::AtLeastOnce(InvalidMessages::Stop);
 
-    // Decode is timed separately from transform + serialize so the sink's
-    // stage="decode" / stage="prepare" labels mean the same as the source's.
-    let decode_start = Instant::now();
-    let mut decoded = Vec::with_capacity(count);
-    for message in messages {
-        // Read before the payload moves out, but acted on only after the payload decodes: a
-        // message whose payload fails is dropped anyway, and counting its headers too would
-        // count one message twice.
-        let headers = user_headers(&message);
-        let IggyMessage {
-            header, payload, ..
-        } = message;
-        let payload = match decoder.decode(payload.into()) {
-            Ok(payload) => payload,
-            Err(error) => {
-                error!(
-                    "Failed to decode message payload (id: {}, offset: {}) for sink connector with ID: {plugin_id}. {error}",
-                    header.id, header.offset
-                );
-                error_count += 1;
-                if stop_on_invalid {
-                    failure = Some(BatchFailure::invalid(
-                        header.offset,
-                        format!("The payload does not decode: {error}"),
-                    ));
-                    break;
-                }
-                continue;
-            }
-        };
-        let headers = match headers {
-            Ok(headers) => headers,
-            Err(reason) => {
-                // Core already warned about a failed wire check without naming the connector.
-                error!(
-                    "Failed to decode user headers (id: {}, offset: {}) for sink connector with ID: {plugin_id}. {reason}",
-                    header.id, header.offset
-                );
-                error_count += 1;
-                if stop_on_invalid {
-                    failure = Some(BatchFailure::invalid(
-                        header.offset,
-                        format!("The user headers do not decode: {reason}"),
-                    ));
-                    break;
-                }
-                None
-            }
-        };
-        decoded.push(DecodedMessage {
-            id: Some(header.id),
-            offset: Some(header.offset),
-            checksum: Some(header.checksum),
-            timestamp: Some(header.timestamp),
-            origin_timestamp: Some(header.origin_timestamp),
-            headers,
-            payload,
-        });
-    }
-    let decode_elapsed = decode_start.elapsed();
+        // Per-message drops are accumulated and flushed once after the loops to
+        // avoid a Family lookup per message under decode/transform/error storms.
+        let mut error_count = 0u64;
+        let mut filtered_count = 0u64;
+        let mut failure = None;
 
-    // One `Schema` tag covers a whole FFI call, so messages are grouped into
-    // contiguous runs of the same payload variant and each run is sent on its
-    // own. No decoder mixes variants within one configured instance, but a
-    // transform can: `ProtoConvert` returns `Payload::Raw` when it can encode a
-    // message against its descriptor and `Payload::Proto` when it cannot, which
-    // turns on the message rather than the config. A uniform batch stays one run
-    // and one call.
-    let mut runs: Vec<(Schema, Vec<RawMessage>)> = Vec::with_capacity(1);
-    let mut remaining = decoded.len();
-    for message in decoded {
+        // Decode is timed separately from transform + serialize so the sink's
+        // stage="decode" / stage="prepare" labels mean the same as the source's.
+        let decode_start = Instant::now();
+
+        let decoded = self.decode_batch(messages, stop_on_invalid, &mut error_count, &mut failure);
+        let decode_elapsed = decode_start.elapsed();
+        let mut runs = self.prepare_runs(
+            decoded,
+            batch_offset,
+            stop_on_invalid,
+            &mut error_count,
+            &mut filtered_count,
+            &mut failure,
+        );
+        metrics.inc_errors_by_with_labels(&labels.counter, error_count);
+        if filtered_count > 0 {
+            metrics.inc_messages_filtered_with_labels(&labels.counter, filtered_count);
+        }
         if failure.is_some() {
-            break;
-        }
-        remaining -= 1;
-        let message_offset = message.offset.unwrap_or(batch_offset);
-        let mut current_message = Some(message);
-        let mut transform_failed = false;
-        for transform in transforms.iter() {
-            let Some(message) = current_message.take() else {
-                break;
-            };
-            // Sink batches can deliver valid siblings after a transform failure.
-            // Source batches instead reject the checkpoint for the entire batch.
-            match transform.transform(topic_metadata, message) {
-                Ok(next) => current_message = next,
-                Err(error) => {
-                    error!(
-                        "Transform '{:?}' failed for sink connector with ID: {plugin_id}, stream: {}, topic: {}, offset: {message_offset}: {error}",
-                        transform.r#type(),
-                        topic_metadata.stream,
-                        topic_metadata.topic
-                    );
-                    error_count += 1;
-                    transform_failed = true;
-                    if stop_on_invalid {
-                        failure = Some(BatchFailure::invalid(
-                            message_offset,
-                            format!("Transform '{:?}' failed: {error}", transform.r#type()),
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
-        if transform_failed {
-            continue;
+            // The batch stops at the invalid message, so nothing of it reaches the plugin.
+            return Ok(SinkBatchTiming {
+                processed_count: 0,
+                runs: 0,
+                decode_elapsed,
+                ffi_elapsed: Duration::ZERO,
+                failure,
+            });
         }
 
-        // Filter contract: transform returning Ok(None) is an intentional drop.
-        let Some(message) = current_message else {
-            filtered_count += 1;
-            continue;
-        };
-
-        let (schema, raw_message) = match to_raw_message(message, plugin_id) {
-            Ok(raw) => raw,
-            Err(invalid) => {
-                error_count += 1;
-                if stop_on_invalid {
-                    failure = Some(BatchFailure::invalid(
-                        invalid.offset.unwrap_or(message_offset),
-                        invalid.reason,
-                    ));
-                }
-                continue;
-            }
-        };
-        match runs.last_mut() {
-            Some((run_schema, run)) if *run_schema == schema => run.push(raw_message),
-            _ => {
-                // Only the first run is sized to the batch. Reserving what is
-                // left for every run would cost O(n^2) slots on a batch that
-                // alternates variants, and any run after the first is rare
-                // enough to be worth growing on demand.
-                let mut run = if runs.is_empty() {
-                    Vec::with_capacity(remaining + 1)
-                } else {
-                    Vec::new()
-                };
-                run.push(raw_message);
-                runs.push((schema, run));
-            }
+        // A batch that lost every message still reaches the sink, as it always has.
+        // There is no payload to read a tag from, so it carries the stream's
+        // configured schema. That is the decoder's wire format rather than a payload
+        // variant, which is safe only because the run is empty: a tag is read back
+        // once per message, so an empty run never has it interpreted. Anything that
+        // starts branching on the tag for whole-batch behaviour has to revisit this.
+        if runs.is_empty() {
+            runs.push((self.decoder.schema(), Vec::new()));
         }
-    }
 
-    metrics.inc_errors_by_with_labels(&labels.counter, error_count);
-    if filtered_count > 0 {
-        metrics.inc_messages_filtered_with_labels(&labels.counter, filtered_count);
-    }
-    if failure.is_some() {
-        // The batch stops at the invalid message, so nothing of it reaches the plugin.
-        return Ok(SinkBatchTiming {
-            processed_count: 0,
-            runs: 0,
-            decode_elapsed,
-            ffi_elapsed: Duration::ZERO,
-            failure,
-        });
-    }
-
-    // A batch that lost every message still reaches the sink, as it always has.
-    // There is no payload to read a tag from, so it carries the stream's
-    // configured schema. That is the decoder's wire format rather than a payload
-    // variant, which is safe only because the run is empty: a tag is read back
-    // once per message, so an empty run never has it interpreted. Anything that
-    // starts branching on the tag for whole-batch behaviour has to revisit this.
-    if runs.is_empty() {
-        runs.push((decoder.schema(), Vec::new()));
-    }
-
-    let mut calls = 0usize;
-    let mut processed_count = 0usize;
-
-    let consume = *consume;
-    let mut ffi_elapsed = Duration::ZERO;
-    for (schema, run) in runs {
-        let run_offset = run.first().map_or(batch_offset, |message| message.offset);
-        let messages_metadata = MessagesMetadata {
+        self.call_runs(
             partition_id,
             current_offset,
-            schema,
-        };
-        let messages_meta = postcard::to_allocvec(&messages_metadata).map_err(|error| {
+            batch_offset,
+            runs,
+            policy,
+            decode_elapsed,
+        )
+        .await
+    }
+
+    fn decode_batch(
+        &self,
+        messages: &mut Vec<IggyMessage>,
+        stop_on_invalid: bool,
+        error_count: &mut u64,
+        failure: &mut Option<BatchFailure>,
+    ) -> Vec<DecodedMessage> {
+        let plugin_id = self.plugin_id;
+        let mut decoded = Vec::with_capacity(messages.len());
+        for message in messages.drain(..) {
+            // Read before the payload moves out, but acted on only after the payload decodes: a
+            // message whose payload fails is dropped anyway, and counting its headers too would
+            // count one message twice.
+            let headers = user_headers(&message);
+            let IggyMessage {
+                header, payload, ..
+            } = message;
+            let payload = match self.decoder.decode(payload.into()) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    error!(
+                        "Failed to decode message payload (id: {}, offset: {}) for sink connector with ID: {plugin_id}. {error}",
+                        header.id, header.offset
+                    );
+                    *error_count += 1;
+                    if stop_on_invalid {
+                        *failure = Some(BatchFailure::invalid(
+                            header.offset,
+                            format!("The payload does not decode: {error}"),
+                        ));
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let headers = match headers {
+                Ok(headers) => headers,
+                Err(reason) => {
+                    // Core already warned about a failed wire check without naming the connector.
+                    error!(
+                        "Failed to decode user headers (id: {}, offset: {}) for sink connector with ID: {plugin_id}. {reason}",
+                        header.id, header.offset
+                    );
+                    *error_count += 1;
+                    if stop_on_invalid {
+                        *failure = Some(BatchFailure::invalid(
+                            header.offset,
+                            format!("The user headers do not decode: {reason}"),
+                        ));
+                        break;
+                    }
+                    None
+                }
+            };
+            decoded.push(DecodedMessage {
+                id: Some(header.id),
+                offset: Some(header.offset),
+                checksum: Some(header.checksum),
+                timestamp: Some(header.timestamp),
+                origin_timestamp: Some(header.origin_timestamp),
+                headers,
+                payload,
+            });
+        }
+        decoded
+    }
+
+    fn prepare_runs(
+        &self,
+        decoded: Vec<DecodedMessage>,
+        batch_offset: u64,
+        stop_on_invalid: bool,
+        error_count: &mut u64,
+        filtered_count: &mut u64,
+        failure: &mut Option<BatchFailure>,
+    ) -> Vec<(Schema, Vec<RawMessage>)> {
+        let plugin_id = self.plugin_id;
+        let topic_metadata = &self.topic_metadata;
+        // One `Schema` tag covers a whole FFI call, so messages are grouped into
+        // contiguous runs of the same payload variant and each run is sent on its
+        // own. No decoder mixes variants within one configured instance, but a
+        // transform can: `ProtoConvert` returns `Payload::Raw` when it can encode a
+        // message against its descriptor and `Payload::Proto` when it cannot, which
+        // turns on the message rather than the config. A uniform batch stays one run
+        // and one call.
+        let mut runs: Vec<(Schema, Vec<RawMessage>)> = Vec::with_capacity(1);
+        let mut remaining = decoded.len();
+        for input in decoded {
+            if failure.is_some() {
+                break;
+            }
+            remaining -= 1;
+            let message_offset = input.offset.unwrap_or(batch_offset);
+            let mut current_message = Some(input);
+            let mut transform_failed = false;
+            for transform in &self.transforms {
+                let Some(input_message) = current_message.take() else {
+                    break;
+                };
+                // Sink batches can deliver valid siblings after a transform failure.
+                // Source batches instead reject the checkpoint for the entire batch.
+                match transform.transform(topic_metadata, input_message) {
+                    Ok(next) => current_message = next,
+                    Err(error) => {
+                        error!(
+                            "Transform '{:?}' failed for sink connector with ID: {plugin_id}, stream: {}, topic: {}, offset: {message_offset}: {error}",
+                            transform.r#type(),
+                            topic_metadata.stream,
+                            topic_metadata.topic
+                        );
+                        *error_count += 1;
+                        transform_failed = true;
+                        if stop_on_invalid {
+                            *failure = Some(BatchFailure::invalid(
+                                message_offset,
+                                format!("Transform '{:?}' failed: {error}", transform.r#type()),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            if transform_failed {
+                continue;
+            }
+
+            // Filter contract: transform returning Ok(None) is an intentional drop.
+            let Some(message) = current_message else {
+                *filtered_count += 1;
+                continue;
+            };
+
+            let (schema, raw_message) = match to_raw_message(message, plugin_id) {
+                Ok(raw) => raw,
+                Err(invalid) => {
+                    *error_count += 1;
+                    if stop_on_invalid {
+                        *failure = Some(BatchFailure::invalid(
+                            invalid.offset.unwrap_or(message_offset),
+                            invalid.reason,
+                        ));
+                    }
+                    continue;
+                }
+            };
+            match runs.last_mut() {
+                Some((run_schema, run)) if *run_schema == schema => run.push(raw_message),
+                _ => {
+                    // Only the first run is sized to the batch. Reserving what is
+                    // left for every run would cost O(n^2) slots on a batch that
+                    // alternates variants, and any run after the first is rare
+                    // enough to be worth growing on demand.
+                    let mut run = if runs.is_empty() {
+                        Vec::with_capacity(remaining + 1)
+                    } else {
+                        Vec::new()
+                    };
+                    run.push(raw_message);
+                    runs.push((schema, run));
+                }
+            }
+        }
+
+        runs
+    }
+
+    async fn call_runs(
+        &self,
+        partition_id: u32,
+        current_offset: u64,
+        batch_offset: u64,
+        runs: Vec<(Schema, Vec<RawMessage>)>,
+        policy: BatchPolicy,
+        decode_elapsed: Duration,
+    ) -> Result<SinkBatchTiming, RuntimeError> {
+        let plugin_id = self.plugin_id;
+        let topic_metadata = &self.topic_metadata;
+        let labels = &self.labels;
+        let metrics = &self.metrics;
+        let mut failure = None;
+        let mut calls = 0usize;
+        let mut processed_count = 0usize;
+
+        let consume = self.consume;
+        let mut ffi_elapsed = Duration::ZERO;
+        for (schema, run) in runs {
+            let run_offset = run.first().map_or(batch_offset, |message| message.offset);
+            let messages_metadata = MessagesMetadata {
+                partition_id,
+                current_offset,
+                schema,
+            };
+            let messages_meta = postcard::to_allocvec(&messages_metadata).map_err(|error| {
             error!(
                 "Failed to serialize messages metadata for sink connector with ID: {plugin_id}. {error}"
             );
             RuntimeError::FailedToSerializeMessagesMetadata
         })?;
 
-        let run_len = run.len();
-        let messages = postcard::to_allocvec(&RawMessages {
-            schema,
-            messages: run,
-        })
-        .map_err(|error| {
-            error!("Failed to serialize messages for sink connector with ID: {plugin_id}. {error}");
-            RuntimeError::FailedToSerializeRawMessages
-        })?;
+            let run_len = run.len();
+            let messages = postcard::to_allocvec(&RawMessages {
+                schema,
+                messages: run,
+            })
+            .map_err(|error| {
+                error!(
+                    "Failed to serialize messages for sink connector with ID: {plugin_id}. {error}"
+                );
+                RuntimeError::FailedToSerializeRawMessages
+            })?;
 
-        let ffi_start = Instant::now();
-        let topic_meta = topic_meta.clone();
-        // The call holds its thread until the plugin returns, its own retries included, so it
-        // runs on the blocking pool rather than on a worker that other connectors share.
-        let result = spawn_blocking(move || {
+            let ffi_start = Instant::now();
+            let topic_meta = self.topic_meta.clone();
+            // The call holds its thread until the plugin returns, its own retries included, so it
+            // runs on the blocking pool rather than on a worker that other connectors share.
+            let result = spawn_blocking(move || {
             (consume)(
                 plugin_id,
                 topic_meta.as_ptr(),
@@ -1221,43 +1286,44 @@ pub(crate) async fn process_messages(
             );
             -1
         });
-        ffi_elapsed += ffi_start.elapsed();
-        calls += 1;
-        let status = SinkCallStatus::from(result);
-        if status.is_success() {
-            processed_count += run_len;
-            continue;
+            ffi_elapsed += ffi_start.elapsed();
+            calls += 1;
+            let status = SinkCallStatus::from(result);
+            if status.is_success() {
+                processed_count += run_len;
+                continue;
+            }
+            error!(
+                "Failed to consume {run_len} messages for sink connector with ID: {plugin_id}, stream: {}, topic: {}, schema: {schema}, status: {result}",
+                topic_metadata.stream, topic_metadata.topic
+            );
+            metrics.inc_errors_with_labels(&labels.counter);
+            if policy != BatchPolicy::AtMostOnce {
+                failure = Some(BatchFailure {
+                    status,
+                    offset: run_offset,
+                    reason: format!("The sink failed {run_len} messages with status: {result}"),
+                });
+                break;
+            }
         }
-        error!(
-            "Failed to consume {run_len} messages for sink connector with ID: {plugin_id}, stream: {}, topic: {}, schema: {schema}, status: {result}",
-            topic_metadata.stream, topic_metadata.topic
-        );
-        metrics.inc_errors_with_labels(&labels.counter);
-        if policy != BatchPolicy::AtMostOnce {
-            failure = Some(BatchFailure {
-                status,
-                offset: run_offset,
-                reason: format!("The sink failed {run_len} messages with status: {result}"),
-            });
-            break;
-        }
+
+        // Counted once every call has been made, so a serialisation failure above
+        // cannot leave calls on the counter that never happened.
+        metrics.inc_sink_runs_with_labels(&labels.counter, calls as u64);
+
+        Ok(SinkBatchTiming {
+            processed_count,
+            runs: calls,
+            decode_elapsed,
+            ffi_elapsed,
+            failure,
+        })
     }
-
-    // Counted once every call has been made, so a serialisation failure above
-    // cannot leave calls on the counter that never happened.
-    metrics.inc_sink_runs_with_labels(&labels.counter, calls as u64);
-
-    Ok(SinkBatchTiming {
-        processed_count,
-        runs: calls,
-        decode_elapsed,
-        ffi_elapsed,
-        failure,
-    })
 }
 
 impl BatchFailure {
-    fn invalid(offset: u64, reason: String) -> Self {
+    const fn invalid(offset: u64, reason: String) -> Self {
         Self {
             status: SinkCallStatus::PermanentFailure,
             offset,
@@ -1371,7 +1437,7 @@ fn to_raw_message(
     ))
 }
 
-pub(crate) struct SinkBatchTiming {
+pub struct SinkBatchTiming {
     pub(crate) processed_count: usize,
     /// FFI calls the batch was split into, one per contiguous payload variant. Fewer when an
     /// at-least-once batch stops at a failed call.
@@ -1385,6 +1451,12 @@ pub(crate) struct SinkBatchTiming {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    unused_results,
+    reason = "Tests reuse fixture names and verify state after each operation"
+)]
 mod tests {
     use super::*;
     use dashmap::{DashMap, DashSet};
@@ -1429,6 +1501,10 @@ mod tests {
     const TEST_CURRENT_OFFSET: u64 = 10_000;
 
     /// Records the batch the FFI call carried and returns its run schema.
+    #[expect(
+        unsafe_code,
+        reason = "The runtime retains both serialized buffers throughout the test callback"
+    )]
     fn capture_batch(
         plugin_id: u32,
         messages_meta_ptr: *const u8,
@@ -1603,7 +1679,7 @@ mod tests {
                 timestamp: 0,
                 origin_timestamp: 0,
                 user_headers_length: 0,
-                payload_length: payload.len() as u32,
+                payload_length: u32::try_from(payload.len()).unwrap(),
                 reserved: 0,
             },
             payload: payload.into(),
@@ -1666,35 +1742,19 @@ mod tests {
         consume: ConsumeCallback,
         decoder: Arc<dyn StreamDecoder>,
         transforms: Vec<Arc<dyn Transform>>,
-        messages: Vec<IggyMessage>,
+        mut messages: Vec<IggyMessage>,
         policy: BatchPolicy,
     ) -> (SinkBatchTiming, Arc<Metrics>) {
         let metrics = Arc::new(Metrics::init());
-        let labels = SinkLabels::new("test_sink");
-        let topic_metadata = TopicMetadata {
-            stream: "test_stream".to_owned(),
-            topic: "test_topic".to_owned(),
+        let task = SinkTask {
+            decoder,
+            transforms,
+            ..test_task(plugin_id, consume, &metrics)
         };
-
-        let topic_meta = serialize_topic_metadata(plugin_id, &topic_metadata)
-            .expect("the topic metadata should serialize");
-
-        let timing = process_messages(
-            plugin_id,
-            0,
-            TEST_CURRENT_OFFSET,
-            &topic_metadata,
-            &topic_meta,
-            messages,
-            &consume,
-            &transforms,
-            &decoder,
-            policy,
-            &metrics,
-            &labels,
-        )
-        .await
-        .expect("processing the batch should succeed");
+        let timing = task
+            .process_messages(0, TEST_CURRENT_OFFSET, &mut messages, policy)
+            .await
+            .expect("processing the batch should succeed");
         (timing, metrics)
     }
 
@@ -1719,8 +1779,7 @@ mod tests {
     fn captured(plugin_id: u32) -> Vec<ConsumedBatch> {
         CONSUMED
             .remove(&plugin_id)
-            .map(|(_, batches)| batches)
-            .unwrap_or_default()
+            .map_or_default(|(_, batches)| batches)
     }
 
     /// A recovery call of the sink loop.
@@ -1775,7 +1834,7 @@ mod tests {
 
     impl<S> Stream for FakeMessages<S>
     where
-        S: Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin,
+        S: Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin + Send + Sync,
     {
         type Item = S::Item;
 
@@ -1786,11 +1845,15 @@ mod tests {
 
     impl<S> SinkMessages for FakeMessages<S>
     where
-        S: Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin,
+        S: Stream<Item = Result<iggy::prelude::ReceivedMessage, ReadError>> + Unpin + Send + Sync,
     {
         type Offsets = NoOffsets;
 
         /// As the client does, the first abandon frees `operation`.
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "The in-memory reader completes the asynchronous consumer operation immediately"
+        )]
         async fn abandon_operation(&mut self, operation: u64) -> Result<(), IggyError> {
             let abandoned = self.calls.contains(&Recovery::Abandon(operation));
             self.calls.push(Recovery::Abandon(operation));
@@ -1800,6 +1863,10 @@ mod tests {
             self.abandon.clone()
         }
 
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "The in-memory reader completes the asynchronous consumer operation immediately"
+        )]
         async fn seek(
             &mut self,
             partition_id: u32,
@@ -2327,7 +2394,7 @@ mod tests {
     }
 
     fn with_raw_user_headers(mut message: IggyMessage, headers: Vec<u8>) -> IggyMessage {
-        message.header.user_headers_length = headers.len() as u32;
+        message.header.user_headers_length = u32::try_from(headers.len()).unwrap();
         message.user_headers = Some(headers.into());
         message
     }
@@ -2410,7 +2477,7 @@ mod tests {
         let plugin_id = next_plugin_id();
         let mut message = message_with_unknown_header_kind(0);
         message.payload = Bytes::from_static(b"not json");
-        message.header.payload_length = message.payload.len() as u32;
+        message.header.payload_length = u32::try_from(message.payload.len()).unwrap();
 
         let (_, metrics) = run_with(
             plugin_id,
@@ -2422,7 +2489,7 @@ mod tests {
         .await;
 
         assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
-        assert!(captured(plugin_id)[0].offsets.is_empty());
+        assert_eq!(captured(plugin_id)[0].offsets, [] as [u64; 0]);
     }
 
     #[tokio::test]
@@ -2475,7 +2542,7 @@ mod tests {
         assert_eq!(timing.processed_count, 0);
         assert_eq!(timing.runs, 1, "an empty batch is still one FFI call");
         assert_eq!(batches.len(), 1);
-        assert!(batches[0].offsets.is_empty());
+        assert_eq!(batches[0].offsets, [] as [u64; 0]);
         // Nothing is left to read a variant from, so the run carries the
         // stream's configured schema rather than a payload's.
         assert_eq!(batches[0].metadata_schema, Schema::Json);
@@ -2521,7 +2588,7 @@ mod tests {
 
         assert_eq!(timing.processed_count, 0);
         assert_eq!(batches.len(), 1);
-        assert!(batches[0].offsets.is_empty());
+        assert_eq!(batches[0].offsets, [] as [u64; 0]);
         // Nothing survived to read a tag from, so the stream's configured
         // schema stands in.
         assert_eq!(batches[0].metadata_schema, Schema::Avro);
@@ -2555,7 +2622,7 @@ mod tests {
         }));
         let messages = vec![
             test_message(0, br#"{"first":"encoded"}"#.to_vec()),
-            test_message(1, br#"[1,2,3]"#.to_vec()),
+            test_message(1, br"[1,2,3]".to_vec()),
             test_message(2, br#"{"first":"encoded"}"#.to_vec()),
         ];
 

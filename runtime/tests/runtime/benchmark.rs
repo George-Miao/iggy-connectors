@@ -224,16 +224,15 @@ async fn wait_for_both_kinds(
         if !sink_events.is_empty() && !source_events.is_empty() {
             return (sink_events, source_events);
         }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for sink ({}) + source ({}) benchmark events. \
-                 sink seen: {}, source seen: {}. logs:\n{logs}",
-                sink_key,
-                source_key,
-                sink_events.len(),
-                source_events.len(),
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for sink ({}) + source ({}) benchmark events. \
+             sink seen: {}, source seen: {}. logs:\n{logs}",
+            sink_key,
+            source_key,
+            sink_events.len(),
+            source_events.len(),
+        );
         sleep(POLL_INTERVAL).await;
     }
 }
@@ -253,8 +252,7 @@ fn parse_benchmark_events(logs: &str, connector_type: &str) -> Vec<HashMap<Strin
         .filter(|fields| {
             fields
                 .get("connector_type")
-                .map(|value| value == connector_type)
-                .unwrap_or(false)
+                .is_some_and(|value| value == connector_type)
         })
         .collect()
 }
@@ -269,8 +267,7 @@ fn parse_benchmark_events_for_key(
         .filter(|fields| {
             fields
                 .get("connector_key")
-                .map(|value| value == connector_key)
-                .unwrap_or(false)
+                .is_some_and(|value| value == connector_key)
         })
         .collect()
 }
@@ -286,8 +283,7 @@ fn parse_event_fields(line: &str) -> Option<HashMap<String, String>> {
         let equals_idx = search_from + rel;
         let key_start = payload[..equals_idx]
             .rfind(|c: char| c.is_whitespace())
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+            .map_or(0, |idx| idx + 1);
         let key = payload[key_start..equals_idx].trim().to_string();
         let value_start = equals_idx + 1;
         let (value, next) = parse_value(bytes, value_start, payload);
@@ -506,22 +502,27 @@ async fn given_runtime_processing_batches_when_metrics_scraped_should_expose_sta
 async fn given_benchmark_flag_off_when_metrics_scraped_should_still_expose_histograms(
     harness: &TestHarness,
 ) {
-    sleep(Duration::from_millis(1500)).await;
-
-    let metrics_body = scrape_metrics(harness).await;
-    let count = parse_metric_value(
-        &metrics_body,
-        "iggy_connector_stage_duration_seconds_count",
-        &[
-            ("connector_key", "stdout_off"),
-            ("connector_type", "sink"),
-            ("stage", "total"),
-        ],
-    );
-    assert!(
-        count.is_some_and(|count| count > 0),
-        "histograms must populate regardless of the benchmark flag (the flag only gates the text event), got {count:?}\n{metrics_body}"
-    );
+    let deadline = Instant::now() + POLL_DEADLINE;
+    loop {
+        let metrics_body = scrape_metrics(harness).await;
+        let count = parse_metric_value(
+            &metrics_body,
+            "iggy_connector_stage_duration_seconds_count",
+            &[
+                ("connector_key", "stdout_off"),
+                ("connector_type", "sink"),
+                ("stage", "total"),
+            ],
+        );
+        if count.is_some_and(|count| count > 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sink histograms must populate with benchmarking disabled, got {count:?}\n{metrics_body}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 async fn scrape_metrics(harness: &TestHarness) -> String {
@@ -637,7 +638,9 @@ async fn given_logging_format_json_when_benchmark_events_emitted_should_be_serde
     // state_save_us must be a JSON number, not a quoted string, so numeric
     // consumers can parse it directly under the JSON log layer.
     assert!(
-        fields.get("state_save_us").is_some_and(|v| v.is_number()),
+        fields
+            .get("state_save_us")
+            .is_some_and(serde_json::Value::is_number),
         "state_save_us must serialize as a JSON number: {source_event}"
     );
 }
@@ -693,12 +696,11 @@ async fn wait_for_json_benchmark_events(
                 })
                 .collect();
         }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for sink ({sink_key}) + source ({source_key}) JSON benchmark events. \
-                 logs:\n{logs}"
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for sink ({sink_key}) + source ({source_key}) JSON benchmark events. \
+             logs:\n{logs}"
+        );
         sleep(POLL_INTERVAL).await;
     }
 }

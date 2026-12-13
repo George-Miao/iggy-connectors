@@ -34,7 +34,7 @@ pub struct HttpSinkIndividualFixture {
 }
 
 impl HttpSinkIndividualFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 
@@ -57,7 +57,7 @@ impl HttpSinkIndividualFixture {
         );
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{}]", DEFAULT_TEST_TOPIC),
+            format!("[{DEFAULT_TEST_TOPIC}]"),
         );
         envs.insert(ENV_SINK_STREAMS_0_SCHEMA.to_string(), "json".to_string());
         envs.insert(
@@ -90,7 +90,7 @@ pub struct HttpSinkNdjsonFixture {
 }
 
 impl HttpSinkNdjsonFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }
@@ -115,7 +115,7 @@ pub struct HttpSinkJsonArrayFixture {
 }
 
 impl HttpSinkJsonArrayFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }
@@ -140,7 +140,7 @@ pub struct HttpSinkRawFixture {
 }
 
 impl HttpSinkRawFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }
@@ -166,7 +166,7 @@ pub struct HttpSinkNoMetadataFixture {
 }
 
 impl HttpSinkNoMetadataFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }
@@ -192,7 +192,7 @@ pub struct HttpSinkMultiTopicFixture {
 }
 
 impl HttpSinkMultiTopicFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }
@@ -209,7 +209,7 @@ impl TestFixture for HttpSinkMultiTopicFixture {
         // Subscribe to both topics — runtime spawns one task per topic
         envs.insert(
             ENV_SINK_STREAMS_0_TOPICS.to_string(),
-            format!("[{},{}]", DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2),
+            format!("[{DEFAULT_TEST_TOPIC},{DEFAULT_TEST_TOPIC_2}]"),
         );
         envs
     }
@@ -222,7 +222,7 @@ pub struct HttpSinkAtLeastOnceFixture {
 }
 
 impl HttpSinkAtLeastOnceFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 
@@ -262,7 +262,7 @@ pub struct HttpSinkAtLeastOnceStopFixture {
 }
 
 impl HttpSinkAtLeastOnceStopFixture {
-    pub fn container(&self) -> &HttpSinkWireMockContainer {
+    pub const fn container(&self) -> &HttpSinkWireMockContainer {
         &self.container
     }
 }

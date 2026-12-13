@@ -20,6 +20,7 @@ use crate::{
     convert::{apply_field_mappings, owned_value_into_serde_json},
 };
 use apache_avro::Schema as AvroSchema;
+use apache_avro::types::Value as AvroValue;
 use apache_avro::writer::datum::GenericDatumWriter;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -27,13 +28,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{error, info};
 
+/// Encoding options for Avro.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AvroEncoderConfig {
+    /// Path to the schema file.
     pub schema_path: Option<PathBuf>,
+    /// Inline Avro schema, preferred over the file path.
     pub schema_json: Option<String>,
+    /// Field names keyed by their original names.
     pub field_mappings: Option<HashMap<String, String>>,
 }
 
+/// Encodes messages as Avro.
 pub struct AvroStreamEncoder {
     config: AvroEncoderConfig,
     schema: Option<AvroSchema>,
@@ -53,6 +59,10 @@ impl AvroStreamEncoder {
         encoder
     }
 
+    /// Build the codec and report configuration errors.
+    ///
+    /// # Errors
+    /// Returns an error if the mappings or schema cannot be loaded.
     pub fn try_new(config: AvroEncoderConfig) -> Result<Self, Error> {
         let mut encoder = Self {
             config,
@@ -62,10 +72,16 @@ impl AvroStreamEncoder {
         Ok(encoder)
     }
 
+    /// Use the default settings.
+    #[must_use]
     pub fn new_default() -> Self {
         Self::new(AvroEncoderConfig::default())
     }
 
+    /// Replace the codec settings.
+    ///
+    /// # Errors
+    /// Returns an error if the new configuration or schema is invalid.
     pub fn update_config(&mut self, config: AvroEncoderConfig) -> Result<(), Error> {
         let old_config = std::mem::replace(&mut self.config, config);
         if let Err(e) = self.load_schema() {
@@ -151,9 +167,6 @@ impl AvroStreamEncoder {
         value: serde_json::Value,
         schema: &apache_avro::Schema,
     ) -> Result<apache_avro::types::Value, Error> {
-        use apache_avro::Schema as AvroSchema;
-        use apache_avro::types::Value as AvroValue;
-
         match (value, schema) {
             (serde_json::Value::Object(map), AvroSchema::Record(record_schema)) => {
                 let mut record = Vec::new();
@@ -186,11 +199,14 @@ impl AvroStreamEncoder {
             (value, AvroSchema::Union(union_schema)) => {
                 let schemas = union_schema.variants();
                 for (idx, variant_schema) in schemas.iter().enumerate() {
-                    match Self::serde_json_to_avro_value(value.clone(), variant_schema) {
-                        Ok(avro_val) if avro_val.validate(variant_schema).is_ok() => {
-                            return Ok(AvroValue::Union(idx as u32, Box::new(avro_val)));
-                        }
-                        _ => continue,
+                    if let Ok(avro_val) =
+                        Self::serde_json_to_avro_value(value.clone(), variant_schema)
+                        && avro_val.validate(variant_schema).is_ok()
+                    {
+                        return Ok(AvroValue::Union(
+                            u32::try_from(idx).map_err(|_| Error::InvalidPayloadType)?,
+                            Box::new(avro_val),
+                        ));
                     }
                 }
                 Err(Error::InvalidPayloadType)
@@ -216,6 +232,10 @@ impl AvroStreamEncoder {
                 let v = n.as_f64().ok_or_else(|| {
                     Error::Serialization(format!("Cannot convert JSON number to Avro Float: {n}"))
                 })?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Avro Float requires rounding the JSON number to single precision"
+                )]
                 Ok(AvroValue::Float(v as f32))
             }
             (serde_json::Value::Number(n), AvroSchema::Double) => {
@@ -228,23 +248,7 @@ impl AvroStreamEncoder {
             (serde_json::Value::String(s), AvroSchema::Bytes) => {
                 Ok(AvroValue::Bytes(s.into_bytes()))
             }
-            (serde_json::Value::Array(arr), AvroSchema::Bytes) => {
-                let mut bytes = Vec::with_capacity(arr.len());
-                for (i, v) in arr.into_iter().enumerate() {
-                    let n = v.as_u64().ok_or_else(|| {
-                        Error::Serialization(format!(
-                            "Bytes array element at index {i} is not a valid u8: {v}"
-                        ))
-                    })?;
-                    let b = u8::try_from(n).map_err(|_| {
-                        Error::Serialization(format!(
-                            "Bytes array element at index {i} out of u8 range: {n}"
-                        ))
-                    })?;
-                    bytes.push(b);
-                }
-                Ok(AvroValue::Bytes(bytes))
-            }
+            (serde_json::Value::Array(arr), AvroSchema::Bytes) => Self::avro_bytes(arr),
 
             (value, schema) => {
                 let avro_val = AvroValue::try_from(value).map_err(|e| {
@@ -261,6 +265,24 @@ impl AvroStreamEncoder {
         }
     }
 
+    fn avro_bytes(arr: Vec<serde_json::Value>) -> Result<AvroValue, Error> {
+        let mut bytes = Vec::with_capacity(arr.len());
+        for (i, v) in arr.into_iter().enumerate() {
+            let n = v.as_u64().ok_or_else(|| {
+                Error::Serialization(format!(
+                    "Bytes array element at index {i} is not a valid u8: {v}"
+                ))
+            })?;
+            let b = u8::try_from(n).map_err(|_| {
+                Error::Serialization(format!(
+                    "Bytes array element at index {i} out of u8 range: {n}"
+                ))
+            })?;
+            bytes.push(b);
+        }
+        Ok(AvroValue::Bytes(bytes))
+    }
+
     fn encode_text_to_avro(&self, text: String) -> Result<Vec<u8>, Error> {
         let mut text_bytes = text.into_bytes();
         if let Ok(json_value) = crate::json::to_owned_value(&mut text_bytes) {
@@ -270,10 +292,10 @@ impl AvroStreamEncoder {
         Err(Error::InvalidJsonPayload)
     }
 
-    fn encode_raw_to_avro(&self, data: Vec<u8>) -> Result<Vec<u8>, Error> {
-        Ok(data)
-    }
-
+    /// Convert supported format pairs and return the input unchanged for other pairs.
+    ///
+    /// # Errors
+    /// Returns an error if JSON serialization, JSON parsing or UTF-8 decoding fails.
     pub fn convert_format(
         &self,
         payload: Payload,
@@ -328,11 +350,8 @@ impl StreamEncoder for AvroStreamEncoder {
 
         match transformed_payload {
             Payload::Json(json_value) => self.encode_json_to_avro(json_value),
-            Payload::Text(text) => self.encode_text_to_avro(text),
-            Payload::Raw(data) => self.encode_raw_to_avro(data),
-            Payload::Avro(data) => Ok(data),
-            Payload::Proto(text) => self.encode_text_to_avro(text),
-            Payload::FlatBuffer(data) => self.encode_raw_to_avro(data),
+            Payload::Text(text) | Payload::Proto(text) => self.encode_text_to_avro(text),
+            Payload::Raw(data) | Payload::Avro(data) | Payload::FlatBuffer(data) => Ok(data),
         }
     }
 }
@@ -379,7 +398,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
     }
 
     #[test]
@@ -399,7 +418,7 @@ mod tests {
     fn encode_should_apply_field_mappings_when_configured() {
         let schema_json = create_test_schema_json();
         let mut field_mappings = HashMap::new();
-        field_mappings.insert("full_name".to_string(), "name".to_string());
+        let _: Option<_> = field_mappings.insert("full_name".to_string(), "name".to_string());
 
         let config = AvroEncoderConfig {
             schema_json: Some(schema_json.clone()),
@@ -417,7 +436,7 @@ mod tests {
 
         assert!(result.is_ok());
         let encoded_data = result.unwrap();
-        assert!(!encoded_data.is_empty());
+        assert_ne!(encoded_data, [] as [u8; 0]);
 
         // Decode the real bytes and check the value; schema strictness alone isn't proof the rename worked.
         let schema = AvroSchema::parse_str(&schema_json).unwrap();
@@ -457,7 +476,7 @@ mod tests {
 
         let result = encoder.encode(Payload::Json(simd_json::json!("hello")));
         assert!(result.is_ok(), "Expected string union variant to encode");
-        assert!(!result.unwrap().is_empty());
+        assert_ne!(result.unwrap(), [] as [u8; 0]);
     }
 
     #[test]
@@ -471,7 +490,7 @@ mod tests {
 
         let result = encoder.encode(Payload::Json(simd_json::json!(42)));
         assert!(result.is_ok(), "Expected int union variant to encode");
-        assert!(!result.unwrap().is_empty());
+        assert_ne!(result.unwrap(), [] as [u8; 0]);
     }
 
     #[test]
@@ -505,7 +524,7 @@ mod tests {
         let encoder = AvroStreamEncoder::default();
 
         let avro_data = vec![1, 2, 3, 4, 5];
-        let result = encoder.convert_format(Payload::Avro(avro_data.clone()), Schema::Json);
+        let result = encoder.convert_format(Payload::Avro(avro_data), Schema::Json);
 
         assert!(result.is_ok());
         if let Ok(Payload::Json(json_value)) = result {
@@ -528,7 +547,7 @@ mod tests {
 
         assert!(result.is_ok());
         if let Ok(Payload::Text(text)) = result {
-            assert!(!text.is_empty());
+            assert_ne!(text, "");
         } else {
             panic!("Expected Text payload");
         }
@@ -574,7 +593,7 @@ mod tests {
     fn update_config_should_rollback_on_invalid_schema() {
         let valid_schema = r#"{"type": "string"}"#.to_string();
         let mut encoder = AvroStreamEncoder::new(AvroEncoderConfig {
-            schema_json: Some(valid_schema.clone()),
+            schema_json: Some(valid_schema),
             ..AvroEncoderConfig::default()
         });
 

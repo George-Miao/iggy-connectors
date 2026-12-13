@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use crate::schema::Layout;
 use crate::{Settings, WriteMode};
 
-pub(crate) fn row(
+pub fn row(
     message: ConsumedMessage,
     topic: &TopicMetadata,
     metadata: &MessagesMetadata,
@@ -81,7 +81,7 @@ pub(crate) fn row(
                 }
             };
             let mut object = Map::new();
-            object.insert(settings.payload_column.clone(), value);
+            let _: Option<_> = object.insert(settings.payload_column.clone(), value);
             object
         }
     };
@@ -91,20 +91,20 @@ pub(crate) fn row(
         })?;
         let micros = i64::try_from(timestamp)
             .map_err(|_| Error::InvalidRecordValue("iggy_timestamp is out of range".into()))?;
-        let timestamp = DateTime::<Utc>::from_timestamp_micros(micros)
+        let datetime = DateTime::<Utc>::from_timestamp_micros(micros)
             .ok_or_else(|| Error::InvalidRecordValue("iggy_timestamp is out of range".into()))?;
-        row.insert("iggy_stream".into(), Value::String(topic.stream.clone()));
-        row.insert("iggy_topic".into(), Value::String(topic.topic.clone()));
-        row.insert(
+        let _: Option<_> = row.insert("iggy_stream".into(), Value::String(topic.stream.clone()));
+        let _: Option<_> = row.insert("iggy_topic".into(), Value::String(topic.topic.clone()));
+        let _: Option<_> = row.insert(
             "iggy_partition_id".into(),
             Value::from(metadata.partition_id),
         );
-        row.insert("iggy_offset".into(), Value::from(offset));
-        row.insert(
+        let _: Option<_> = row.insert("iggy_offset".into(), Value::from(offset));
+        let _: Option<_> = row.insert(
             "iggy_timestamp".into(),
-            Value::String(timestamp.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            Value::String(datetime.to_rfc3339_opts(SecondsFormat::Micros, true)),
         );
-        row.insert("iggy_id".into(), Value::String(id.to_string()));
+        let _: Option<_> = row.insert("iggy_id".into(), Value::String(id.to_string()));
     }
     if settings.include_headers {
         let mut encoded_headers = Map::new();
@@ -116,10 +116,10 @@ pub(crate) fn row(
                 } else {
                     Value::String(data)
                 };
-                encoded_headers.insert(HeaderName(name).to_string(), encoded);
+                let _: Option<_> = encoded_headers.insert(HeaderName(name).to_string(), encoded);
             }
         }
-        row.insert("iggy_headers".into(), Value::Object(encoded_headers));
+        let _: Option<_> = row.insert("iggy_headers".into(), Value::Object(encoded_headers));
     }
     let row = Value::Object(row);
     validate_numbers(&row)?;
@@ -160,7 +160,9 @@ fn json_payload(payload: Payload) -> Result<Value, Error> {
         Payload::Text(text) | Payload::Proto(text) => {
             serde_json::from_str(&text).map_err(|_| Error::InvalidJsonPayload)
         }
-        _ => Err(Error::InvalidPayloadType),
+        Payload::Raw(_) | Payload::Avro(_) | Payload::FlatBuffer(_) => {
+            Err(Error::InvalidPayloadType)
+        }
     }
 }
 
@@ -169,12 +171,16 @@ fn raw_json(payload: Payload) -> Result<Value, Error> {
         Payload::Raw(bytes) => {
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidJsonPayload)
         }
-        payload => json_payload(payload),
+        other @ (Payload::Json(_)
+        | Payload::Text(_)
+        | Payload::Proto(_)
+        | Payload::FlatBuffer(_)
+        | Payload::Avro(_)) => json_payload(other),
     }
 }
 
-fn validate_numbers(value: &Value) -> Result<(), Error> {
-    match value {
+fn validate_numbers(input: &Value) -> Result<(), Error> {
+    match input {
         Value::Number(number) if !number.is_i64() && !number.is_f64() => {
             return Err(Error::InvalidRecordValue(
                 "number exceeds the NDJSON input range".into(),
@@ -190,7 +196,7 @@ fn validate_numbers(value: &Value) -> Result<(), Error> {
                 validate_numbers(value)?;
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
     }
     Ok(())
 }

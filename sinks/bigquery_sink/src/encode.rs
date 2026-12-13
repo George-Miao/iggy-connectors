@@ -28,7 +28,7 @@
 //! bisection isolates offending rows when a group fails.
 //!
 //! The writer schema of a request only contains the columns that at least one
-//! row in its group sets. Columns no row mentions are left out, so BigQuery
+//! row in its group sets. Columns no row mentions are left out, so `BigQuery`
 //! fills them according to `missing_value` (the column default, or NULL).
 
 use std::fmt::{self, Display, Write as _};
@@ -64,7 +64,7 @@ const GRPC_FRAME_HEADER_BYTES: usize = 5;
 
 /// One `AppendRows` request worth of rows.
 #[derive(Debug)]
-pub(crate) struct Chunk {
+pub struct Chunk {
     pub batch: RecordBatch,
     /// Iggy offset of each row, same order as `batch`.
     pub offsets: Vec<u64>,
@@ -74,19 +74,19 @@ pub(crate) struct Chunk {
 
 /// A message that was not turned into a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Rejected {
+pub struct Rejected {
     pub offset: u64,
     pub reason: String,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Encoded {
+pub struct Encoded {
     pub chunks: Vec<Chunk>,
     pub rejected: Vec<Rejected>,
 }
 
 /// Per-run context shared by every row.
-pub(crate) struct RunContext<'a> {
+pub struct RunContext<'a> {
     pub layout: &'a TableLayout,
     pub topic: &'a TopicMetadata,
     pub messages: &'a MessagesMetadata,
@@ -98,23 +98,20 @@ pub(crate) struct RunContext<'a> {
 /// Encode a run of messages. Fails only on an internal Arrow error, which
 /// means the batch as a whole cannot be built. Per-row problems end up in
 /// `Encoded::rejected`.
-pub(crate) fn encode(
-    ctx: &RunContext<'_>,
-    messages: Vec<ConsumedMessage>,
-) -> Result<Encoded, ArrowError> {
+pub fn encode(ctx: &RunContext<'_>, messages: Vec<ConsumedMessage>) -> Result<Encoded, ArrowError> {
     let mut rejected = Vec::new();
     let mut chunks = Vec::new();
-    for messages in group_messages(ctx, messages, &mut rejected) {
+    for group in group_messages(ctx, messages, &mut rejected) {
         let batches = match &ctx.layout.raw {
-            Some((kind, field)) => encode_raw(ctx, *kind, field, messages, &mut rejected)?
+            Some((kind, field)) => encode_raw(ctx, *kind, field, group, &mut rejected)?
                 .into_iter()
                 .collect(),
-            None => encode_mapped(ctx, messages, &mut rejected)?,
+            None => encode_mapped(ctx, group, &mut rejected)?,
         };
         for (batch, offsets) in batches {
             split_into_chunks(
-                batch,
-                offsets,
+                &batch,
+                &offsets,
                 ctx.max_request_bytes,
                 ctx.write_stream,
                 ctx.missing_value,
@@ -127,8 +124,8 @@ pub(crate) fn encode(
 }
 
 /// Build a new chunk holding only the rows of `chunk` whose index is not in
-/// `drop`. Used after BigQuery reports row-level errors.
-pub(crate) fn without_rows(chunk: &Chunk, drop: &[usize]) -> Result<Option<Chunk>, ArrowError> {
+/// `drop`. Used after `BigQuery` reports row-level errors.
+pub fn without_rows(chunk: &Chunk, drop: &[usize]) -> Result<Option<Chunk>, ArrowError> {
     let mut keep = vec![true; chunk.batch.num_rows()];
     for &row in drop {
         let Some(value) = keep.get_mut(row) else {
@@ -208,7 +205,11 @@ fn invalid_metadata(layout: &TableLayout, message: &ConsumedMessage) -> Option<S
         let (name, value) = match meta {
             MetaColumn::Offset => (meta.name(), message.offset),
             MetaColumn::Timestamp => (meta.name(), message.timestamp),
-            _ => continue,
+            MetaColumn::Stream
+            | MetaColumn::Topic
+            | MetaColumn::PartitionId
+            | MetaColumn::Id
+            | MetaColumn::Headers => continue,
         };
         if i64::try_from(value).is_err() {
             return Some(format!("{name} value {value} does not fit INT64"));
@@ -246,7 +247,7 @@ fn estimated_headers_size(message: &ConsumedMessage) -> usize {
         headers.iter().fold(0usize, |size, (key, value)| {
             let value_size = value
                 .as_raw()
-                .map_or_else(|_| value.to_string_value().len(), |raw| raw.len());
+                .map_or_else(|_| value.to_string_value().len(), <[u8]>::len);
             size.saturating_add(display_len(&HeaderName(key)))
                 .saturating_add(value_size)
         })
@@ -257,7 +258,7 @@ fn estimated_headers_size(message: &ConsumedMessage) -> usize {
 fn display_len(value: &impl Display) -> usize {
     let mut counter = ByteCounter(0);
     // `ByteCounter::write_str` never fails, so neither does `write!`.
-    let _ = write!(counter, "{value}");
+    let _: Option<()> = write!(counter, "{value}").ok();
     counter.0
 }
 
@@ -270,8 +271,8 @@ impl fmt::Write for ByteCounter {
     }
 }
 
-fn estimated_json_size(value: &OwnedValue) -> usize {
-    match value {
+fn estimated_json_size(json: &OwnedValue) -> usize {
+    match json {
         OwnedValue::Static(_) => 24,
         OwnedValue::String(value) => value.len(),
         OwnedValue::Array(values) => values.iter().fold(2usize, |size, value| {
@@ -325,19 +326,19 @@ fn encode_mapped(
     let mut groups = Vec::<(Vec<usize>, Vec<OwnedValue>, Vec<ConsumedMessage>)>::new();
     for (row, message) in rows.into_iter().zip(kept) {
         let signature = default_signature(&row, layout);
-        if let Some((last_signature, rows, messages)) = groups.last_mut()
+        if let Some((last_signature, group_rows, group_messages)) = groups.last_mut()
             && *last_signature == signature
         {
-            rows.push(row);
-            messages.push(message);
+            group_rows.push(row);
+            group_messages.push(message);
         } else {
             groups.push((signature, vec![row], vec![message]));
         }
     }
 
     let mut batches = Vec::with_capacity(groups.len());
-    for (_, rows, kept) in groups {
-        if let Some(batch) = encode_mapped_group(ctx, rows, kept, rejected)? {
+    for (_, group_rows, group_kept) in groups {
+        if let Some(batch) = encode_mapped_group(ctx, &group_rows, &group_kept, rejected)? {
             batches.push(batch);
         }
     }
@@ -361,13 +362,13 @@ fn estimated_mapped_row_size(
 
 fn encode_mapped_group(
     ctx: &RunContext<'_>,
-    rows: Vec<OwnedValue>,
-    kept: Vec<ConsumedMessage>,
+    rows: &[OwnedValue],
+    kept: &[ConsumedMessage],
     rejected: &mut Vec<Rejected>,
 ) -> Result<Option<(RecordBatch, Vec<u64>)>, ArrowError> {
     let layout = ctx.layout;
 
-    let present = present_columns(&rows, layout);
+    let present = present_columns(rows, layout);
     if present.is_empty() && layout.metadata.is_empty() {
         rejected.extend(kept.iter().map(|m| Rejected {
             offset: m.offset,
@@ -377,7 +378,7 @@ fn encode_mapped_group(
     }
     let payload_fields: Vec<FieldRef> = present.iter().map(|&i| layout.fields[i].clone()).collect();
 
-    let (decoded, survivors) = decode_rows(&payload_fields, &rows, |row, reason| {
+    let (decoded, survivors) = decode_rows(&payload_fields, rows, |row, reason| {
         rejected.push(Rejected {
             offset: kept[row].offset,
             reason,
@@ -390,7 +391,7 @@ fn encode_mapped_group(
     let offsets = kept.iter().map(|m| m.offset).collect();
 
     let mut fields = payload_fields;
-    let mut columns: Vec<ArrayRef> = decoded.map(|b| b.columns().to_vec()).unwrap_or_default();
+    let mut columns: Vec<ArrayRef> = decoded.map_or_default(|b| b.columns().to_vec());
     append_metadata(ctx, &kept, &mut fields, &mut columns)?;
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
     Ok(Some((batch, offsets)))
@@ -420,7 +421,7 @@ fn json_object(payload: Payload) -> Result<Box<Object>, String> {
             iggy_connector_sdk::json::to_owned_value(&mut bytes)
                 .map_err(|e| format!("payload text is not valid JSON: {e}"))?
         }
-        other => {
+        other @ (Payload::Raw(_) | Payload::FlatBuffer(_) | Payload::Avro(_)) => {
             return Err(format!(
                 "{} payload is not supported in mapped mode",
                 other.schema()
@@ -429,7 +430,9 @@ fn json_object(payload: Payload) -> Result<Box<Object>, String> {
     };
     match value {
         OwnedValue::Object(object) => Ok(object),
-        _ => Err("payload is not a JSON object".to_owned()),
+        OwnedValue::Static(_) | OwnedValue::String(_) | OwnedValue::Array(_) => {
+            Err("payload is not a JSON object".to_owned())
+        }
     }
 }
 
@@ -447,12 +450,12 @@ fn normalize_row(object: &mut Object, layout: &TableLayout) -> Result<(), String
             None | Some(OwnedValue::Static(StaticNode::Null))
         );
         if absent_or_null && column.mode == Mode::Repeated {
-            object.insert(column.name.clone(), empty_array());
+            let _: Option<_> = object.insert(column.name.clone(), empty_array());
             continue;
         }
         if absent_or_null && column.mode == Mode::Required {
             if column.has_default {
-                object.remove(column.name.as_str());
+                let _: Option<_> = object.remove(column.name.as_str());
             } else {
                 return Err(format!(
                     "missing value for REQUIRED column '{}'",
@@ -503,7 +506,7 @@ fn normalize_scalar(value: &mut OwnedValue, column: &Column) -> Result<(), Strin
             for child in children {
                 match (object.get_mut(child.name.as_str()), child.mode) {
                     (None | Some(OwnedValue::Static(StaticNode::Null)), Mode::Repeated) => {
-                        object.insert(child.name.clone(), empty_array());
+                        let _: Option<_> = object.insert(child.name.clone(), empty_array());
                     }
                     (Some(child_value), _) => normalize_value(child_value, child)?,
                     (None, _) => {}
@@ -519,11 +522,15 @@ fn normalize_scalar(value: &mut OwnedValue, column: &Column) -> Result<(), Strin
         BqType::BigNumeric { precision, scale } => {
             normalize_decimal(value, column, "BIGNUMERIC", *precision, *scale)?;
         }
-        _ => {}
+        BqType::String | BqType::Float64 | BqType::Bool | BqType::Datetime | BqType::Geography => {}
     }
     Ok(())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Both range boundaries are powers of two exactly representable by f64"
+)]
 fn validate_integral_number(value: &OwnedValue, column: &Column) -> Result<(), String> {
     match value {
         OwnedValue::Static(StaticNode::F64(number))
@@ -540,7 +547,10 @@ fn validate_integral_number(value: &OwnedValue, column: &Column) -> Result<(), S
             "column '{}' value {number} does not fit INT64",
             column.name
         )),
-        _ => Ok(()),
+        OwnedValue::Static(_)
+        | OwnedValue::String(_)
+        | OwnedValue::Array(_)
+        | OwnedValue::Object(_) => Ok(()),
     }
 }
 
@@ -562,7 +572,7 @@ fn normalize_decimal(
         OwnedValue::Static(StaticNode::F64(value)) if value.is_finite() => {
             normalize_decimal_text(&value.to_string(), precision, scale)
         }
-        _ => {
+        OwnedValue::Static(_) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
             return Err(format!(
                 "column '{}' expects a decimal number or string",
                 column.name
@@ -749,7 +759,7 @@ fn decode_rows_with<'a>(
     let row_refs: Vec<&OwnedValue> = rows.iter().collect();
     let first_error = match decoder(&schema, &row_refs) {
         Ok(batch) => {
-            return Ok((Some(to_target(batch, &target)?), (0..rows.len()).collect()));
+            return Ok((Some(to_target(&batch, &target)?), (0..rows.len()).collect()));
         }
         Err(error) => error,
     };
@@ -759,7 +769,7 @@ fn decode_rows_with<'a>(
         &schema,
         &row_refs,
         0,
-        first_error,
+        &first_error,
         &mut valid,
         &mut on_reject,
         &mut decoder,
@@ -777,14 +787,14 @@ fn decode_rows_with<'a>(
         return Ok((None, survivors));
     }
     let batch = decoder(&schema, &valid_rows)?;
-    Ok((Some(to_target(batch, &target)?), survivors))
+    Ok((Some(to_target(&batch, &target)?), survivors))
 }
 
 fn isolate_invalid_rows<'a>(
     schema: &SchemaRef,
     rows: &[&'a OwnedValue],
     first_index: usize,
-    error: ArrowError,
+    failure: &ArrowError,
     valid: &mut [bool],
     on_reject: &mut impl FnMut(usize, String),
     decoder: &mut impl FnMut(&SchemaRef, &[&'a OwnedValue]) -> Result<RecordBatch, ArrowError>,
@@ -793,7 +803,7 @@ fn isolate_invalid_rows<'a>(
         valid[first_index] = false;
         on_reject(
             first_index,
-            format!("row does not match the table schema: {error}"),
+            format!("row does not match the table schema: {failure}"),
         );
         return Ok(());
     }
@@ -801,14 +811,14 @@ fn isolate_invalid_rows<'a>(
     let midpoint = rows.len() / 2;
     let (left, right) = rows.split_at(midpoint);
     if let Err(error) = decoder(schema, left) {
-        isolate_invalid_rows(schema, left, first_index, error, valid, on_reject, decoder)?;
+        isolate_invalid_rows(schema, left, first_index, &error, valid, on_reject, decoder)?;
     }
     if let Err(error) = decoder(schema, right) {
         isolate_invalid_rows(
             schema,
             right,
             first_index + midpoint,
-            error,
+            &error,
             valid,
             on_reject,
             decoder,
@@ -821,6 +831,10 @@ fn isolate_invalid_rows<'a>(
 /// only parses offset timezones, so `"UTC"` is decoded as `"+00:00"` and
 /// relabelled afterwards. Both name the same instant, so the relabel is a
 /// metadata change.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only binary fields and their enclosing Arrow containers need conversion"
+)]
 fn decode_type(data_type: &DataType) -> DataType {
     match data_type {
         DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, Some(UTC_OFFSET.into())),
@@ -843,7 +857,7 @@ fn decode_type(data_type: &DataType) -> DataType {
     }
 }
 
-fn to_target(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch, ArrowError> {
+fn to_target(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, ArrowError> {
     let columns = batch
         .columns()
         .iter()
@@ -874,11 +888,11 @@ fn decode(schema: &SchemaRef, rows: &[&OwnedValue]) -> Result<RecordBatch, Arrow
     let batch = decoder
         .flush()?
         .ok_or_else(|| ArrowError::JsonError("decoder produced no rows".to_owned()))?;
-    replace_binary_columns(batch, rows)
+    replace_binary_columns(&batch, rows)
 }
 
 fn replace_binary_columns(
-    batch: RecordBatch,
+    batch: &RecordBatch,
     rows: &[&OwnedValue],
 ) -> Result<RecordBatch, ArrowError> {
     let schema = batch.schema();
@@ -897,6 +911,10 @@ fn replace_binary_columns(
     RecordBatch::try_new(schema, columns)
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only binary fields and their enclosing Arrow containers need conversion"
+)]
 fn replace_binary_values(
     field: &FieldRef,
     array: &ArrayRef,
@@ -985,7 +1003,7 @@ fn binary_array(name: &str, values: &[Option<&OwnedValue>]) -> Result<ArrayRef, 
             None | Some(OwnedValue::Static(StaticNode::Null)) => builder.append_null(),
             Some(OwnedValue::String(text)) => {
                 let mut decoder = base64::read::DecoderReader::new(text.as_bytes(), &BASE64);
-                io::copy(&mut decoder, &mut builder).map_err(|error| {
+                let _: u64 = io::copy(&mut decoder, &mut builder).map_err(|error| {
                     ArrowError::JsonError(format!("column '{name}': invalid base64: {error}"))
                 })?;
                 builder.append_value(&[] as &[u8]);
@@ -1013,6 +1031,10 @@ fn object_value<'a>(
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only binary fields and their enclosing Arrow containers need conversion"
+)]
 fn contains_binary(data_type: &DataType) -> bool {
     match data_type {
         DataType::Binary => true,
@@ -1102,7 +1124,7 @@ fn raw_text(payload: Payload, kind: RawKind) -> Result<String, String> {
         Payload::Raw(bytes) => {
             String::from_utf8(bytes).map_err(|_| "raw payload is not valid UTF-8".to_owned())?
         }
-        other => {
+        other @ (Payload::FlatBuffer(_) | Payload::Avro(_)) => {
             return Err(format!(
                 "{} payload cannot be written to a text column",
                 other.schema()
@@ -1111,7 +1133,8 @@ fn raw_text(payload: Payload, kind: RawKind) -> Result<String, String> {
     };
     if kind == RawKind::Json {
         let mut bytes = text.as_bytes().to_vec();
-        simd_json::to_tape(&mut bytes).map_err(|e| format!("payload is not valid JSON: {e}"))?;
+        let _: simd_json::Tape<'_> = simd_json::to_tape(&mut bytes)
+            .map_err(|e| format!("payload is not valid JSON: {e}"))?;
     }
     Ok(text)
 }
@@ -1186,14 +1209,16 @@ fn headers_json(message: &ConsumedMessage, required: bool) -> Option<String> {
     };
     let mut object = serde_json::Map::with_capacity(headers.len());
     for (key, value) in headers {
-        let encoded = match value.as_raw() {
-            Ok(raw) => serde_json::json!({
-                "data": BASE64.encode(raw),
-                "iggy_header_encoding": HEADER_ENCODING_BASE64,
-            }),
-            Err(_) => serde_json::Value::String(value.to_string_value()),
-        };
-        object.insert(HeaderName(key).to_string(), encoded);
+        let encoded = value.as_raw().map_or_else(
+            |_| serde_json::Value::String(value.to_string_value()),
+            |raw| {
+                serde_json::json!({
+                    "data": BASE64.encode(raw),
+                    "iggy_header_encoding": HEADER_ENCODING_BASE64,
+                })
+            },
+        );
+        let _: Option<_> = object.insert(HeaderName(key).to_string(), encoded);
     }
     Some(serde_json::Value::Object(object).to_string())
 }
@@ -1208,8 +1233,8 @@ fn checked_i64(value: u64, name: &str) -> Result<i64, ArrowError> {
 /// Estimate the rows per request from the Arrow allocation, then encode each
 /// candidate chunk. A single row that does not fit is rejected.
 fn split_into_chunks(
-    batch: RecordBatch,
-    offsets: Vec<u64>,
+    batch: &RecordBatch,
+    offsets: &[u64],
     max_bytes: usize,
     write_stream: &str,
     missing_value: i32,
@@ -1225,7 +1250,7 @@ fn split_into_chunks(
     split_into_chunks_with(
         batch,
         offsets,
-        schema_bytes,
+        &schema_bytes,
         limits,
         chunks,
         rejected,
@@ -1241,16 +1266,16 @@ struct RequestLimits<'a> {
 }
 
 fn split_into_chunks_with(
-    batch: RecordBatch,
-    offsets: Vec<u64>,
-    schema_bytes: Vec<u8>,
+    batch: &RecordBatch,
+    offsets: &[u64],
+    schema_bytes: &[u8],
     limits: RequestLimits<'_>,
     chunks: &mut Vec<Chunk>,
     rejected: &mut Vec<Rejected>,
     mut encoder: impl FnMut(&RecordBatch) -> Result<Vec<u8>, ArrowError>,
 ) -> Result<(), ArrowError> {
     let rows_per_chunk = estimated_rows_per_chunk(
-        &batch,
+        batch,
         schema_bytes.len(),
         limits.max_bytes,
         limits.write_stream,
@@ -1273,7 +1298,7 @@ fn split_into_chunks_with(
                 chunks.push(Chunk {
                     batch: candidate,
                     offsets: offsets[start..start + row_count].to_vec(),
-                    schema_bytes: schema_bytes.clone(),
+                    schema_bytes: schema_bytes.to_vec(),
                     batch_bytes,
                 });
                 start += row_count;
@@ -1321,7 +1346,7 @@ fn estimated_rows_per_chunk(
     Ok((batch_budget / bytes_per_row).max(1).min(batch.num_rows()))
 }
 
-fn encoded_append_request_size(
+const fn encoded_append_request_size(
     write_stream: &str,
     missing_value: i32,
     schema_bytes: usize,
@@ -1332,7 +1357,7 @@ fn encoded_append_request_size(
     let arrow_data =
         encoded_len_message_field(schema).saturating_add(encoded_len_message_field(record_batch));
     let missing_value_size = if missing_value != 0 {
-        1 + encoded_len_varint(missing_value as usize)
+        1 + encoded_len_varint(missing_value.cast_unsigned() as usize)
     } else {
         0
     };
@@ -1342,7 +1367,7 @@ fn encoded_append_request_size(
         .saturating_add(encoded_len_message_field(arrow_data))
 }
 
-fn encoded_len_delimited_field(value_len: usize) -> usize {
+const fn encoded_len_delimited_field(value_len: usize) -> usize {
     if value_len == 0 {
         0
     } else {
@@ -1352,13 +1377,13 @@ fn encoded_len_delimited_field(value_len: usize) -> usize {
     }
 }
 
-fn encoded_len_message_field(message_len: usize) -> usize {
+const fn encoded_len_message_field(message_len: usize) -> usize {
     1usize
         .saturating_add(encoded_len_varint(message_len))
         .saturating_add(message_len)
 }
 
-fn encoded_len_varint(mut value: usize) -> usize {
+const fn encoded_len_varint(mut value: usize) -> usize {
     let mut bytes = 1;
     while value >= 0x80 {
         value >>= 7;
@@ -1379,7 +1404,7 @@ fn encode_schema(schema: &SchemaRef) -> Result<Vec<u8>, ArrowError> {
     let mut tracker = DictionaryTracker::new(true);
     let schema = generator.schema_to_bytes_with_dictionary_tracker(schema, &mut tracker, &options);
     let mut schema_bytes = Vec::new();
-    write_message(&mut schema_bytes, schema, &options)?;
+    let _: (usize, usize) = write_message(&mut schema_bytes, schema, &options)?;
     Ok(schema_bytes)
 }
 
@@ -1395,7 +1420,7 @@ fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, ArrowError> {
         ));
     }
     let mut batch_bytes = Vec::new();
-    write_message(&mut batch_bytes, encoded, &options)?;
+    let _: (usize, usize) = write_message(&mut batch_bytes, encoded, &options)?;
     Ok(batch_bytes)
 }
 
@@ -1438,7 +1463,7 @@ mod tests {
     fn layout(fields: &str, mode: WriteMode, include_metadata: bool) -> TableLayout {
         let body = format!(r#"{{"schema":{{"fields":[{fields}]}}}}"#);
         let columns = parse_table_schema(body.as_bytes()).unwrap();
-        TableLayout::build(columns, &settings(mode, include_metadata)).unwrap()
+        TableLayout::build(&columns, &settings(mode, include_metadata)).unwrap()
     }
 
     fn topic() -> TopicMetadata {
@@ -1523,7 +1548,7 @@ mod tests {
                 json(11, r#"{"user_id": "2", "event": "login"}"#),
             ],
         );
-        assert!(encoded.rejected.is_empty());
+        assert_eq!(encoded.rejected, [] as [super::Rejected; 0]);
         assert_eq!(encoded.chunks.len(), 1);
         let chunk = &encoded.chunks[0];
         assert_eq!(chunk.offsets, vec![10, 11]);
@@ -1550,8 +1575,8 @@ mod tests {
         assert_eq!(offset.values(), &[10, 11]);
         let id = chunk.batch.column(7).as_string::<i32>();
         assert_eq!(id.value(0), "1010");
-        assert!(!chunk.schema_bytes.is_empty());
-        assert!(!chunk.batch_bytes.is_empty());
+        assert_ne!(chunk.schema_bytes, [] as [u8; 0]);
+        assert_ne!(chunk.batch_bytes, [] as [u8; 0]);
     }
 
     #[test]
@@ -1630,7 +1655,7 @@ mod tests {
                 message(1, Payload::Text(r#"{"name":"a"}"#.into())),
                 message(2, Payload::Text("plain text".into())),
                 message(3, Payload::Raw(vec![1, 2, 3])),
-                json(4, r#"[1, 2]"#),
+                json(4, r"[1, 2]"),
             ],
         );
         let rejected: Vec<u64> = encoded.rejected.iter().map(|r| r.offset).collect();
@@ -1660,7 +1685,7 @@ mod tests {
             WriteMode::Mapped,
             false,
         );
-        let encoded = run(&layout, vec![json(1, r#"{"id": 7}"#), json(2, r#"{}"#)]);
+        let encoded = run(&layout, vec![json(1, r#"{"id": 7}"#), json(2, r"{}")]);
         assert_eq!(encoded.rejected.len(), 1);
         assert_eq!(encoded.rejected[0].offset, 2);
         assert!(encoded.rejected[0].reason.contains("REQUIRED column 'id'"));
@@ -1753,7 +1778,7 @@ mod tests {
                 json(2, r#"{"tags": null}"#),
             ],
         );
-        assert!(encoded.rejected.is_empty());
+        assert_eq!(encoded.rejected, [] as [super::Rejected; 0]);
         let tags = encoded.chunks[0]
             .batch
             .column(0)
@@ -1948,7 +1973,7 @@ mod tests {
                 message(2, Payload::Text("hi".into())),
             ],
         );
-        assert!(encoded.rejected.is_empty());
+        assert_eq!(encoded.rejected, [] as [super::Rejected; 0]);
         let payload = encoded.chunks[0].batch.column(0).as_binary::<i32>();
         assert_eq!(payload.value(0), &[0, 159, 146, 150]);
         assert_eq!(payload.value(1), b"hi");
@@ -1963,7 +1988,7 @@ mod tests {
         );
         let encoded = run(&layout, vec![message(1, Payload::Raw(vec![0xff, 0xfe]))]);
         assert_eq!(encoded.rejected.len(), 1);
-        assert!(encoded.chunks.is_empty());
+        assert_eq!(encoded.chunks.len(), 0);
     }
 
     #[test]
@@ -1983,9 +2008,9 @@ mod tests {
         let mut rejected = Vec::new();
         let mut encode_calls = 0;
         split_into_chunks_with(
-            source.batch,
-            source.offsets,
-            schema_bytes,
+            &source.batch,
+            &source.offsets,
+            &schema_bytes,
             RequestLimits {
                 max_bytes: 64 * 1024,
                 write_stream: WRITE_STREAM,
@@ -2000,7 +2025,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rejected.is_empty());
+        assert_eq!(rejected, [] as [super::Rejected; 0]);
         assert!(chunks.len() > 1);
         assert_eq!(encode_calls, chunks.len());
         for chunk in &chunks {
@@ -2049,7 +2074,7 @@ mod tests {
         let mut overflow = json(1, r#"{"value":"x"}"#);
         overflow.offset = u64::MAX;
         let encoded = run(&layout, vec![overflow]);
-        assert!(encoded.chunks.is_empty());
+        assert_eq!(encoded.chunks.len(), 0);
         assert_eq!(encoded.rejected.len(), 1);
         assert!(encoded.rejected[0].reason.contains("does not fit INT64"));
     }
@@ -2105,7 +2130,10 @@ mod tests {
                 }),
                 rows: Some(ArrowRecordBatch {
                     serialized_record_batch: batch.clone(),
-                    #[allow(deprecated)]
+                    #[expect(
+                        deprecated,
+                        reason = "The generated protobuf type still requires row_count in struct literals"
+                    )]
                     row_count: 0,
                 }),
             })),
@@ -2120,11 +2148,11 @@ mod tests {
     #[test]
     fn given_headers_should_encode_text_and_binary_values() {
         let mut headers = BTreeMap::new();
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::from_str("trace").unwrap(),
             HeaderValue::from_str("abc").unwrap(),
         );
-        headers.insert(
+        let _: Option<_> = headers.insert(
             HeaderKey::from_str("blob").unwrap(),
             HeaderValue::try_from(&[1u8, 2][..]).unwrap(),
         );
@@ -2166,8 +2194,8 @@ mod tests {
     fn given_headers_should_estimate_no_more_than_the_encoded_length() {
         let raw_value = HeaderValue::try_from(&[0xffu8; 255][..]).unwrap();
         let mut headers = header_case_map();
-        headers.insert(HeaderKey::from_str("blob").unwrap(), raw_value);
-        headers.insert(
+        let _: Option<_> = headers.insert(HeaderKey::from_str("blob").unwrap(), raw_value);
+        let _: Option<_> = headers.insert(
             HeaderKey::from_str("quoted").unwrap(),
             HeaderValue::from_str("a \"quoted\" value").unwrap(),
         );

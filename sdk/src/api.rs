@@ -30,6 +30,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumString};
     Serialize,
     Deserialize,
     PartialEq,
+    Eq,
     Clone,
     Copy,
     AsRefStr,
@@ -57,11 +58,15 @@ pub enum ConnectorStatus {
 /// Error information for a connector.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorError {
+    /// Error reported by the connector.
     pub message: String,
+    /// Time the runtime recorded the failure.
     pub timestamp: IggyTimestamp,
 }
 
 impl ConnectorError {
+    /// Record a failure with the current time.
+    #[must_use]
     pub fn new(message: &str) -> Self {
         Self {
             message: message.to_string(),
@@ -112,24 +117,37 @@ pub struct ConnectorRuntimeStats {
 /// Statistics for a single connector.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConnectorStats {
+    /// Connector key in the runtime configuration.
     pub key: String,
+    /// Configured connector name.
     pub name: String,
+    /// Whether the connector is a source or a sink.
     pub connector_type: String,
+    /// Version reported by the plugin.
     pub version: String,
+    /// Packed version number when the plugin version can be parsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_semver: Option<u32>,
+    /// Current lifecycle state.
     pub status: ConnectorStatus,
+    /// Whether this connector is enabled in the configuration.
     pub enabled: bool,
+    /// Messages returned by source polls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_produced: Option<u64>,
+    /// Messages sent to Iggy by a source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_sent: Option<u64>,
+    /// Messages read from Iggy for a sink.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_consumed: Option<u64>,
+    /// Messages processed by a sink.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_processed: Option<u64>,
+    /// Messages removed by filtering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_filtered: Option<u64>,
+    /// Number of errors recorded for the connector.
     #[serde(default)]
     pub errors: u64,
 }
@@ -137,14 +155,22 @@ pub struct ConnectorStats {
 /// Sink information response from `/sinks` endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SinkInfoResponse {
+    /// Runtime identifier for this connector instance.
     pub id: u32,
+    /// Connector key in the runtime configuration.
     pub key: String,
+    /// Configured connector name.
     pub name: String,
+    /// Path to the plugin library.
     pub path: String,
+    /// Whether this connector is enabled in the configuration.
     pub enabled: bool,
+    /// Current lifecycle state.
     pub status: ConnectorStatus,
+    /// Most recent recorded failure, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ConnectorError>,
+    /// Serialization format of the plugin configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_config_format: Option<String>,
 }
@@ -152,14 +178,22 @@ pub struct SinkInfoResponse {
 /// Source information response from `/sources` endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SourceInfoResponse {
+    /// Runtime identifier for this connector instance.
     pub id: u32,
+    /// Connector key in the runtime configuration.
     pub key: String,
+    /// Configured connector name.
     pub name: String,
+    /// Path to the plugin library.
     pub path: String,
+    /// Whether this connector is enabled in the configuration.
     pub enabled: bool,
+    /// Current lifecycle state.
     pub status: ConnectorStatus,
+    /// Most recent recorded failure, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ConnectorError>,
+    /// Serialization format of the plugin configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_config_format: Option<String>,
 }
@@ -167,5 +201,6 @@ pub struct SourceInfoResponse {
 /// Health check response from `/health` endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HealthResponse {
+    /// Health reported by the runtime.
     pub status: String,
 }

@@ -27,13 +27,7 @@ use tracing::{error, info, warn};
 
 impl ElasticsearchSource {
     async fn get_state(&self) -> Result<Option<SourceState>, Error> {
-        if self
-            .config
-            .state
-            .as_ref()
-            .map(|s| s.enabled)
-            .unwrap_or(false)
-        {
+        if self.config.state.as_ref().is_some_and(|s| s.enabled) {
             Ok(Some(self.internal_state_to_source_state().await?))
         } else {
             Ok(None)
@@ -41,13 +35,7 @@ impl ElasticsearchSource {
     }
 
     pub(super) async fn save_state(&self) -> Result<(), Error> {
-        if !self
-            .config
-            .state
-            .as_ref()
-            .map(|s| s.enabled)
-            .unwrap_or(false)
-        {
+        if !self.config.state.as_ref().is_some_and(|s| s.enabled) {
             return Ok(());
         }
 
@@ -65,14 +53,8 @@ impl ElasticsearchSource {
         Ok(())
     }
 
-    pub(super) async fn load_state(&mut self) -> Result<(), Error> {
-        if !self
-            .config
-            .state
-            .as_ref()
-            .map(|s| s.enabled)
-            .unwrap_or(false)
-        {
+    pub(super) async fn load_state(&self) -> Result<(), Error> {
+        if !self.config.state.as_ref().is_some_and(|s| s.enabled) {
             return Ok(());
         }
 
@@ -89,6 +71,7 @@ impl ElasticsearchSource {
                 "Loaded state for Elasticsearch source connector with ID: {} - last poll: {:?}, total docs: {}, polls: {}",
                 self.id, state.last_poll_timestamp, state.total_documents_fetched, state.poll_count
             );
+            drop(state);
         } else {
             info!(
                 "No existing state found for Elasticsearch source connector with ID: {}, starting fresh",
@@ -108,8 +91,12 @@ pub struct StateManager {
 }
 
 impl StateManager {
+    /// Selects storage and parses the optional save interval.
+    ///
+    /// # Errors
+    /// Construction is fallible in the public API. File storage opens lazily.
     pub fn new(config: StateConfig) -> Result<Self, Error> {
-        let storage = Self::create_storage(&config)?;
+        let storage = Self::create_storage(&config);
         let auto_save_interval = config
             .auto_save_interval
             .as_deref()
@@ -126,7 +113,7 @@ impl StateManager {
         })
     }
 
-    fn create_storage(config: &StateConfig) -> Result<Arc<dyn StateStorage>, Error> {
+    fn create_storage(config: &StateConfig) -> Arc<dyn StateStorage> {
         match config.storage_type.as_deref() {
             Some("file") | None => {
                 let base_path = config
@@ -136,36 +123,40 @@ impl StateManager {
                     .and_then(|p| p.as_str())
                     .unwrap_or("./connector_states");
 
-                Ok(Arc::new(FileStateStorage::new(base_path)))
+                Arc::new(FileStateStorage::new(base_path))
             }
             Some("elasticsearch") => {
                 // TODO: Implement Elasticsearch-based state storage
                 warn!(
                     "Elasticsearch state storage not yet implemented, falling back to file storage"
                 );
-                Ok(Arc::new(FileStateStorage::new("./connector_states")))
+                Arc::new(FileStateStorage::new("./connector_states"))
             }
             Some(storage_type) => {
                 warn!(
                     "Unknown state storage type: {}, falling back to file storage",
                     storage_type
                 );
-                Ok(Arc::new(FileStateStorage::new("./connector_states")))
+                Arc::new(FileStateStorage::new("./connector_states"))
             }
         }
     }
 
     /// Start auto-save background task
+    #[expect(
+        clippy::unused_async,
+        reason = "Keep the existing awaitable state management API"
+    )]
     pub async fn start_auto_save(&self, connector: Arc<ElasticsearchSource>) {
         let interval_duration = self
             .auto_save_interval
             .unwrap_or_else(|| Duration::from_secs(60));
         let storage = self.storage.clone();
         let state_id = self.config.state_id.clone();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let mut interval = interval(interval_duration);
             loop {
-                interval.tick().await;
+                let _: tokio::time::Instant = interval.tick().await;
                 if let Ok(Some(state)) = connector.get_state().await {
                     if let Err(e) = storage.save_source_state(&state).await {
                         error!(
@@ -181,10 +172,13 @@ impl StateManager {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Get state statistics
+    ///
+    /// # Errors
+    /// Returns a storage error if listing or reading snapshots fails.
     pub async fn get_state_stats(&self) -> Result<StateStats, Error> {
         let state_ids = self.storage.list_states().await?;
         let mut stats = StateStats {
@@ -213,9 +207,12 @@ impl StateManager {
     }
 
     /// Clean up old states
+    ///
+    /// # Errors
+    /// Returns listing and read errors. Individual deletion failures are logged.
     pub async fn cleanup_old_states(&self, older_than_days: u32) -> Result<usize, Error> {
         let state_ids = self.storage.list_states().await?;
-        let cutoff_time = Utc::now() - ChronoDuration::days(older_than_days as i64);
+        let cutoff_time = Utc::now() - ChronoDuration::days(i64::from(older_than_days));
         let mut deleted_count = 0;
 
         for state_id in state_ids {
@@ -234,22 +231,32 @@ impl StateManager {
         Ok(deleted_count)
     }
 
-    pub fn auto_save_interval(&self) -> Option<Duration> {
+    /// Configured delay between saves, before applying the default.
+    #[must_use]
+    pub const fn auto_save_interval(&self) -> Option<Duration> {
         self.auto_save_interval
     }
 }
 
+/// Snapshot inventory at the time of a storage scan.
 #[derive(Debug)]
 pub struct StateStats {
+    /// Number of IDs listed before reading snapshots.
     pub total_states: usize,
+    /// Snapshots still present when read.
     pub states: Vec<StateInfo>,
 }
 
+/// Metadata for one stored polling snapshot.
 #[derive(Debug)]
 pub struct StateInfo {
+    /// Storage key for loading this snapshot.
     pub id: String,
+    /// UTC time when the snapshot was written.
     pub last_updated: DateTime<Utc>,
+    /// Version of the serialized state format.
     pub version: u32,
+    /// Connector name from metadata, or `unknown` when absent.
     pub connector_type: String,
 }
 
@@ -410,7 +417,7 @@ mod tests {
 
         state.data = json!({"last_poll_timestamp": "2026-01-02T00:00:00Z"});
         storage.save_source_state(&state).await.unwrap();
-        let restored = storage.load_source_state(&state.id).await.unwrap().unwrap();
-        assert_eq!(restored.data, state.data);
+        let updated = storage.load_source_state(&state.id).await.unwrap().unwrap();
+        assert_eq!(updated.data, state.data);
     }
 }
