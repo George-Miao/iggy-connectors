@@ -8,6 +8,7 @@
     "postgres",
     "random",
     "mqtt",
-    "http"
+    "http",
+    "fluss"
   ]
 }
