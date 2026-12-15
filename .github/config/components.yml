@@ -86,6 +86,24 @@ components:
       - "build-macos-aarch64"
       - "clippy-macos-aarch64"
 
+  helm:
+    paths:
+      - "helm/**"
+      - "Cargo.toml"
+      - "runtime/Cargo.toml"
+      - "scripts/ci/lib/core-pin.sh"
+      - "runtime/config.toml"
+      - "runtime/Dockerfile"
+      - "runtime/example_config/connectors/random_source_v1.toml"
+      - "runtime/example_config/connectors/stdout_sink.toml"
+      - ".github/actions/utils/setup-helm-tools/**"
+      - ".github/workflows/helm.yml"
+      - ".github/workflows/publish.yml"
+      - "scripts/ci/package-helm.py"
+      - "scripts/ci/test-helm.py"
+      - "scripts/ci/test-helm-smoke.sh"
+    tasks: ["validate", "smoke"]
+
   # The docs pages, which apache/iggy-website builds into
   # iggy.apache.org/docs/connectors
   docs:

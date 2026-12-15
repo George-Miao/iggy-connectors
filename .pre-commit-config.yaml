@@ -24,11 +24,19 @@ repos:
     rev: v6.0.0
     hooks:
       - id: check-yaml
+        exclude: ^helm/charts/.*/templates/
       - id: mixed-line-ending
 
   # CI scripts
   - repo: local
     hooks:
+      - id: helmfmt
+        name: helmfmt
+        entry: helmfmt --check helm/charts/iggy-connectors
+        language: system
+        files: ^helm/charts/[^/]+/templates/.*\.(yaml|tpl)$
+        pass_filenames: false
+
       - id: markdownlint
         name: markdownlint
         entry: ./scripts/ci/markdownlint.sh

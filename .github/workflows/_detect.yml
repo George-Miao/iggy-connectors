@@ -31,6 +31,9 @@ on:
       docs:
         description: "Whether the docs pages get a test build"
         value: ${{ jobs.detect.outputs.docs }}
+      helm:
+        description: "Whether the Helm chart needs validation"
+        value: ${{ jobs.detect.outputs.helm }}
 
 permissions:
   contents: read
@@ -44,6 +47,7 @@ jobs:
       rust_plan: ${{ steps.mk.outputs.rust_plan }}
       rust_tests: ${{ steps.mk.outputs.rust_tests }}
       docs: ${{ steps.mk.outputs.docs }}
+      helm: ${{ steps.mk.outputs.helm }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -227,7 +231,7 @@ jobs:
               console.log(`Total files changed: ${files.length}`);
             }
 
-            const groups = { rust: [], docs: [] };
+            const groups = { rust: [], docs: [], helm: [] };
 
             // Process affected components and generate tasks
             console.log('');
@@ -250,6 +254,7 @@ jobs:
 
               if (name === 'rust' || name.startsWith('rust-')) groups.rust.push(...entries);
               else if (name === 'docs') groups.docs.push(...entries);
+              else if (name === 'helm') groups.helm.push(...entries);
               else core.setFailed(`Component ${name} has tasks but no task group`);
             }
 
@@ -284,6 +289,7 @@ jobs:
             const jobSummary = [
               { name: 'Rust', tasks: groups.rust },
               { name: 'Docs', tasks: groups.docs },
+              { name: 'Helm', tasks: groups.helm },
             ];
 
             jobSummary.forEach(({ name, tasks }) => {
@@ -310,3 +316,4 @@ jobs:
             setOutput('rust_plan', rustChecks.length ? JSON.stringify({checks: rustChecks}) : '');
             setOutput('rust_tests', String(groups.rust.some(({task}) => task === 'test')));
             setOutput('docs', String(groups.docs.length > 0));
+            setOutput('helm', String(groups.helm.length > 0));

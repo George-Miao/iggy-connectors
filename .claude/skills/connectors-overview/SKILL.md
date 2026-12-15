@@ -142,6 +142,8 @@ New TOML fields use `#[serde(default)]` or `Option<T>`. Adding a field must not 
 
 ## Benchmark mode (per-batch timing observability)
 
+For Kubernetes, follow [Run connectors on Kubernetes](../../../AGENTS.md#run-connectors-on-kubernetes). Measure the connector stages separately from server and storage latency. Keep the connector image, plugin versions, batch sizes, payload, delivery guarantees and checkpoint backend fixed across runs. Keep connector workloads away from CPUs reserved for Iggy shards. Compare throughput, p50, p99 and p99.9 latency together.
+
 Every sink and source supports an opt-in `benchmark: bool` flag (`SinkConfig`/`SourceConfig`, also env `IGGY_CONNECTORS_<TYPE>_<KEY>_BENCHMARK=true`). Two independent surfaces:
 
 1. **Tracing events** (only when flag is on) - one structured `info!` per batch under target `iggy_connectors::benchmark` with per-stage microsecond timings:

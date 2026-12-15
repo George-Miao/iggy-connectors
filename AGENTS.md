@@ -18,6 +18,7 @@ This repository builds against one commit of apache/iggy, called the core pin.
   - [Contents](#contents)
   - [STOP and ask the user before](#stop-and-ask-the-user-before)
   - [Helping someone contribute](#helping-someone-contribute)
+  - [Run connectors on Kubernetes](#run-connectors-on-kubernetes)
   - [Quick reference](#quick-reference)
   - [Structure](#structure)
   - [The core pin](#the-core-pin)
@@ -62,6 +63,16 @@ Most PRs from people new to Iggy are written with an agent. The person opening t
 - The user drives the change. They pick the issue, decide the approach, write the rationale in their own words and explain every change without asking you. Maintainers can close agent-driven PRs, where the agent did the work and the user only approved it.
 - New contributors keep one open PR at a time.
 - If you found a vulnerability, follow [SECURITY.md](SECURITY.md) and open no public issue or PR. For any other bug, the user opens an issue and waits until a maintainer agrees on the approach and assigns it. Then you can write one PR with the test and the fix. If the fix is hard, the PR can hold only the test, marked `#[ignore]`.
+
+## Run connectors on Kubernetes
+
+Read `docs/helm.mdx`, `docs/runtime.mdx` and `helm/charts/iggy-connectors/values.yaml`. Keep one runtime per checkpoint directory. Use a dedicated claim for file checkpoints and Secrets for credentials. Use the image with bundled plugins for the examples. Check actual sink deliveries and restored source state after a restart. The HTTP health endpoint only reports process health.
+
+For server tuning, read the Iggy guides on [Helm](https://iggy.apache.org/docs/server/helm), [Linux](https://iggy.apache.org/docs/server/linux-tuning), [CPU placement](https://iggy.apache.org/docs/server/cpu-placement) and [benchmarking](https://iggy.apache.org/docs/server/benchmarking).
+
+Keep connectors and load generators off dedicated server CPUs. Check the VM topology, effective CPU allocation, disk latency, network path and cgroup throttling. Verify the server process starts with `MIMALLOC_ALLOW_THP=0` on mimalloc builds. Get the operator's approval before changing any host setting.
+
+Use `python3 scripts/ci/test-helm.py` for chart tests. The Helm job in pre-merge tests delivery and restart in kind against the pinned Iggy checkout. Keep development charts on ASF Nightlies. Follow the [Helm release guide](https://github.com/apache/iggy/blob/master/helm/README.md) to add signed, approved releases to the shared Apache Iggy Helm repository.
 
 ## Quick reference
 

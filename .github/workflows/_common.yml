@@ -96,6 +96,19 @@ jobs:
       - name: Check edge image catalog matches publish.yml
         run: ./scripts/ci/edge-image-catalog.sh --check
 
+  asf-allowlist:
+    name: ASF action allowlist
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check action refs against the ASF allowlist
+        uses: apache/infrastructure-actions/allowlist-check@f436360f15b178920b45a4dac74a0552eb1b81a2 # allowlist-check/v1.0.5
+
   license-headers:
     name: License headers
     runs-on: ubuntu-slim
@@ -261,6 +274,7 @@ jobs:
         version-consistency,
         core-pin,
         edge-image-catalog,
+        asf-allowlist,
         license-headers,
         third-party-licenses,
         markdown,
@@ -323,6 +337,8 @@ jobs:
           else
             echo "| ⏭️ Edge Image Catalog | $EDGE_IMAGE_CATALOG | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+          echo "| ASF action allowlist | ${{ needs.asf-allowlist.result }} | Workflows and composite actions |" >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$LICENSE_HEADERS" = "success" ]; then
             echo "| ✅ License Headers | success | All files have Apache headers |" >> "$GITHUB_STEP_SUMMARY"

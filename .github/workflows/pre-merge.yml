@@ -93,13 +93,37 @@ jobs:
     permissions:
       contents: read
 
+  test-helm:
+    name: Helm
+    needs: detect
+    if: needs.detect.outputs.helm == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Helm and kind
+        uses: ./.github/actions/utils/setup-helm-tools
+        with:
+          install-kind: "true"
+          install-helmfmt: "true"
+      - name: Test chart rendering and packages
+        run: |
+          helmfmt --check helm/charts/iggy-connectors
+          python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/helm-python" "PyYAML==6.0.3"
+          export PYTHONPATH="$RUNNER_TEMP/helm-python"
+          python3 scripts/ci/test-helm.py
+      - name: Run the Random source and Stdout sink with the published edge image
+        run: bash scripts/ci/test-helm-smoke.sh edge
+
   # Final status check
   finalize_pr:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       actions: read # job durations for the summary
-    needs: [common, detect, test-server, rust-test-build, test-rust, test-rust-runtime, test-docs]
+    needs: [common, detect, test-server, rust-test-build, test-rust, test-rust-runtime, test-docs, test-helm]
     if: ${{ !cancelled() }}
     steps:
       # The durations only fill the summary table. A GitHub API error here
@@ -122,7 +146,7 @@ jobs:
               return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
             };
             const groups = {
-              rust: 'Rust', rust_tests: 'Rust tests', docs: 'Docs',
+              rust: 'Rust', rust_tests: 'Rust tests', docs: 'Docs', helm: 'Helm',
               common: 'Common checks', detect: 'Detect changes', test_server: 'Test server',
               rust_test_build: 'Rust test artifacts',
             };
@@ -204,6 +228,7 @@ jobs:
           rust_status=$(format_status "${{ needs.test-rust.result }}")
           rust_tests_status=$(format_status "${{ needs.test-rust-runtime.result }}")
           docs_status=$(format_status "${{ needs.test-docs.result }}")
+          helm_status=$(format_status "${{ needs.test-helm.result }}")
 
           echo "| 🔍 Detection | $detect_status | ${{ steps.times.outputs.detect_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📋 Common Checks | $common_status | ${{ steps.times.outputs.common_time }} |" >> "$GITHUB_STEP_SUMMARY"
@@ -212,6 +237,7 @@ jobs:
           echo "| 🦀 Rust | $rust_status | ${{ steps.times.outputs.rust_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 🦀 Rust tests | $rust_tests_status | ${{ steps.times.outputs.rust_tests_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📖 Docs | $docs_status | ${{ steps.times.outputs.docs_time }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Helm | $helm_status | ${{ steps.times.outputs.helm_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Total workflow time:** ${{ steps.times.outputs.total_time }}" >> "$GITHUB_STEP_SUMMARY"
 

@@ -59,6 +59,7 @@ jobs:
             deps
             deps-dev
             docs
+            helm
             pr_template
             repo
             runtime

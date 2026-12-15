@@ -339,6 +339,8 @@ jobs:
   docker-manifests:
     name: Docker manifests ${{ matrix.key }}
     needs: [validate, plan, publish-docker]
+    outputs:
+      connectors_image_tag: ${{ steps.manifests.outputs.connectors_image_tag }}
     if: |
       !cancelled() &&
       needs.publish-docker.result == 'success' &&
@@ -438,6 +440,7 @@ jobs:
           done
 
       - name: Create and push manifests
+        id: manifests
         working-directory: ${{ runner.temp }}/digests
         env:
           IMAGE: ${{ matrix.image }}
@@ -479,6 +482,7 @@ jobs:
 
           mapfile -t architectures < <(jq -r '.[]' <<<"$arches")
           mapfile -t suffixes < <(jq -r '.[] | .suffix // ""' <<<"$FLAVORS_JSON")
+          connectors_image_tag=""
           for SUFFIX in "${suffixes[@]}"; do
             sources=()
             for arch in "${architectures[@]}"; do
@@ -488,7 +492,14 @@ jobs:
             echo "Creating manifests for ${IMAGE} (flavor '${SUFFIX:-default}') from ${sources[*]}"
 
             push() {
-              docker buildx imagetools create -t "${IMAGE}:$1${SUFFIX}" "${sources[@]}"
+              local digest
+              docker buildx imagetools create -t "${IMAGE}:$1${SUFFIX}" \
+                --metadata-file "$RUNNER_TEMP/manifest.json" "${sources[@]}"
+              if [[ "$MATRIX_KEY" == rust-connectors && -z "$SUFFIX" && -z "$connectors_image_tag" ]]; then
+                digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/manifest.json")
+                connectors_image_tag="$1@$digest"
+                echo "connectors_image_tag=$connectors_image_tag" >> "$GITHUB_OUTPUT"
+              fi
               echo "Pushed manifest: ${IMAGE}:$1${SUFFIX}"
             }
 
@@ -541,3 +552,39 @@ jobs:
             Tag: ${{ steps.ver.outputs.tag }}
             Commit: ${{ needs.validate.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
+
+  helm-smoke:
+    name: Helm smoke with the published image
+    needs: [validate, docker-manifests]
+    if: >-
+      !cancelled() && needs.docker-manifests.result == 'success' &&
+      needs.docker-manifests.outputs.connectors_image_tag != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - name: Set up Helm and kind
+        uses: ./.github/actions/utils/setup-helm-tools
+        with:
+          install-kind: "true"
+      - name: Run the Random source and Stdout sink in kind
+        env:
+          IMAGE_TAG: ${{ needs.docker-manifests.outputs.connectors_image_tag }}
+        run: bash scripts/ci/test-helm-smoke.sh "$IMAGE_TAG"
+
+  helm-charts:
+    name: Helm charts
+    needs: [validate, docker-manifests]
+    if: >-
+      !cancelled() && needs.docker-manifests.result == 'success' &&
+      !inputs.dry_run && !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+      contains(inputs.publish_dockerhub, 'rust-connectors')
+    uses: ./.github/workflows/helm.yml
+    permissions:
+      contents: read
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+      components: ${{ inputs.publish_dockerhub }}
