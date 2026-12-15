@@ -106,9 +106,10 @@ sorted and deduplicated. Template syntax:
   Overrides via <KEY> require the local connectors provider.
 - <FIELD> sets a lowercased top-level plugin_config key (A_B becomes a_b).
   FORMAT sets the connector's plugin_config_format instead.
-  OPTIONS_<NAME> sets a literal string in plugin_config.options, creating
-  the table if needed. Existing top-level fields take precedence. Option
-  names match case-insensitively and retain underscores.
+- OPTIONS_<NAME> sets a literal string in [plugin_config.options] when
+  the connector file declares that table, even if empty. Option names
+  match case-insensitively and retain underscores. Without the table or
+  if a top-level options_<name> field exists, <FIELD> applies instead.
 
 Exits immediately before any startup."#
     )]
@@ -222,11 +223,12 @@ fn print_config_env_vars() -> std::io::Result<()> {
         let connector_type = connector.connector_type().to_uppercase();
         let key = connector.key().to_uppercase();
         let prefix = connector_env_prefix(&connector_type, &key);
-        let plugin_config = format!("{prefix}{PLUGIN_CONFIG_ENV_SEGMENT}<FIELD>");
+        let plugin_config = ["<FIELD>", "OPTIONS_<NAME>"]
+            .map(|field| format!("{prefix}{PLUGIN_CONFIG_ENV_SEGMENT}{field}"));
         templates
             .iter()
             .map(move |template| format!("{prefix}{}", template.env_name))
-            .chain(std::iter::once(plugin_config))
+            .chain(plugin_config)
     });
 
     let names = ConnectorsRuntimeConfig::env_templates()

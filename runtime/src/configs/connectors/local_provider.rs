@@ -425,15 +425,12 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
         field_name: String,
         env_value: String,
     ) {
-        // Only backend options are a string map. Treating every table name
-        // as a prefix would change flat overrides such as HEADERS_AUTHORIZATION.
+        // Without an options table, plugins may rely on flat fields such as
+        // options_enabled supplied solely by the environment.
         if let Some(name) = field_name.strip_prefix("options_")
             && !name.is_empty()
             && !config.contains_key(&field_name)
-            && let Some(options) = config
-                .entry("options")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
+            && let Some(serde_json::Value::Object(options)) = config.get_mut("options")
         {
             if let Some((_, value)) = options
                 .iter_mut()
@@ -1022,7 +1019,6 @@ mod tests {
     #[test]
     fn given_backend_options_when_overriding_should_preserve_literal_values_and_key_case() {
         for (mut config, root, access_key) in [
-            (serde_json::json!({}), "root", "access_key_id"),
             (serde_json::json!({"options": {}}), "root", "access_key_id"),
             (
                 serde_json::json!({"options": {"ROOT": "old", "Access_Key_Id": "file-key"}}),
@@ -1063,7 +1059,7 @@ mod tests {
     fn given_flat_fields_when_overriding_should_not_infer_paths_from_existing_tables() {
         let mut config = serde_json::json!({
             "headers": {"Authorization": "original"},
-            "options": {"region": "unchanged"},
+            "options": {"enabled": "unchanged"},
             "options_enabled": false
         });
         let map = config
@@ -1086,7 +1082,7 @@ mod tests {
             serde_json::json!({
                 "headers": {"Authorization": "original"},
                 "headers_authorization": "replacement",
-                "options": {"region": "unchanged"},
+                "options": {"enabled": "unchanged"},
                 "options_enabled": true,
                 "max_attempts": 3,
                 "format_options": ["compact", "json"]
@@ -1118,6 +1114,7 @@ mod tests {
             command
                 .env(format!("{prefix}FORMAT"), "yaml")
                 .env(format!("{prefix}URL"), "http://overridden.test")
+                .env(format!("{prefix}OPTIONS_ENABLED"), "true")
                 .env(format!("{prefix}FORMAT_OPTIONS"), r#"["compact","json"]"#)
                 .env(
                     format!(
@@ -1203,6 +1200,7 @@ content_type = "application/json"
                 let expected_plugin_config = (key == CONNECTOR_KEY).then(|| {
                     serde_json::json!({
                         "url": "http://overridden.test",
+                        "options_enabled": true,
                         "headers": {"content_type": "application/json"},
                         "format_options": ["compact", "json"]
                     })

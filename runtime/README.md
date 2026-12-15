@@ -51,7 +51,9 @@ Run `iggy-connectors --list-config-env-vars` to print the supported names and te
 
 `<FIELD>` sets a lowercased top-level `plugin_config` key with underscores preserved (`A_B` becomes `a_b`, not nested `a.b`). `FORMAT` is reserved and listed separately as `..._PLUGIN_CONFIG_FORMAT`.
 
-For backend options, `OPTIONS_<NAME>` sets a literal string in `plugin_config.options`, creating the table if needed. An existing top-level `options_<name>` field takes precedence. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ACCESS_KEY_ID=000123` sets `options.access_key_id` to the string `000123`. Other nested tables, including HTTP headers, remain file-only.
+To set backend options from the environment, declare `[plugin_config.options]` in the connector's TOML file. Leave the table empty if all values come from the environment. `OPTIONS_<NAME>` then adds or updates an option as a literal string. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ACCESS_KEY_ID=000123` sets `options.access_key_id` to the string `000123`.
+
+Without that table, or if a top-level `options_<name>` field already exists, the normal `<FIELD>` rule applies. For example, `OPTIONS_ENABLED=true` sets the top-level `options_enabled` field to the Boolean `true`. Other nested tables, including HTTP headers, remain file-only.
 
 Source destination topics must persist every acknowledged batch before the runtime checkpoints the source or invokes its Ack hook. Missing topics are therefore created with `durability = "persisted"` and `messages_required_to_save = 1`. An existing topic must use `durability = "persisted"`; its save threshold may differ because persisted acknowledgments already wait for durable storage.
 
