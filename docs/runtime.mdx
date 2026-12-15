@@ -38,7 +38,8 @@ Run `iggy-connectors --list-config-env-vars` to print the supported names and te
 
 - `<N>` is a vector index from `0` through `255` for connector stream fields. Whole-value vectors are listed once without a placeholder.
 - `<KEY>` is the configured connector key, uppercased. These per-connector overrides are available only with the local configuration provider.
-- `<FIELD>` sets one lowercased top-level plugin configuration key. Underscores are preserved (`A_B` becomes `a_b`, not nested `a.b`), and nested plugin configuration keys cannot be set through environment variables. `FORMAT` is reserved and is listed separately as `..._PLUGIN_CONFIG_FORMAT`. The passthrough template does not guarantee that a plugin accepts every field.
+- `<FIELD>` sets one lowercased top-level plugin configuration key. Underscores are preserved (`A_B` becomes `a_b`, not nested `a.b`). `FORMAT` is reserved and is listed separately as `..._PLUGIN_CONFIG_FORMAT`. The passthrough template does not guarantee that a plugin accepts every field.
+- `OPTIONS_<NAME>` sets a literal string in `plugin_config.options` unless the top-level `options_<name>` field already exists. The local provider creates the options table if needed, matches option names case-insensitively and preserves underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ROOT=/data` sets the filesystem root. Other nested tables, including HTTP headers, cannot be overridden this way.
 
 ## How plugins are resolved
 

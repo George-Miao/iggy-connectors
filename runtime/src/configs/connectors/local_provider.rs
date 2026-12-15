@@ -413,14 +413,41 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
             if field_path == PLUGIN_CONFIG_FORMAT_ENV_SUFFIX {
                 continue;
             }
-            let field_name = field_path.to_lowercase();
-            let parsed_value = ::configs::parse_env_value_to_json(&env_value);
-
             let config = plugin_config.get_or_insert_with(|| serde_json::json!({}));
             if let serde_json::Value::Object(map) = config {
-                let _: Option<_> = map.insert(field_name, parsed_value);
+                Self::apply_plugin_config_env_value(map, field_path.to_lowercase(), env_value);
             }
         }
+    }
+
+    fn apply_plugin_config_env_value(
+        config: &mut serde_json::Map<String, serde_json::Value>,
+        field_name: String,
+        env_value: String,
+    ) {
+        // Only backend options are a string map. Treating every table name
+        // as a prefix would change flat overrides such as HEADERS_AUTHORIZATION.
+        if let Some(name) = field_name.strip_prefix("options_")
+            && !name.is_empty()
+            && !config.contains_key(&field_name)
+            && let Some(options) = config
+                .entry("options")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        {
+            if let Some((_, value)) = options
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            {
+                *value = env_value.into();
+            } else {
+                let _: Option<_> = options.insert(name.to_owned(), env_value.into());
+            }
+            return;
+        }
+
+        let _: Option<_> =
+            config.insert(field_name, ::configs::parse_env_value_to_json(&env_value));
     }
 }
 
@@ -990,6 +1017,81 @@ mod tests {
         );
         assert!(key_error.contains("remove"), "{key_error}");
         assert!(check(&[("IGGY_CONNECTORS_SOURCE_STDOUT_VERSION", "3")]).is_err());
+    }
+
+    #[test]
+    fn given_backend_options_when_overriding_should_preserve_literal_values_and_key_case() {
+        for (mut config, root, access_key) in [
+            (serde_json::json!({}), "root", "access_key_id"),
+            (serde_json::json!({"options": {}}), "root", "access_key_id"),
+            (
+                serde_json::json!({"options": {"ROOT": "old", "Access_Key_Id": "file-key"}}),
+                "ROOT",
+                "Access_Key_Id",
+            ),
+        ] {
+            let map = config
+                .as_object_mut()
+                .expect("plugin config should be a map");
+            for (field, value) in [
+                ("options_root", "/archive"),
+                ("options_access_key_id", "000123"),
+                ("options_secret_access_key", "[false,1]"),
+                ("options_disable_config_load", "true"),
+                ("options_enable_virtual_host_style", "false"),
+            ] {
+                LocalConnectorsConfigProvider::<Initialized>::apply_plugin_config_env_value(
+                    map,
+                    field.to_owned(),
+                    value.to_owned(),
+                );
+            }
+            assert_eq!(
+                config,
+                serde_json::json!({"options": {
+                    (root): "/archive",
+                    (access_key): "000123",
+                    "secret_access_key": "[false,1]",
+                    "disable_config_load": "true",
+                    "enable_virtual_host_style": "false"
+                }})
+            );
+        }
+    }
+
+    #[test]
+    fn given_flat_fields_when_overriding_should_not_infer_paths_from_existing_tables() {
+        let mut config = serde_json::json!({
+            "headers": {"Authorization": "original"},
+            "options": {"region": "unchanged"},
+            "options_enabled": false
+        });
+        let map = config
+            .as_object_mut()
+            .expect("plugin config should be a map");
+        for (field, value) in [
+            ("headers_authorization", "replacement"),
+            ("options_enabled", "true"),
+            ("max_attempts", "3"),
+            ("format_options", r#"["compact","json"]"#),
+        ] {
+            LocalConnectorsConfigProvider::<Initialized>::apply_plugin_config_env_value(
+                map,
+                field.to_owned(),
+                value.to_owned(),
+            );
+        }
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "headers": {"Authorization": "original"},
+                "headers_authorization": "replacement",
+                "options": {"region": "unchanged"},
+                "options_enabled": true,
+                "max_attempts": 3,
+                "format_options": ["compact", "json"]
+            })
+        );
     }
 
     const CHILD_PROCESS_ENV: &str = "IGGY_CONNECTORS_FORMAT_OVERRIDE_TEST";

@@ -104,10 +104,11 @@ sorted and deduplicated. Template syntax:
 - <N> represents vector indices (0-255 for stream fields)
 - <KEY> represents connector keys (uppercased from config).
   Overrides via <KEY> require the local connectors provider.
-- <FIELD> represents plugin configuration field names, excluding
-  FORMAT (handled separately as a strongly-typed field). It sets one
-  lowercased top-level plugin_config key: A_B becomes a_b, not nested a.b.
-  Nested plugin configuration keys cannot be set via environment variables.
+- <FIELD> sets a lowercased top-level plugin_config key (A_B becomes a_b).
+  FORMAT sets the connector's plugin_config_format instead.
+  OPTIONS_<NAME> sets a literal string in plugin_config.options, creating
+  the table if needed. Existing top-level fields take precedence. Option
+  names match case-insensitively and retain underscores.
 
 Exits immediately before any startup."#
     )]

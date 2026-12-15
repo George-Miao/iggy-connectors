@@ -49,7 +49,9 @@ Supported scalar fields and indexed list entries use environment variables with 
 
 Run `iggy-connectors --list-config-env-vars` to print the supported names and templates without loading configuration or plugins. `<N>` is a stream-vector index from 0 through 255. `<KEY>` is the uppercased connector key and applies only to the local provider.
 
-`<FIELD>` sets one lowercased top-level `plugin_config` key with underscores preserved (`A_B` becomes `a_b`, not nested `a.b`); nested plugin configuration keys cannot be set through environment variables. `FORMAT` is reserved and listed separately as `..._PLUGIN_CONFIG_FORMAT`.
+`<FIELD>` sets a lowercased top-level `plugin_config` key with underscores preserved (`A_B` becomes `a_b`, not nested `a.b`). `FORMAT` is reserved and listed separately as `..._PLUGIN_CONFIG_FORMAT`.
+
+For backend options, `OPTIONS_<NAME>` sets a literal string in `plugin_config.options`, creating the table if needed. An existing top-level `options_<name>` field takes precedence. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ACCESS_KEY_ID=000123` sets `options.access_key_id` to the string `000123`. Other nested tables, including HTTP headers, remain file-only.
 
 Source destination topics must persist every acknowledged batch before the runtime checkpoints the source or invokes its Ack hook. Missing topics are therefore created with `durability = "persisted"` and `messages_required_to_save = 1`. An existing topic must use `durability = "persisted"`; its save threshold may differ because persisted acknowledgments already wait for durable storage.
 
