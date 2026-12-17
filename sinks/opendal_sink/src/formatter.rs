@@ -97,10 +97,21 @@ impl Formatter {
         let mut output = BoundedWriter { bytes, limit };
         let mut consumed = 1;
         for message in rest {
-            if output.bytes.len() >= limit {
+            let checkpoint = output.bytes.len();
+            if checkpoint >= limit {
                 break;
             }
-            let checkpoint = output.bytes.len();
+            // A subsequent JSON record needs a comma or a newline. Leave variable
+            // metadata and headers to the bounded writer, not the capacity estimate.
+            if self.output_format != OutputFormat::Raw
+                && let Payload::Raw(binary) | Payload::FlatBuffer(binary) | Payload::Avro(binary) =
+                    &message.payload
+                && base64::encoded_len(binary.len(), true).is_none_or(|len| {
+                    len.saturating_add(br#"{"payload":""}"#.len() + 1) > limit - checkpoint
+                })
+            {
+                break;
+            }
             if self
                 .write_message(
                     &mut output,
@@ -194,7 +205,7 @@ impl Formatter {
         };
 
         let mut capacity = if raw { 0usize } else { 2 };
-        for message in messages.iter().take(CAPACITY_SAMPLE) {
+        for (index, message) in messages.iter().take(CAPACITY_SAMPLE).enumerate() {
             let payload_size = match &message.payload {
                 Payload::Json(_) if raw => break,
                 Payload::Json(_) => 0,
@@ -207,8 +218,8 @@ impl Formatter {
                     }
                 }
             };
-            // Never grow the first raw buffer for a record that cannot join it.
-            if raw && payload_size > max_bytes.saturating_sub(capacity) {
+            // Avoid reserving space for a payload likely to start the next object.
+            if (raw || index > 0) && payload_size > max_bytes.saturating_sub(capacity) {
                 break;
             }
             capacity = capacity
@@ -874,49 +885,104 @@ mod tests {
     }
 
     #[test]
+    fn given_two_48_kib_records_when_rotating_at_128_kib_should_buffer_only_one_at_a_time() {
+        const PAYLOAD_BYTES: usize = 48 * 1024;
+        const MAX_BYTES: usize = 128 * 1024;
+
+        let mut messages = [
+            test_message(7, Payload::Raw(vec![0x55; PAYLOAD_BYTES])),
+            test_message(8, Payload::Avro(vec![0xff; PAYLOAD_BYTES])),
+        ];
+        let (topic_metadata, messages_metadata) = test_metadata();
+
+        for format in [OutputFormat::JsonLines, OutputFormat::JsonArray] {
+            let formatter = Formatter::new(format, true, false);
+            for (index, expected) in [0x55, 0xff].into_iter().enumerate() {
+                let (output, consumed) = formatter
+                    .format_chunk(
+                        &mut messages[index..],
+                        &topic_metadata,
+                        &messages_metadata,
+                        MAX_BYTES,
+                    )
+                    .expect("each binary record should fit on its own");
+
+                assert_eq!(consumed, 1);
+                // Writing and rolling back the second Base64 string would grow
+                // the first allocation to the rotation target or beyond.
+                assert!(output.capacity() < MAX_BYTES);
+                let document: Value = serde_json::from_slice(&output).expect("valid JSON");
+                let record = if format == OutputFormat::JsonArray {
+                    &document[0]
+                } else {
+                    &document
+                };
+                let encoded = record["payload"].as_str().expect("base64 string");
+                let decoded = STANDARD.decode(encoded).expect("valid base64");
+                assert_eq!(decoded.len(), PAYLOAD_BYTES);
+                assert!(decoded.iter().all(|&byte| byte == expected));
+            }
+        }
+    }
+
+    #[test]
     fn given_base64_size_boundary_when_formatting_should_preserve_complete_payloads() {
         let mut messages = [
             test_message(7, Payload::Raw(vec![0, 1])),
-            test_message(8, Payload::Raw(vec![2, 3, 4])),
+            test_message(8, Payload::FlatBuffer(vec![2])),
         ];
         let (topic_metadata, messages_metadata) = test_metadata();
         let cases = [
             (
                 OutputFormat::JsonLines,
                 b"{\"payload\":\"AAE=\"}\n".as_slice(),
-                b"{\"payload\":\"AgME\"}\n".as_slice(),
+                b"{\"payload\":\"Ag==\"}\n".as_slice(),
+                b"{\"payload\":\"AAE=\"}\n{\"payload\":\"Ag==\"}\n".as_slice(),
             ),
             (
                 OutputFormat::JsonArray,
                 br#"[{"payload":"AAE="}]"#.as_slice(),
-                br#"[{"payload":"AgME"}]"#.as_slice(),
+                br#"[{"payload":"Ag=="}]"#.as_slice(),
+                br#"[{"payload":"AAE="},{"payload":"Ag=="}]"#.as_slice(),
             ),
         ];
 
-        for (output_format, expected_first, expected_last) in cases {
+        for (output_format, expected_first, expected_last, expected_pair) in cases {
             let formatter = Formatter::new(output_format, false, false);
-            let max_bytes = expected_first.len();
-            let (first, consumed) = formatter
+            for max_bytes in [expected_first.len(), expected_pair.len() - 1] {
+                let (first, consumed) = formatter
+                    .format_chunk(
+                        &mut messages,
+                        &topic_metadata,
+                        &messages_metadata,
+                        max_bytes,
+                    )
+                    .expect("the first base64 payload should fit");
+                let (last, remaining) = formatter
+                    .format_chunk(
+                        &mut messages[consumed..],
+                        &topic_metadata,
+                        &messages_metadata,
+                        max_bytes,
+                    )
+                    .expect("the remaining base64 payload should fit");
+
+                assert_eq!(consumed, 1);
+                assert_eq!(first, expected_first);
+                assert_eq!(remaining, 1);
+                assert_eq!(last, expected_last);
+            }
+
+            let (pair, consumed) = formatter
                 .format_chunk(
                     &mut messages,
                     &topic_metadata,
                     &messages_metadata,
-                    max_bytes,
+                    expected_pair.len(),
                 )
-                .expect("the first base64 payload should fit exactly");
-            let (last, remaining) = formatter
-                .format_chunk(
-                    &mut messages[consumed..],
-                    &topic_metadata,
-                    &messages_metadata,
-                    max_bytes,
-                )
-                .expect("the remaining base64 payload should fit exactly");
-
-            assert_eq!(consumed, 1);
-            assert_eq!(first, expected_first);
-            assert_eq!(remaining, 1);
-            assert_eq!(last, expected_last);
+                .expect("both padded payloads should fit exactly");
+            assert_eq!(consumed, 2);
+            assert_eq!(pair, expected_pair);
         }
     }
 }

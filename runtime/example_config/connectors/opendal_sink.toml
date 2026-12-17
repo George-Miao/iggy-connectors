@@ -22,6 +22,7 @@ version = 0
 name = "OpenDAL sink"
 path = "target/release/libiggy_connector_opendal_sink"
 plugin_config_format = "toml"
+plugin_options_env = true
 verbose = false
 benchmark = false
 

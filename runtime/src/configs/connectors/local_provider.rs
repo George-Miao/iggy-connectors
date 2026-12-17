@@ -21,6 +21,7 @@ use crate::configs::connectors::{
     SourceConfig,
 };
 use crate::error::RuntimeError;
+use crate::metrics::ConnectorType;
 use ::configs::{ConfigProvider, FileConfigProvider, PLUGIN_CONFIG_ENV_SEGMENT, TypedEnvProvider};
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -259,8 +260,10 @@ impl LocalConnectorsConfigProvider<Created> {
         match connector_config {
             ConnectorConfig::Sink(mut sink_config) => {
                 Self::apply_plugin_config_env_overrides(
+                    ConnectorType::Sink,
+                    &sink_config.key,
+                    sink_config.plugin_options_env,
                     &mut sink_config.plugin_config,
-                    &base_config,
                 );
                 let _: Option<_> = sinks.insert(
                     connector_id,
@@ -273,8 +276,10 @@ impl LocalConnectorsConfigProvider<Created> {
             }
             ConnectorConfig::Source(mut source_config) => {
                 Self::apply_plugin_config_env_overrides(
+                    ConnectorType::Source,
+                    &source_config.key,
+                    source_config.plugin_options_env,
                     &mut source_config.plugin_config,
-                    &base_config,
                 );
                 let _: Option<_> = sources.insert(
                     connector_id,
@@ -370,10 +375,7 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(), RuntimeError> {
         let key = base_config.key();
-        let prefix = connector_env_prefix(
-            &base_config.connector_type().to_uppercase(),
-            &key.to_uppercase(),
-        );
+        let prefix = connector_env_prefix(base_config.connector_type(), key);
         for (suffix, file_value) in [("KEY", key.to_owned()), ("VERSION", version.to_string())] {
             let name = format!("{prefix}{suffix}");
             if let Some(value) = env(&name)
@@ -392,15 +394,13 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
     }
 
     fn apply_plugin_config_env_overrides(
+        connector_type: ConnectorType,
+        key: &str,
+        plugin_options_env: bool,
         plugin_config: &mut Option<serde_json::Value>,
-        base_config: &BaseConnectorConfig,
     ) {
-        let connector_type = base_config.connector_type().to_uppercase();
-        let key = base_config.key().to_uppercase();
-        let prefix = format!(
-            "{}{PLUGIN_CONFIG_ENV_SEGMENT}",
-            connector_env_prefix(&connector_type, &key)
-        );
+        let mut prefix = connector_env_prefix(connector_type, key);
+        prefix.push_str(PLUGIN_CONFIG_ENV_SEGMENT);
 
         for (env_key, env_value) in std::env::vars() {
             let env_key_upper = env_key.to_uppercase();
@@ -415,7 +415,12 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
             }
             let config = plugin_config.get_or_insert_with(|| serde_json::json!({}));
             if let serde_json::Value::Object(map) = config {
-                Self::apply_plugin_config_env_value(map, field_path.to_lowercase(), env_value);
+                Self::apply_plugin_config_env_value(
+                    map,
+                    field_path.to_lowercase(),
+                    env_value,
+                    plugin_options_env,
+                );
             }
         }
     }
@@ -424,10 +429,11 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
         config: &mut serde_json::Map<String, serde_json::Value>,
         field_name: String,
         env_value: String,
+        plugin_options_env: bool,
     ) {
-        // Without an options table, plugins may rely on flat fields such as
-        // options_enabled supplied solely by the environment.
-        if let Some(name) = field_name.strip_prefix("options_")
+        // Declaring `options` does not rule out an optional flat `options_enabled`.
+        if plugin_options_env
+            && let Some(name) = field_name.strip_prefix("options_")
             && !name.is_empty()
             && !config.contains_key(&field_name)
             && let Some(serde_json::Value::Object(options)) = config.get_mut("options")
@@ -450,38 +456,33 @@ impl<S: ProviderState> LocalConnectorsConfigProvider<S> {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum BaseConnectorConfig {
+enum BaseConnectorConfig {
     Sink { key: String },
     Source { key: String },
 }
 
 impl BaseConnectorConfig {
-    pub(crate) fn key(&self) -> &str {
+    fn key(&self) -> &str {
         match self {
-            Self::Sink { key, .. } | Self::Source { key, .. } => key,
+            Self::Sink { key } | Self::Source { key } => key,
         }
     }
 
-    pub(crate) const fn connector_type(&self) -> &str {
+    const fn connector_type(&self) -> ConnectorType {
         match self {
-            Self::Sink { .. } => "sink",
-            Self::Source { .. } => "source",
+            Self::Sink { .. } => ConnectorType::Sink,
+            Self::Source { .. } => ConnectorType::Source,
         }
     }
 }
 
-/// Builds the env-var prefix a connector's config and plugin-config overrides
-/// are matched against: `IGGY_CONNECTORS_{TYPE}_{KEY}_`. `connector_type` and
-/// `key` are expected uppercased, as `BaseConnectorConfig`'s callers already
-/// do. Shared by the runtime's actual override lookup here and by
-/// `--list-config-env-vars`'s listing in `main.rs` (passing the literal
-/// `<KEY>` as the key), so the two can't drift apart on the prefix the
-/// connectors runtime actually reads.
-pub fn connector_env_prefix(connector_type: &str, key: &str) -> String {
+pub fn connector_env_prefix(connector_type: ConnectorType, key: &str) -> String {
     format!(
-        "{}{connector_type}_{key}_",
-        crate::configs::runtime::ConnectorsRuntimeConfig::ENV_PREFIX
+        "{}{}_{key}_",
+        crate::configs::runtime::ConnectorsRuntimeConfig::ENV_PREFIX,
+        connector_type.as_label()
     )
+    .to_uppercase()
 }
 
 #[async_trait]
@@ -498,7 +499,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .max_by_key(|entry| entry.config.version)
             .map_or(0, |entry| entry.config.version + 1);
 
-        let config = cmd.into_sink_config(key, next_version);
+        let mut config = cmd.into_sink_config(key, next_version);
         let connector_config = ConnectorConfig::Sink(config.clone());
         let connector_id: ConnectorId = (&connector_config).into();
 
@@ -512,6 +513,13 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             toml::to_string(&connector_config)
                 .map_err(|_| RuntimeError::CannotConvertConfiguration)?,
         )?;
+        // Only the live version and the API response get environment credentials.
+        Self::apply_plugin_config_env_overrides(
+            ConnectorType::Sink,
+            key,
+            config.plugin_options_env,
+            &mut config.plugin_config,
+        );
         let _: Option<_> = sinks.insert(
             connector_id,
             SinkConfigFile {
@@ -536,7 +544,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .max_by_key(|entry| entry.config.version)
             .map_or(0, |entry| entry.config.version + 1);
 
-        let config = cmd.into_source_config(key, next_version);
+        let mut config = cmd.into_source_config(key, next_version);
         let connector_config = ConnectorConfig::Source(config.clone());
         let connector_id: ConnectorId = (&connector_config).into();
 
@@ -550,6 +558,12 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             toml::to_string(&connector_config)
                 .map_err(|_| RuntimeError::CannotConvertConfiguration)?,
         )?;
+        Self::apply_plugin_config_env_overrides(
+            ConnectorType::Source,
+            key,
+            config.plugin_options_env,
+            &mut config.plugin_config,
+        );
         let _: Option<_> = sources.insert(
             connector_id,
             SourceConfigFile {
@@ -903,9 +917,7 @@ pub enum ConnectorEnvProvider {
 
 impl ConnectorEnvProvider {
     fn with_connector_base_config(base_config: &BaseConnectorConfig) -> Self {
-        let connector_type = base_config.connector_type().to_uppercase();
-        let key = base_config.key().to_uppercase();
-        let prefix = connector_env_prefix(&connector_type, &key);
+        let prefix = connector_env_prefix(base_config.connector_type(), base_config.key());
         let connector_name = base_config.key().to_owned();
 
         match base_config {
@@ -1040,6 +1052,7 @@ mod tests {
                     map,
                     field.to_owned(),
                     value.to_owned(),
+                    true,
                 );
             }
             assert_eq!(
@@ -1075,6 +1088,7 @@ mod tests {
                 map,
                 field.to_owned(),
                 value.to_owned(),
+                true,
             );
         }
         assert_eq!(
@@ -1133,6 +1147,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn given_api_versions_when_activated_and_reloaded_should_override_only_live_options() {
+        if std::env::var_os(CHILD_PROCESS_ENV).is_none() {
+            run_override_test_in_child();
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let provider = LocalConnectorsConfigProvider::new(dir.path().to_str().unwrap());
+        let live = provider.init().await.unwrap();
+        let key: ConnectorKey = CONNECTOR_KEY.parse().unwrap();
+        let request = r#"{
+            "enabled": true, "name": "test", "path": "unused", "streams": [],
+            "plugin_options_env": true, "plugin_config": {"options": {}}
+        }"#;
+        let sink = live
+            .create_sink_config(&key, serde_json::from_str(request).unwrap())
+            .await
+            .unwrap();
+        let source = live
+            .create_source_config(&key, serde_json::from_str(request).unwrap())
+            .await
+            .unwrap();
+        let assert_effective = |config: serde_json::Value| {
+            assert_eq!(config["plugin_options_env"], true);
+            assert_eq!(
+                config["plugin_config"],
+                serde_json::json!({
+                    "url": "http://overridden.test",
+                    "options": {"enabled": "true"},
+                    "format_options": ["compact", "json"]
+                })
+            );
+        };
+        for (kind, config) in [
+            ("sink", serde_json::to_value(&sink).unwrap()),
+            ("source", serde_json::to_value(&source).unwrap()),
+        ] {
+            assert_effective(config);
+            let path = dir.path().join(format!("{kind}_{key}_0.toml"));
+            let saved: serde_json::Value = toml::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(saved["plugin_options_env"], true);
+            assert_eq!(saved["plugin_config"], serde_json::json!({"options": {}}));
+        }
+
+        live.set_active_sink_version(&key, sink.version)
+            .await
+            .unwrap();
+        live.set_active_source_version(&key, source.version)
+            .await
+            .unwrap();
+        let reloaded = provider.init().await.unwrap();
+        for versions in [&live, &reloaded] {
+            let active = versions.get_active_configs().await.unwrap();
+            assert_effective(serde_json::to_value(&active.sinks()[CONNECTOR_KEY]).unwrap());
+            assert_effective(serde_json::to_value(&active.sources()[CONNECTOR_KEY]).unwrap());
+        }
+    }
+
     #[test]
     fn given_runtime_format_env_when_loading_configs_should_preserve_plugin_overrides() {
         if std::env::var_os(CHILD_PROCESS_ENV).is_none() {
@@ -1164,6 +1237,8 @@ url = "http://original.test"
 format_options = ["original"]
 [plugin_config.headers]
 content_type = "application/json"
+[plugin_config.options]
+enabled = "unchanged"
 "#,
                     );
                 }
@@ -1201,6 +1276,7 @@ content_type = "application/json"
                     serde_json::json!({
                         "url": "http://overridden.test",
                         "options_enabled": true,
+                        "options": {"enabled": "unchanged"},
                         "headers": {"content_type": "application/json"},
                         "format_options": ["compact", "json"]
                     })

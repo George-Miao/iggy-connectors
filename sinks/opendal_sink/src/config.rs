@@ -15,12 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet},
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -33,9 +29,10 @@ use opendal::{HttpTransporter, Operator, OperatorUri};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use tokio::time::timeout;
 
 use crate::{
+    RunningSink,
+    filesystem::Filesystem,
     formatter::Formatter,
     path::{validate_prefix, validate_template},
 };
@@ -53,8 +50,6 @@ const MAX_WRITE_TIMEOUT: Duration = Duration::from_hours(24);
 #[derive(Debug, Deserialize)]
 pub struct OpenDalSinkConfig {
     service: SecretString,
-
-    #[serde(default)]
     pub(crate) path_prefix: Option<String>,
 
     #[serde(default = "default_path_template")]
@@ -72,22 +67,13 @@ pub struct OpenDalSinkConfig {
     #[serde(default)]
     include_headers: bool,
 
-    #[serde(default, alias = "max_retries")]
+    #[serde(alias = "max_retries")]
     max_attempts: Option<u32>,
 
-    #[serde(default)]
     retry_delay: Option<String>,
-
-    #[serde(default)]
     pub(crate) max_file_size: Option<String>,
-
-    #[serde(default)]
     pub(crate) write_timeout: Option<String>,
-
-    #[serde(default)]
     pub(crate) if_not_exists: Option<bool>,
-
-    #[serde(default)]
     pub(crate) verbose_logging: Option<bool>,
 }
 
@@ -167,19 +153,24 @@ impl OpenDalSinkConfig {
         })
     }
 
-    pub(crate) async fn build_operator(&self, config: &ValidatedConfig) -> Result<Operator, Error> {
-        let mut uri = self.operator_uri()?;
-        if matches!(uri.scheme(), "fs" | "file") {
-            uri = filesystem_uri(uri, config.write_timeout).await?;
-        }
+    pub(crate) async fn open(&self) -> Result<RunningSink, Error> {
+        let config = self.validate()?;
+        let uri = self.operator_uri()?;
         opendal::init_default_registry();
-        let operator = Operator::from_uri(uri).map_err(|error| {
-            // OpenDAL error context can include credentials from the service URI.
-            Error::InitError(format!(
-                "Failed to create OpenDAL operator: {}",
-                error.kind()
-            ))
-        })?;
+        let (operator, filesystem) = if matches!(uri.scheme(), "fs" | "file") {
+            let (operator, filesystem) =
+                Filesystem::open(uri, &config, self.path_prefix(), &self.path_template).await?;
+            (operator, Some(filesystem))
+        } else {
+            let operator = Operator::from_uri(uri).map_err(|error| {
+                // OpenDAL error context can include credentials from the service URI.
+                Error::InitError(format!(
+                    "Failed to create OpenDAL operator: {}",
+                    error.kind()
+                ))
+            })?;
+            (with_http_client(operator)?, None)
+        };
         let info = operator.info();
         let service = info.scheme();
         let capability = info.capability();
@@ -193,19 +184,11 @@ impl OpenDalSinkConfig {
                 "OpenDAL service '{service}' does not support if_not_exists"
             )));
         }
-        if service == "fs" {
-            return Ok(operator);
-        }
-
-        // The default transport constructs its client with Client::new on the
-        // first request. A TLS setup failure must not panic across the FFI.
-        let client = reqwest::Client::builder().build().map_err(|_| {
-            Error::InitError("Failed to initialize the OpenDAL HTTP client".to_owned())
-        })?;
-        let context = operator
-            .context()
-            .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client)));
-        Ok(operator.with_context(context))
+        Ok(RunningSink {
+            config,
+            operator,
+            filesystem,
+        })
     }
 
     fn operator_uri(&self) -> Result<OperatorUri, Error> {
@@ -239,89 +222,16 @@ impl OpenDalSinkConfig {
     }
 }
 
-async fn filesystem_uri(uri: OperatorUri, write_timeout: Duration) -> Result<OperatorUri, Error> {
-    if uri
-        .authority()
-        .is_some_and(|host| !host.eq_ignore_ascii_case("localhost"))
-        || uri.username().is_some()
-        || uri.password().is_some()
-    {
-        return Err(Error::InvalidConfigValue(
-            "OpenDAL filesystem URIs must refer to the local host".to_owned(),
-        ));
-    }
-    let root = uri
-        .option("root")
-        .map(Cow::Borrowed)
-        .or_else(|| uri.root().map(|root| Cow::Owned(format!("/{root}"))))
-        .filter(|root| !root.is_empty())
-        .ok_or_else(|| {
-            Error::InvalidConfigValue("OpenDAL fs requires a nonempty root".to_string())
-        })?;
-    let atomic_directory = match uri.option("atomic_write_dir") {
-        Some("") => {
-            return Err(Error::InvalidConfigValue(
-                "OpenDAL atomic_write_dir cannot be empty".to_string(),
-            ));
-        }
-        Some(directory) => Cow::Borrowed(directory),
-        None => Cow::Owned(
-            Path::new(root.as_ref())
-                .join(".iggy-opendal-tmp")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-    };
-    timeout(write_timeout, async {
-        tokio::fs::create_dir_all(root.as_ref())
-            .await
-            .map_err(|error| {
-                Error::InitError(format!("Cannot create OpenDAL root: {}", error.kind()))
-            })?;
-        tokio::fs::create_dir_all(atomic_directory.as_ref())
-            .await
-            .map_err(|error| {
-                Error::InitError(format!(
-                    "Cannot create OpenDAL atomic directory: {}",
-                    error.kind()
-                ))
-            })?;
-        #[cfg(unix)]
-        {
-            let root_metadata = tokio::fs::metadata(root.as_ref()).await.map_err(|error| {
-                Error::InitError(format!("Cannot read OpenDAL root: {}", error.kind()))
-            })?;
-            let atomic_metadata = tokio::fs::metadata(atomic_directory.as_ref())
-                .await
-                .map_err(|error| {
-                    Error::InitError(format!(
-                        "Cannot read OpenDAL atomic directory: {}",
-                        error.kind()
-                    ))
-                })?;
-            if root_metadata.dev() != atomic_metadata.dev() {
-                return Err(Error::InvalidConfigValue(
-                    "OpenDAL atomic_write_dir and root must use the same filesystem".to_string(),
-                ));
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::InitError("OpenDAL filesystem check timed out".to_string()))??;
-
-    // OperatorUri is immutable. Only supply a new fs config when adding the default.
-    let Cow::Owned(directory) = atomic_directory else {
-        return Ok(uri);
-    };
-    OperatorUri::new(
-        "fs",
-        [
-            ("root".to_owned(), root.into_owned()),
-            ("atomic_write_dir".to_owned(), directory),
-        ],
-    )
-    .map_err(|_| Error::InvalidConfigValue("Invalid OpenDAL filesystem options".to_string()))
+fn with_http_client(operator: Operator) -> Result<Operator, Error> {
+    // A 303 can turn a PUT into a successful GET without storing the archive.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::InitError("Failed to initialize the OpenDAL HTTP client".to_owned()))?;
+    let context = operator
+        .context()
+        .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client)));
+    Ok(operator.with_context(context))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,9 +283,9 @@ pub mod tests {
     use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
     use iggy_connector_sdk::Error;
-    use opendal::Operator;
     use secrecy::SecretString;
     use tokio::runtime::Runtime;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::{OpenDalSinkConfig, default_output_format, default_path_template};
 
@@ -422,11 +332,50 @@ pub mod tests {
             config.service = service.into();
 
             let error = runtime
-                .block_on(build_operator(&config))
+                .block_on(config.open())
                 .expect_err("unknown service");
             assert!(matches!(&error, Error::InitError(_)));
             assert!(!error.to_string().contains("uri-secret"));
         }
+    }
+
+    #[test]
+    fn given_s3_put_redirect_when_probing_should_reject_the_write_without_a_get() {
+        let runtime = Runtime::new().expect("runtime should start");
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(303).insert_header("Location", "/login"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+            let config: OpenDalSinkConfig = serde_json::from_value(serde_json::json!({
+                "service": "s3://test-bucket",
+                "max_attempts": 1,
+                "options": {
+                    "endpoint": server.uri(),
+                    "region": "us-east-1",
+                    "access_key_id": "test",
+                    "secret_access_key": "test",
+                    "disable_config_load": "true"
+                }
+            }))
+            .expect("valid S3 configuration");
+            let sink = config.open().await.expect("S3 operator");
+            assert!(matches!(
+                sink.check_access(1, "").await,
+                Err(Error::InitError(_))
+            ));
+        });
     }
 
     #[test]
@@ -613,6 +562,41 @@ pub mod tests {
     }
 
     #[test]
+    fn given_oversized_literal_when_opening_filesystem_should_reject_before_consuming() {
+        let runtime = Runtime::new().expect("runtime should start");
+        let directory = tempfile::tempdir().expect("test directory");
+        for service in ["fs", "file"] {
+            let mut config = test_config(&directory.path().to_string_lossy());
+            config.service = service.into();
+            config.path_template = format!("{{stream}}/{{topic}}/{}", "a".repeat(256));
+            assert!(matches!(
+                runtime.block_on(config.open()),
+                Err(Error::InvalidConfigValue(_))
+            ));
+            config.path_template = format!("{{stream}}/{{topic}}/{}", "a".repeat(255));
+            let _: crate::RunningSink = runtime
+                .block_on(config.open())
+                .expect("255-byte component should fit");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_oversized_full_path_when_opening_should_reject_short_individual_components() {
+        let runtime = Runtime::new().expect("runtime should start");
+        let directory = tempfile::tempdir().expect("test directory");
+        let mut config = test_config(&directory.path().to_string_lossy());
+        config.path_template = format!(
+            "{{stream}}/{{topic}}{}",
+            format!("/{}", "a".repeat(250)).repeat(17)
+        );
+        assert!(matches!(
+            runtime.block_on(config.open()),
+            Err(Error::InvalidConfigValue(_))
+        ));
+    }
+
+    #[test]
     fn given_a_remote_filesystem_uri_when_opening_should_not_write_to_a_local_directory() {
         let directory = tempfile::tempdir().expect("test directory");
         let root = directory.path().join("archive");
@@ -621,7 +605,7 @@ pub mod tests {
             let mut config = test_config(&root.to_string_lossy());
             config.service = format!("{scheme}://backup/archive").into();
             assert!(matches!(
-                runtime.block_on(build_operator(&config)),
+                runtime.block_on(config.open()),
                 Err(Error::InvalidConfigValue(_))
             ));
             assert!(!root.exists());
@@ -636,7 +620,7 @@ pub mod tests {
             config.service = service.into();
             config.options.clear();
             assert!(matches!(
-                runtime.block_on(build_operator(&config)),
+                runtime.block_on(config.open()),
                 Err(Error::InvalidConfigValue(_))
             ));
         }
@@ -660,7 +644,7 @@ pub mod tests {
                 .into();
 
                 assert!(matches!(
-                    runtime.block_on(build_operator(&config)),
+                    runtime.block_on(config.open()),
                     Err(Error::InvalidConfigValue(_))
                 ));
                 assert!(!root.exists());
@@ -693,7 +677,7 @@ pub mod tests {
             }
 
             let error = runtime
-                .block_on(build_operator(&config))
+                .block_on(config.open())
                 .expect_err("not a directory");
             assert!(matches!(&error, Error::InitError(_)));
             assert!(!error.to_string().contains("atomic-option-secret"));
@@ -704,17 +688,12 @@ pub mod tests {
         }
     }
 
-    async fn build_operator(config: &OpenDalSinkConfig) -> Result<Operator, Error> {
-        config.build_operator(&config.validate()?).await
-    }
-
     fn assert_filesystem_write(config: &OpenDalSinkConfig, root: &Path) {
         let runtime = Runtime::new().expect("runtime should start");
         runtime.block_on(async {
-            let operator = build_operator(config)
-                .await
-                .expect("filesystem should open");
-            let _: opendal::Metadata = operator
+            let sink = config.open().await.expect("filesystem should open");
+            let _: opendal::Metadata = sink
+                .operator
                 .write("archived.jsonl", r#"{"value":1}"#)
                 .await
                 .expect("archive should be written");

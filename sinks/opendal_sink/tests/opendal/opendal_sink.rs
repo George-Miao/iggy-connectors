@@ -34,7 +34,7 @@ use wiremock::Request;
 
 use crate::fixtures::{
     OpenDalControlledS3SinkFixture, OpenDalS3SinkFixture, OpenDalShippedConfigSinkFixture,
-    OpenDalSinkFixture, S3ProbeResponse,
+    OpenDalSinkFixture, S3ProbeResponse, batch_key,
 };
 
 type OpenDalDelayedS3SinkFixture = OpenDalControlledS3SinkFixture<2>;
@@ -80,12 +80,11 @@ async fn given_env_only_s3_options_when_consumed_should_write_single_json_lines_
 
     wait_for_sink_stats(harness, 2, 2, 0).await;
     let keys = fixture.list_objects().await;
-    let key = "iggy/messages/test_stream/test_topic/\
-               00000-00000000000000000000-00000000000000000001.jsonl";
-    assert_eq!(keys, [key]);
+    let key = batch_key(0, 1, EXPECTED_JSON_LINES);
+    assert_eq!(keys, [key.as_str()]);
     let payload = fixture
         .bucket
-        .get_object(key)
+        .get_object(&key)
         .await
         .expect("OpenDAL batch object should be readable");
     assert_eq!(payload.as_slice(), EXPECTED_JSON_LINES);
@@ -120,9 +119,20 @@ async fn given_shipped_config_when_consumed_should_archive_json_with_metadata_on
             "expected one {component} directory"
         );
     }
-    let payload =
-        fs::read_to_string(directory.join("00000-00000000000000000000-00000000000000000001.jsonl"))
-            .expect("stored batch should be readable");
+    let mut files = fs::read_dir(directory).expect("archive hour should exist");
+    let file = files
+        .next()
+        .expect("archived object")
+        .expect("directory entry");
+    assert!(files.next().is_none(), "expected a single object");
+    let payload = fs::read_to_string(file.path()).expect("stored batch should be readable");
+    assert_eq!(
+        file.file_name().to_string_lossy(),
+        format!(
+            "00000-00000000000000000000-00000000000000000001-{}.jsonl",
+            blake3::hash(payload.as_bytes())
+        )
+    );
     let mut records = payload.lines();
     for offset in 0..2 {
         let record: serde_json::Value =
@@ -144,26 +154,7 @@ async fn given_s3_bucket_removed_when_consumed_should_report_write_failure(
     harness: &TestHarness,
     fixture: OpenDalS3SinkFixture,
 ) {
-    let api_url = harness
-        .connectors_runtime()
-        .expect("connector runtime should be available")
-        .http_url();
-    let http_client = Client::new();
-    let sinks: Vec<SinkInfoResponse> = http_client
-        .get(format!("{api_url}/sinks"))
-        .send()
-        .await
-        .expect("sink request should complete")
-        .error_for_status()
-        .expect("sink endpoint should succeed")
-        .json()
-        .await
-        .expect("sink response should decode");
-    let sink = sinks
-        .iter()
-        .find(|sink| sink.key == "opendal")
-        .expect("OpenDAL sink should be reported");
-    assert_eq!(sink.status, ConnectorStatus::Running);
+    assert_eq!(sink_info(harness).await.status, ConnectorStatus::Running);
 
     let status = fixture
         .bucket
@@ -369,8 +360,8 @@ fn assert_object_requests(
         "unexpected number of S3 object PUTs"
     );
     let path = format!(
-        "/iggy-opendal-test/iggy/messages/test_stream/test_topic/\
-         00000-{offset_start:020}-{offset_end:020}.jsonl"
+        "/iggy-opendal-test/{}",
+        batch_key(offset_start, offset_end, FIRST_JSON_LINE)
     );
     for request in requests {
         assert_eq!(request.url.path(), path);

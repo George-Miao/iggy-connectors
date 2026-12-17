@@ -103,8 +103,10 @@ fn config_env_listing_includes_connector_templates() {
     for excluded in [
         "IGGY_CONNECTORS_SINK_<KEY>_KEY",
         "IGGY_CONNECTORS_SINK_<KEY>_VERSION",
+        "IGGY_CONNECTORS_SINK_<KEY>_PLUGIN_OPTIONS_ENV",
         "IGGY_CONNECTORS_SOURCE_<KEY>_KEY",
         "IGGY_CONNECTORS_SOURCE_<KEY>_VERSION",
+        "IGGY_CONNECTORS_SOURCE_<KEY>_PLUGIN_OPTIONS_ENV",
     ] {
         assert!(!names.contains(excluded), "connectors listed {excluded}");
     }

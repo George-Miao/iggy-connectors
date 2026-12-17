@@ -39,7 +39,7 @@ Run `iggy-connectors --list-config-env-vars` to print the supported names and te
 - `<N>` is a vector index from `0` through `255` for connector stream fields. Whole-value vectors are listed once without a placeholder.
 - `<KEY>` is the configured connector key, uppercased. These per-connector overrides are available only with the local configuration provider.
 - `<FIELD>` sets one lowercased top-level plugin configuration key. Underscores are preserved (`A_B` becomes `a_b`, not nested `a.b`). `FORMAT` is reserved and is listed separately as `..._PLUGIN_CONFIG_FORMAT`. The passthrough template does not guarantee that a plugin accepts every field.
-- `OPTIONS_<NAME>` adds or updates a literal string in `[plugin_config.options]` when the connector's TOML file declares that table. Leave the table empty to supply all values from the environment. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ROOT=/data` sets the filesystem root. Without the table, or if a top-level `options_<name>` field already exists, the normal `<FIELD>` rule applies. Other nested tables, including HTTP headers, cannot be overridden this way.
+- `OPTIONS_<NAME>` follows the normal `<FIELD>` rule by default. For example, `OPTIONS_ENABLED=true` sets the Boolean `options_enabled` even if the plugin has an `options` table. To override nested options, set `plugin_options_env = true` at the top level of the connector's TOML file and declare `[plugin_config.options]`. The table can be empty. `OPTIONS_<NAME>` then writes a literal string to that table, matching names case-insensitively and preserving underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ROOT=/data` sets the filesystem root. Existing top-level `options_<name>` fields take precedence. Other nested tables, including HTTP headers, remain file-only.
 
 ## How plugins are resolved
 
@@ -145,6 +145,7 @@ Additional mechanics of the local provider:
 - Only `*.toml` files directly inside the directory are loaded - hidden files (starting with `.`) and `Cargo.toml` are skipped.
 - Multiple files sharing the same connector `key` form a version history (each file carries its own `version`). The active version of each connector is persisted in `{config_dir}/.active_versions.toml` and can be selected via the HTTP API for the next process startup. Without a saved selection, the highest version is used. Changing this selection does not update a running connector. The connector restart endpoint currently loads the highest local version, which can differ from the selected active version.
 - Top-level `plugin_config` fields can be overridden per connector via environment variables using the `IGGY_CONNECTORS_{SINK|SOURCE}_{KEY}_PLUGIN_CONFIG_<FIELD>` convention, e.g. `IGGY_CONNECTORS_SINK_QUICKWIT_PLUGIN_CONFIG_URL`.
+- To opt in to nested option overrides when posting a sink or source version, include `"plugin_options_env": true` and an `options` object inside `plugin_config`. The local provider saves the submitted values, then applies plugin overrides in memory and again on startup. Configuration responses include the overrides, so remove environment-only credentials before posting a response as a new version.
 
 ### HTTP Configuration Provider
 

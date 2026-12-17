@@ -24,8 +24,7 @@
 
 use crate::configs::connectors::{
     ConnectorKey, ConnectorsConfig, ConnectorsConfigProvider, SinkConfig, SourceConfig,
-    create_connectors_config_provider,
-    local_provider::{BaseConnectorConfig, connector_env_prefix},
+    create_connectors_config_provider, local_provider::connector_env_prefix,
 };
 use crate::metrics::ConnectorType;
 use ::configs::{
@@ -106,10 +105,10 @@ sorted and deduplicated. Template syntax:
   Overrides via <KEY> require the local connectors provider.
 - <FIELD> sets a lowercased top-level plugin_config key (A_B becomes a_b).
   FORMAT sets the connector's plugin_config_format instead.
-- OPTIONS_<NAME> sets a literal string in [plugin_config.options] when
-  the connector file declares that table, even if empty. Option names
-  match case-insensitively and retain underscores. Without the table or
-  if a top-level options_<name> field exists, <FIELD> applies instead.
+- OPTIONS_<NAME> follows <FIELD> unless the connector file sets
+  plugin_options_env = true and declares [plugin_config.options].
+  Then it sets a literal string in that table, matching names without
+  regard to case. Existing top-level options_<name> fields take precedence.
 
 Exits immediately before any startup."#
     )]
@@ -202,27 +201,12 @@ fn main() -> Result<(), RuntimeError> {
 
 fn print_config_env_vars() -> std::io::Result<()> {
     let sink_source_templates = [
-        (
-            BaseConnectorConfig::Sink {
-                key: "<KEY>".to_owned(),
-            },
-            SinkConfig::env_templates(),
-        ),
-        (
-            BaseConnectorConfig::Source {
-                key: "<KEY>".to_owned(),
-            },
-            SourceConfig::env_templates(),
-        ),
+        (ConnectorType::Sink, SinkConfig::env_templates()),
+        (ConnectorType::Source, SourceConfig::env_templates()),
     ]
     .into_iter()
-    .flat_map(|(connector, templates)| {
-        // "<KEY>" stands in for the real, per-connector key `local_provider`
-        // uppercases at runtime - same prefix rule, so the listing can't
-        // drift from the names the runtime actually reads.
-        let connector_type = connector.connector_type().to_uppercase();
-        let key = connector.key().to_uppercase();
-        let prefix = connector_env_prefix(&connector_type, &key);
+    .flat_map(|(connector_type, templates)| {
+        let prefix = connector_env_prefix(connector_type, "<KEY>");
         let plugin_config = ["<FIELD>", "OPTIONS_<NAME>"]
             .map(|field| format!("{prefix}{PLUGIN_CONFIG_ENV_SEGMENT}{field}"));
         templates

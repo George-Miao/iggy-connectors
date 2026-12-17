@@ -210,6 +210,10 @@ impl ConnectorConfig {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags are part of the serialized sink configuration"
+)]
 pub struct CreateSinkConfig {
     pub enabled: bool,
     pub name: String,
@@ -218,6 +222,8 @@ pub struct CreateSinkConfig {
     pub streams: Vec<StreamConsumerConfig>,
     pub plugin_config_format: Option<ConfigFormat>,
     pub plugin_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_options_env: bool,
     #[serde(default)]
     pub verbose: bool,
     #[serde(default)]
@@ -238,6 +244,7 @@ impl CreateSinkConfig {
             streams: self.streams,
             plugin_config_format: self.plugin_config_format,
             plugin_config: self.plugin_config,
+            plugin_options_env: self.plugin_options_env,
             verbose: self.verbose,
             benchmark: self.benchmark,
             delivery: self.delivery,
@@ -246,6 +253,10 @@ impl CreateSinkConfig {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigEnv)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent flags are part of the serialized sink configuration"
+)]
 pub struct SinkConfig {
     // Identity comes from the file: an env KEY would rename the sink and move its consumer group.
     #[config_env(skip)]
@@ -262,6 +273,9 @@ pub struct SinkConfig {
     pub plugin_config_format: Option<ConfigFormat>,
     #[config_env(skip)]
     pub plugin_config: Option<serde_json::Value>,
+    #[config_env(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_options_env: bool,
     #[serde(default)]
     pub verbose: bool,
     #[serde(default)]
@@ -283,6 +297,8 @@ pub struct CreateSourceConfig {
     pub streams: Vec<StreamProducerConfig>,
     pub plugin_config_format: Option<ConfigFormat>,
     pub plugin_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_options_env: bool,
     #[serde(default)]
     pub verbose: bool,
     #[serde(default)]
@@ -303,6 +319,7 @@ impl CreateSourceConfig {
             streams: self.streams,
             plugin_config_format: self.plugin_config_format,
             plugin_config: self.plugin_config,
+            plugin_options_env: self.plugin_options_env,
             verbose: self.verbose,
             benchmark: self.benchmark,
             exactly_once: self.exactly_once,
@@ -331,6 +348,9 @@ pub struct SourceConfig {
     pub plugin_config_format: Option<ConfigFormat>,
     #[config_env(skip)]
     pub plugin_config: Option<serde_json::Value>,
+    #[config_env(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_options_env: bool,
     #[serde(default)]
     pub verbose: bool,
     #[serde(default)]

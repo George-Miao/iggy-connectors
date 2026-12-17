@@ -53,7 +53,9 @@ impl OpenDalSinkFixture {
         offset_end: u64,
         expected: &[u8],
     ) -> Result<(), TestBinaryError> {
-        let path = self.object_path(offset_start, offset_end);
+        let path = self
+            .object_root
+            .join(batch_key(offset_start, offset_end, expected));
 
         for _ in 0..POLL_ATTEMPTS {
             match tokio::fs::read(&path).await {
@@ -71,13 +73,14 @@ impl OpenDalSinkFixture {
             ),
         })
     }
+}
 
-    fn object_path(&self, offset_start: u64, offset_end: u64) -> PathBuf {
-        self.object_root.join(format!(
-            "iggy/messages/test_stream/test_topic/\
-             00000-{offset_start:020}-{offset_end:020}.jsonl"
-        ))
-    }
+pub fn batch_key(offset_start: u64, offset_end: u64, payload: &[u8]) -> String {
+    format!(
+        "iggy/messages/test_stream/test_topic/\
+         00000-{offset_start:020}-{offset_end:020}-{}.jsonl",
+        blake3::hash(payload)
+    )
 }
 
 #[async_trait]
@@ -441,6 +444,7 @@ version = 0
 name = "OpenDAL sink"
 path = "{PLUGIN}"
 plugin_config_format = "toml"
+plugin_options_env = true
 verbose = false
 benchmark = false
 

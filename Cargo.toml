@@ -129,6 +129,7 @@ meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
 ] }
 mimalloc = "0.1"
 mongodb = { version = "3.10.2", features = ["rustls-tls"] }
+nix = "0.32.0"
 opendal = { version = "0.59.1", default-features = false }
 opendal-http-transport-reqwest = "0.59.1"
 opensearch = { version = "2.4.0", features = ["rustls-tls"], default-features = false }

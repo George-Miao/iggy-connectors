@@ -51,9 +51,11 @@ Run `iggy-connectors --list-config-env-vars` to print the supported names and te
 
 `<FIELD>` sets a lowercased top-level `plugin_config` key with underscores preserved (`A_B` becomes `a_b`, not nested `a.b`). `FORMAT` is reserved and listed separately as `..._PLUGIN_CONFIG_FORMAT`.
 
-To set backend options from the environment, declare `[plugin_config.options]` in the connector's TOML file. Leave the table empty if all values come from the environment. `OPTIONS_<NAME>` then adds or updates an option as a literal string. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ACCESS_KEY_ID=000123` sets `options.access_key_id` to the string `000123`.
+To set backend options from the environment, set `plugin_options_env = true` at the top level of the connector's TOML file and declare `[plugin_config.options]`. Leave the table empty if all values come from the environment. `OPTIONS_<NAME>` then adds or updates an option as a literal string. Option names match case-insensitively and retain underscores. For example, `IGGY_CONNECTORS_SINK_OPENDAL_PLUGIN_CONFIG_OPTIONS_ACCESS_KEY_ID=000123` sets `options.access_key_id` to the string `000123`.
 
-Without that table, or if a top-level `options_<name>` field already exists, the normal `<FIELD>` rule applies. For example, `OPTIONS_ENABLED=true` sets the top-level `options_enabled` field to the Boolean `true`. Other nested tables, including HTTP headers, remain file-only.
+By default, `OPTIONS_ENABLED=true` sets the top-level `options_enabled` field to the Boolean `true`, even if `options` is a table. The normal `<FIELD>` rule also applies when the table is missing or a top-level `options_<name>` field already exists. Other nested tables, including HTTP headers, remain file-only.
+
+For versions created through the HTTP API, include `"plugin_options_env": true` and a `plugin_config.options` object in the request. The local provider saves the submitted values before applying plugin overrides to the in-memory version. Configuration responses include the overrides, so remove environment-only credentials before posting a response as a new version.
 
 Source destination topics must persist every acknowledged batch before the runtime checkpoints the source or invokes its Ack hook. Missing topics are therefore created with `durability = "persisted"` and `messages_required_to_save = 1`. An existing topic must use `durability = "persisted"`; its save threshold may differ because persisted acknowledgments already wait for durable storage.
 
@@ -381,7 +383,7 @@ key_file = "certs/iggy_key.pem"
 > [!IMPORTANT]
 > **Treat this API as privileged. It reads and it writes.**
 >
-> The configuration endpoints return plugin configuration exactly as stored,
+> The configuration endpoints return the effective plugin configuration,
 > credentials included - a database connection string, an S3 secret key, a
 > webhook signing secret. Nothing redacts them on the way out. The runtime
 > masks the `api-key` in its own logs and redacts the state-store headers when
